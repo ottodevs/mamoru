@@ -845,6 +845,24 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
     }
   })
 
+  test('with two recovery modules on at home no other guardian is the way back that stays, as for the operator of that Safe', async () => {
+    const two = (long: Address[], on_ = true) => ({ ...on(FILE, NOW.address), [LONG]: { guardians: long, on: on_ } })
+    for (const net of [1, 143] as const) {
+      const x = async (home: OnModules, owners: Address[] = [SHARED]) => {
+        const { w, both } = await with_({ owners }, [NOW.address, FILE], [], FILE, { net })
+        w.chain[8453] = home
+        return [await both(), w.seen.length > 0]
+      }
+      // One module on: the team's Safe, which Base holds, is what stays.
+      expect([net, await x(on(FILE, NOW.address))]).toEqual([net, [[200, 200], true]])
+      expect([net, await x(two([STRANGER], false))]).toEqual([net, [[200, 200], true]])
+      // Two, whatever the second one holds: the operator there counts none that stays, and is not asked to say so.
+      for (const long of [[STRANGER], [NOW.address], []]) expect([net, long, await x(two(long))]).toEqual([net, long, [LAST, false]])
+      // Owners that can sign there are enough on both sides.
+      expect([net, await x(two([STRANGER]), [SHARED, WALLET])]).toEqual([net, [[200, 200], true]])
+    }
+  })
+
   test('the team keeps its name where it does not count: it is nobody unknown', async () => {
     const read = { kind: 'safe', owners: [SHARED], threshold: 1n, nonce: 3n, block: 1, modules: [{ module: RECOVERY_MODULE, on: true, guardians: [NOW.address, FILE, STRANGER], threshold: 1n, waits: false }] } as unknown as Parameters<typeof statusThere>[0]['read']
     const said = (onHome: Address[], going: Address) => statusThere({ safe: at('5a'), chainId: 1, read, onHome, teams: { current: NOW, beta: null, former: [OLD] }, going }) as { foundGuardians?: string[]; uncountedGuardians?: string[] }

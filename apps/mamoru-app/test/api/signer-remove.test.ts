@@ -448,8 +448,8 @@ describe('#594: removing a signer (Worker)', () => {
       w.h.db.raw.query("INSERT OR REPLACE INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(acc.accountKey, wallet.toLowerCase())
       const ask = async () => {
         const r = await acc.post('/backup-owner/follow', { chainId })
-        const b = (await json(r)) as { code?: string; state?: string; prepared?: Parameters<typeof signed>[0] }
-        return { says: r.status === 200 ? b.state : `${r.status} ${b.code}`, prepared: b.prepared! }
+        const b = (await json(r)) as { code?: string; error?: string; state?: string; prepared?: Parameters<typeof signed>[0] }
+        return { says: r.status === 200 ? b.state : `${r.status} ${b.code}`, error: b.error, prepared: b.prepared! }
       }
       const send = async (prepared: Parameters<typeof signed>[0]) => {
         const r = await acc.post('/backup-owner/follow/submit', { chainId, ...signed(prepared) })
@@ -492,9 +492,10 @@ describe('#594: removing a signer (Worker)', () => {
         expect([wrong, (await f.ask()).says, f.asked()]).toEqual([wrong, UNREAD, []])
         expect(lines()).toEqual([`signer removal on ${chainId} held: ${why}`])
       }
-      // Base let it go by the same count, so one that is refused is for somebody to look at.
+      // Base let it go by the same count, so one that is refused is for somebody to look at. Nothing can be added until this Safe is as Base: the person is not told to.
       log.mockClear()
-      expect(await says({ home: [FILE], there: [] })).toBe(LAST)
+      const { says: said, error } = await (await followed({ home: [FILE], there: [] })).ask()
+      expect([said, error]).toEqual([LAST, `Your account on ${name} keeps this signer, because without it that account would be left with one way in. Nothing was changed there. Contact support before you change anything else.`])
       expect(lines()).toEqual([`[alert] signer removal on ${chainId} refused: the last way in there, and not on Base`])
       log.mockRestore()
     })

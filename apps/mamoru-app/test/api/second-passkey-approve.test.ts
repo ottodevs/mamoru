@@ -321,7 +321,30 @@ describe('RC-07: a passkey that cannot approve on another network is passed over
     // Base lets go of one only where two ways to sign are left on every network, so these are fewer than there are.
     expect(asked.length).toBeGreaterThan(40)
     expect(asked.filter((a) => a.endsWith('143')).length).toBeGreaterThan(10)
-  })
+  }, 60_000)
+
+  test('otto/mamoru#671: a Safe that could not let the signer go says so before Base is asked, whenever the second passkeys are switched off', async () => {
+    const owners = [WALLET, K2.proxy, SHARED]
+    const says: string[] = []
+    // Off from the n-th read of a chain on: n past the last one is never.
+    for (let n = 0; says.at(-1) !== `200 1 after ${n - 1}`; n++) {
+      const w = await both({ live: true, any: true, owners })
+      walletBackup(w)
+      w.chain[1] = { owners, nonce: 0n }
+      let reads = 0
+      w.onRead(async () => void (reads++ === n && w.flag('approve_any_passkey', false)))
+      const p = await w.post('/signers/remove/prepare', { owner: WALLET }, { hint: K1.credentialId })
+      const next = ((p.body.next ?? []) as { chainId: number }[]).map((x) => x.chainId).join()
+      says.push(p.status === 200 ? `200 ${next} ${reads <= n ? `after ${n}` : 'then'}` : `${p.status} ${p.body.code}`)
+      // Let go on Base, it goes on Ethereum too: both are asked for. Refused, nothing was prepared on either.
+      expect([n, says.at(-1)]).toEqual([n, expect.stringMatching(/^(200 1 (then|after \d+)|409 SIGNER_(OTHER_NETWORKS|LAST_METHOD))$/)])
+      expect([n, posts(w).length]).toEqual([n, p.status === 200 ? 1 : 0])
+      if (p.body.code === 'SIGNER_LAST_METHOD') expect(p.body.error).toStartWith('Your account on Ethereum would be left with one way in.')
+      expect(n).toBeLessThan(60)
+    }
+    // Switched off after Base's count and before the one of Ethereum.
+    expect(says).toContain('409 SIGNER_LAST_METHOD')
+  }, 60_000)
 
   test('no hint, or one that is no owner: the signer that asks a removal is one the Safe has', () => {
     const row = { chain_id: 8453 } as AccountRow

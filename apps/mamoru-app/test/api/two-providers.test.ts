@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from 'bun:test'
 import type { Address } from '@mamoru/domain'
 import { readFollowerOwners } from '../../src/api/accounts/backup-owner.ts'
+import { fundingRpcUrls } from '../../src/api/accounts/chain-funding.ts'
+import { providerUrls } from '../../src/api/accounts/other-chains.ts'
 import { ownerRpcCounts, ownerRpcUrls, readGuardiansTwice, readNonceTwice, readOwnersTwice } from '../../src/api/accounts/safe-owners.ts'
 import { K2, SHARED, world } from './second-passkey-world.ts'
 
@@ -25,13 +27,19 @@ test('the first two that are asked are of two providers, whatever the order they
   const { w } = await account()
   const at = (env: Record<string, string>, id: number) => ownerRpcUrls({ ...w.h.env, ...env }, id)
   expect(at({ MONAD_RPC_URLS: [A1, A2, B1].join() }, 143)).toEqual([A1, B1, A2])
-  expect(at({ BASE_RPC_URLS: [A1, A1, A2, B1, C1].join() }, 8453)).toEqual([A1, B1, C1, A2])
+  expect(at({ BASE_RPC_URLS: [A1, A1, A2, B1, C1].join() }, 8453)).toEqual([A1, B1, C1])
   // Ethereum has two settings: the order is the one of both.
-  expect(at({ ETHEREUM_RPC_URLS: [A1, A2].join(), ETH_RPC_URL: [A1, B1, C1].join() }, 1)).toEqual([A1, B1, C1, A2])
+  expect(at({ ETHEREUM_RPC_URLS: [A1, A2].join(), ETH_RPC_URL: [A1, B1, C1].join() }, 1)).toEqual([A1, B1, C1])
   expect(at({ MONAD_RPC_URLS: [B1, A1].join() }, 143)).toEqual([B1, A1])
   // Another provider is found after three addresses of the first, in either setting.
   const A3 = 'https://a3.one.test/rpc'
-  for (const env of [{ ETHEREUM_RPC_URLS: [A1, A2, A3, B1].join(), ETH_RPC_URL: A1 }, { ETHEREUM_RPC_URLS: '', ETH_RPC_URL: [A1, A2, A3, B1].join() }]) expect(at(env, 1)).toEqual([A1, B1, A2, A3])
+  for (const env of [{ ETHEREUM_RPC_URLS: [A1, A2, A3, B1].join(), ETH_RPC_URL: A1 }, { ETHEREUM_RPC_URLS: '', ETH_RPC_URL: [A1, A2, A3, B1].join() }]) expect(at(env, 1)).toEqual([A1, B1, A2])
+  // And by whoever reads a network from its setting, one provider or more.
+  const last = [A1, A2, A3, B1].join()
+  for (const urls of [providerUrls(last), fundingRpcUrls({ ...w.h.env, BASE_RPC_URLS: last }, 8453), fundingRpcUrls({ ...w.h.env, MONAD_RPC_URLS: last }, 143)]) expect(urls).toEqual([A1, B1, A2])
+  // A host with a final dot is that host, and an address is no name to cut: two that end alike are two.
+  const [dot, ip, ip2, ip6] = ['https://a2.one.test./rpc', 'https://10.0.0.1/rpc', 'https://10.9.0.1/rpc', 'https://[2001:db8::1]/rpc']
+  expect([providerUrls([A1, dot, B1].join()), providerUrls([ip, ip2, B1].join()), providerUrls([ip, `${ip}2`, ip6].join())]).toEqual([[A1, B1, dot], [ip, ip2, B1], [ip, ip6, `${ip}2`]])
   // The counts are of the three that are asked.
   expect(ownerRpcCounts({ ...w.h.env, MONAD_RPC_URLS: [A1, A2, B1].join(), BASE_RPC_URLS: [A1, A2, B1, C1].join(), ETHEREUM_RPC_URLS: A1, ETH_RPC_URL: A2 })).toEqual({ 1: { addresses: 2, domains: 1 }, 143: { addresses: 3, domains: 2 }, 8453: { addresses: 3, domains: 3 } })
 })

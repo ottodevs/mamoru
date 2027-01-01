@@ -39,21 +39,34 @@ async function pausedOf(fetcher: ChainFetch, url: string, registry: Registry, sa
 /**
  * The sessions enabled on `safe` and QuoterV2's answer for each of `swaps`, all from the first provider of `urls` that
  * answers every read (two providers' values are never combined) and has the Safe at `nonce`, the one the Stop spends; null when there is
- * none. otto/mamoru#670: a Stop of a later nonce could be sent weeks after, with the minimums of today. One provider is enough
- * for it: a second one that is down must not keep anybody from stopping Mamoru.
+ * none, AnotherNonce when those that answered have it at another one. otto/mamoru#670: a Stop of a later nonce could be sent weeks after,
+ * with the minimums of today. One provider is enough for it: a second one that is down must not keep anybody from stopping Mamoru.
  */
-export const readStopChain = (fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, swaps: readonly StopQuote[], nonce: string): Promise<{ enabled: Hex[]; quotes: bigint[] } | null> =>
+export const readStopChain = (fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, swaps: readonly StopQuote[], nonce: string): Promise<{ enabled: Hex[]; quotes: bigint[] } | AnotherNonce | null> =>
   fromOne(urls, registry, async (url) => {
-    const at = await nonceOf(fetcher, url, safe)
-    if (at.toString() !== nonce) {
-      console.error('stop prepared at another nonce', registry.chainId, `nonce ${nonce.slice(0, 40)}, the Safe is at ${at}`)
-      throw new Error('another nonce')
-    }
+    await atNonce(fetcher, url, safe, nonce)
     return { enabled: await enabledOf(fetcher, url, registry, safe), quotes: swaps.length ? await quotesOf(fetcher, url, registry, swaps) : [] }
-  })
+  }).catch(orAnotherNonce)
+
+/** otto/mamoru#670: what was prepared spends another nonce than the Safe is at, `now`. */
+export class AnotherNonce extends Error {
+  constructor(readonly now: bigint) {
+    super('another nonce')
+  }
+}
+export const orAnotherNonce = (e: unknown): AnotherNonce => {
+  if (e instanceof AnotherNonce) return e
+  throw e
+}
+
+/** Throws AnotherNonce when this provider has the Safe at another one than `nonce`. */
+export async function atNonce(fetcher: ChainFetch, url: string, safe: Address, nonce: string): Promise<void> {
+  const now = await nonceOf(fetcher, url, safe)
+  if (now.toString() !== nonce) throw new AnotherNonce(now)
+}
 
 /** Safe.nonce(): a transaction signed for any other cannot execute now. */
-export async function nonceOf(fetcher: ChainFetch, url: string, safe: Address): Promise<bigint> {
+async function nonceOf(fetcher: ChainFetch, url: string, safe: Address): Promise<bigint> {
   const raw = await rpc(fetcher, url, 'eth_call', [{ to: safe, data: encodeFunctionData({ abi: safeNonceAbi, functionName: 'nonce' }) }, 'latest'])
   return decodeFunctionResult({ abi: safeNonceAbi, functionName: 'nonce', data: raw as Hex })
 }
@@ -68,13 +81,17 @@ export const readMoveChain = (fetcher: ChainFetch, urls: readonly string[], regi
   }))
 
 async function fromOne<T>(urls: readonly string[], registry: Registry, read: (url: string) => Promise<T>): Promise<T | null> {
+  let other: AnotherNonce | undefined
   for (const [i, url] of urls.slice(0, MAX_PROVIDERS).entries()) {
     try {
       return await read(url)
-    } catch {
+    } catch (e) {
+      // One that is a block behind: the next one is asked too.
+      if (e instanceof AnotherNonce) other ??= e
       // The URL carries a key and a foreign error may quote it: the provider is named by its place in the list.
-      console.error('stop check read failed', registry.chainId, `provider ${i + 1} of ${urls.length}`)
+      else console.error('stop check read failed', registry.chainId, `provider ${i + 1} of ${urls.length}`)
     }
   }
+  if (other) throw other
   return null
 }

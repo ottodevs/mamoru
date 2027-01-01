@@ -259,18 +259,20 @@ export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_ke
 /**
  * otto/mamoru#613 (spec 018 RC-14), #671: a Safe of the account on another network as the rules read it (`statusThere`), from what two
  * providers of each network say of it and of the home now, with the owners Mamoru cannot sign with there left out of the count. `there`:
- * what was read of it, its nonce too. `going`: the guardian that is being taken off. With none it is a signer that the home let go already,
- * and the second passkeys that the home counted then count here with their flag off since: that Safe is left as the home is, and not
- * stuck behind it (#671). Null: not read, or whose its guardians are cannot be told.
+ * what was read of it, its nonce too. `going`: the guardian that is being taken off. `letGo`: a signer that the home let go already, so this
+ * Safe ends with the owners that the home has, and its second passkeys count with their flag off since (#671). That is never more than the
+ * home counted: one it did not count, with the flag off then too, was beside a wallet that it did, and that wallet is an owner here as well.
+ * Null: not read, or whose its guardians are cannot be told.
  */
-export async function waysInThere(c: Context<AppEnv>, row: AccountRow, at: { chainId: ChainThere; safe: Address }, going?: Address): Promise<{ status: DeployedStatus; there: WaysInAnswer } | null> {
+export async function waysInThere(c: Context<AppEnv>, row: AccountRow, at: { chainId: ChainThere; safe: Address }, { going, letGo = false }: { going?: Address; letGo?: boolean } = {}): Promise<{ status: DeployedStatus; there: WaysInAnswer } | null> {
   const teams = teamSafes(c.env)
   if (teams === 'unread') return null
   const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, at.safe)])
   if (home.kind !== 'safe' || read.kind !== 'safe') return null
-  const counted = await approvingThere(c.env.DB, row, read, !going)
+  const counted = await approvingThere(c.env.DB, row, read, letGo)
   if (!counted) return null
-  const said = statusThere({ safe: at.safe, chainId: at.chainId, read, onHome: home.guardians, teams, ...(going ? { going } : {}) })
+  const onHome = home.modules.filter((m) => m.on).length > 1 ? null : home.guardians
+  const said = statusThere({ safe: at.safe, chainId: at.chainId, read, onHome, teams, ...(going ? { going } : {}) })
   const status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
   return status?.state === 'deployed' ? { status, there: read } : null
 }
@@ -492,7 +494,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       const named = typeof at.safe === 'string' && isAddress(at.safe, { strict: false }) ? (getAddress(at.safe) as Address) : null
       const safe = named ?? ((at.chainId === ETHEREUM ? row.address : (await designCRow(c.env.DB, row))?.address) as Address | undefined)
       if (!safe || (at.chainId === ETHEREUM && !isAddressEqual(safe, row.address))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-      const read = await waysInThere(c, row, { chainId: at.chainId, safe }, guardian)
+      const read = await waysInThere(c, row, { chainId: at.chainId, safe }, { going: guardian })
       if (!read) return unread()
       ;({ status, there } = read)
     }

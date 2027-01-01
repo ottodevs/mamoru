@@ -14,8 +14,8 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
 import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
-import { nonceRefusal } from './safe-nonce.ts'
-import { readStopChain } from './stop-reads.ts'
+import { anotherNonce, nonceRefusal } from './safe-nonce.ts'
+import { AnotherNonce, readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { accountFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
@@ -354,6 +354,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       console.error(`return-home prepare for ${row.account_key} not checked: no chain read`)
       return apiError(c, 503, 'Mamoru could not check this transfer against the chain just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
     }
+    if (read instanceof AnotherNonce) return anotherNonce(c, `return home of ${row.account_key} on ${row.chain_id}`, input.safeNonce, read.now)
     // Equality at the block read: a balance that moved since the prepare is a stale prepare, built again on the next try.
     if (!/^[0-9]+$/.test(input.amountUsdc) || BigInt(input.amountUsdc) !== read.usdc) return refusedBuild(c, row, 'amount is not the Safe\'s USDC balance')
     const sessions = sessionSetMismatch(input.removeIds, read.enabled)
@@ -453,6 +454,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       console.error(`stop prepare for ${row.account_key} not checked: no chain read`)
       return apiError(c, 503, 'Mamoru could not check this Stop against the chain just now. Nothing was signed. Try again in a minute.', 'STOP_CHECK_UNAVAILABLE')
     }
+    if (read instanceof AnotherNonce) return anotherNonce(c, `Stop of ${row.account_key} on ${row.chain_id}`, input.safeNonce, read.now)
     const why = uncoveredSessions(input, read.enabled) ?? quoteFloorMismatch(swaps, read.quotes)
     return why ? refusedBuild(c, row, why) : null
   }

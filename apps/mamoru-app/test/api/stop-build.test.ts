@@ -192,16 +192,25 @@ describe('stop/prepare is rebuilt by the Worker (#430)', () => {
       const res = await (await world((safe) => offer(input(safe)), 200, POLICY, QUOTE, [], at).owner())('/stop/prepare')
       return [res.status, ((await res.json()) as { code?: string }).code]
     }
-    const [OK, LATER] = [[200, undefined], [503, 'STOP_CHECK_UNAVAILABLE']]
+    const [OK, LATER] = [[200, undefined], [502, 'BUILD_MISMATCH']]
     const log = spyOn(console, 'error').mockImplementation(() => {})
-    // The Stop spends nonce 4: its Safe is past it, or one or two short of it. Each leaves a line: one that repeats is an operator to look at.
+    // The Stop spends nonce 4: its Safe is past it, or one or two short of it. Ops is told of each: it is an operator to look at.
     for (const now of [5n, 3n, 2n]) expect([now, await stop({ 'https://a.test': now })]).toEqual([now, LATER])
-    const said = log.mock.calls.filter(([what]) => what === 'stop prepared at another nonce').map((l) => l.slice(1))
-    log.mockRestore()
-    expect(said).toEqual([5, 3, 2].map((now) => [8453, `nonce 4, the Safe is at ${now}`]))
+    const alerts = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.startsWith('[alert]')).map((l) => l.replace(/of \S+ /, ''))
+    expect(alerts()).toEqual([5, 3, 2].map((now) => `[alert] Stop on 8453 refused: the operator prepared nonce 4, the Safe is at ${now}`))
     // One provider that has the Safe there is enough, wherever it is in the list: nobody is kept from stopping by another that is down or behind.
     for (const other of [null, 3n]) for (const at of [{ 'https://a.test': other, 'https://b.test': 4n }, { 'https://b.test': 4n, 'https://a.test': other }]) expect([at, await stop(at)]).toEqual([at, OK])
-    expect(await stop({ 'https://a.test': 3n, 'https://b.test': 5n })).toEqual(LATER)
+    // And so it is when three addresses of one that is down are written before it.
+    expect(await stop({ 'https://a1.one.test': null, 'https://a2.one.test': null, 'https://a3.one.test': null, 'https://b1.two.test': 4n })).toEqual(OK)
+    log.mockClear()
+    for (const other of [null, 3n]) expect([other, await stop({ 'https://a.test': other, 'https://b.test': 5n })]).toEqual([other, LATER])
+    expect(alerts()).toHaveLength(2)
+    // Only the one that is down failed to read.
+    expect(log.mock.calls.filter(([l]) => l === 'stop check read failed')).toHaveLength(1)
+    // None that answered is nobody's word, and no alert.
+    expect(await stop({ 'https://a.test': null, 'https://b.test': null })).toEqual([503, 'STOP_CHECK_UNAVAILABLE'])
+    expect(alerts()).toHaveLength(2)
+    log.mockRestore()
   })
 
   test('#434: a Stop that leaves a session SmartSession lists as enabled is refused; one that revokes them all is passed on', async () => {

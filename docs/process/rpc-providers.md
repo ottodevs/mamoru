@@ -168,17 +168,22 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 
 The owners at a sign-in, the guardians, the nonce of an approval and the ways into a Safe are believed when two providers say the
 same. They come from `BASE_RPC_URLS`, `MONAD_RPC_URLS`, and `ETHEREUM_RPC_URLS` with `ETH_RPC_URL` after it. **Two addresses of one
-domain (its last two labels) are one provider.** The first address of each provider is asked before the second of any, and three
-at most. With one provider those reads never answer: adding or removing a signer, an activation and a recovery are a 503, and so is
-the sign-in of an account whose signers changed.
+domain (its last two labels) are one provider**, and an IP address is one of its own. Of each setting the first address of every
+provider goes before the second of any, and then the first three are used, by whoever reads that network: a Stop and the return of the
+money need one that answers, and with three addresses of one provider written first they would have asked that one alone. With one
+provider the reads that need two never answer: adding or removing a signer, an activation and a recovery are a 503, and so is the
+sign-in of an account whose signers changed.
 
 `curl -s https://app.mamoru.lol/api/config | jq .chainReads` says how many there are, with nothing of their addresses. `domains`
 needs to be 2 for each network, and 3 is what lets one of them be down.
 
+**`BASE_RPC_URLS` needs three domains.** A sign-in reads Base for an account whose signers changed, so with two a provider that is down
+leaves that person out of Mamoru until it is back. With two on Monad or Ethereum the person waits only for what changes there.
+
 ## App Worker: `ETHEREUM_RPC_URLS`
 
-- A list of `https` URLs separated by commas, tried in the order written. At most three are used; anything
-  that is not `https` is dropped.
+- A list of `https` URLs separated by commas, tried in the order written, but for a second address of one
+  provider, which goes after the first of every other. At most three are used; anything that is not `https` is dropped.
 - Keyed providers only. A public node can show an owner a notice that is not true.
 - Each answer is checked on its own: the chain id, the block and both balances come out of one call to
   Multicall3, so a provider on another chain is refused and the next one is asked.

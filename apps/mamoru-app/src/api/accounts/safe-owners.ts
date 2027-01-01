@@ -5,7 +5,7 @@ import { SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi } from '@mamoru/acco
 import { address, baseRegistry, registryFor, safeAbi } from '@mamoru/registry'
 import type { Env } from '../env.ts'
 import { fundingRpcUrls, ReadError, rpc } from './chain-funding.ts'
-import { MAX_PROVIDERS, providerUrls, type ChainFetch } from './other-chains.ts'
+import { MAX_PROVIDERS, providerOf, providersIn, providerUrls, type ChainFetch } from './other-chains.ts'
 
 // otto/mamoru#613 (spec 018 RC-07 to RC-09): the owners a Safe has on chain now, as sign-in and the account's list of
 // approving passkeys need them: said by two providers, or not read at all. One eth_call per provider: the chain id, the block,
@@ -32,10 +32,6 @@ export type OwnersRead = OwnersAnswer | Unread<OwnersAnswer>
 /** Providers that must say the same. */
 export const OWNERS_QUORUM = 2
 
-/** otto/mamoru#670: whose an address is, by its domain. Two addresses of one provider are one opinion: what one node of it says wrong, the other can. */
-const providerOf = (url: string): string => new URL(url).hostname.split('.').slice(-2).join('.')
-export const providersIn = (urls: readonly string[]): number => new Set(urls.map(providerOf)).size
-
 const multicallAbi = parseAbi([
   'struct Call3 { address target; bool allowFailure; bytes callData; }',
   'struct Result { bool success; bytes returnData; }',
@@ -46,17 +42,9 @@ const multicallAbi = parseAbi([
 /** The same address on every chain Mamoru uses. */
 const MULTICALL3 = address('Multicall3', baseRegistry)
 
-/**
- * The RPC pool of a chain the account may have a Safe on: Base, Monad, or Ethereum (the secret pool, then the public one), each address
- * once. In the order written, but for a second address of a provider, which goes after the first of every other: of those that are asked
- * (MAX_PROVIDERS), as many are of different providers as there are.
- */
+/** The RPC pool of a chain the account may have a Safe on: Base, Monad, or Ethereum (the secret pool, then the public one), as `providerUrls` orders it. */
 export function ownerRpcUrls(env: Env, chainId: number): string[] {
-  const urls = chainId === 1 ? [...providerUrls(env.ETHEREUM_RPC_URLS, Infinity), ...providerUrls(env.ETH_RPC_URL ?? ETH_RPC_DEFAULT, Infinity)] : fundingRpcUrls(env, chainId, Infinity)
-  const all = [...new Map(urls.map((u) => [new URL(u).href, u])).values()]
-  const first = new Map([...all].reverse().map((u) => [providerOf(u), u]))
-  const again = (u: string) => first.get(providerOf(u)) !== u
-  return [...all.filter((u) => !again(u)), ...all.filter(again)]
+  return chainId === 1 ? providerUrls(`${env.ETHEREUM_RPC_URLS ?? ''},${env.ETH_RPC_URL ?? ETH_RPC_DEFAULT}`) : fundingRpcUrls(env, chainId)
 }
 
 /**
@@ -66,7 +54,7 @@ export function ownerRpcUrls(env: Env, chainId: number): string[] {
 export function ownerRpcCounts(env: Env): Record<string, { addresses: number; domains: number }> {
   return Object.fromEntries(
     [1, 143, 8453].map((chainId) => {
-      const urls = ownerRpcUrls(env, chainId).slice(0, MAX_PROVIDERS)
+      const urls = ownerRpcUrls(env, chainId)
       return [chainId, { addresses: urls.length, domains: providersIn(urls) }]
     }),
   )

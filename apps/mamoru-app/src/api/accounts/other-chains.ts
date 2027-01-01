@@ -74,18 +74,34 @@ async function ethCall(fetcher: ChainFetch, url: string, to: Address, data: stri
 }
 
 /**
- * The provider pool from ETHEREUM_RPC_URLS: https URLs separated by commas or white space, tried in the order
- * written. Anything that is not an https URL is dropped, and only the first `most` are used.
+ * otto/mamoru#670: whose an address is, by its domain. Two addresses of one provider are one opinion, and go down together. An IP address
+ * is no domain, and is taken whole.
  */
-export function providerUrls(raw: string | undefined, most = MAX_PROVIDERS): string[] {
-  const urls = (raw ?? '').split(/[\s,]+/).filter((u) => {
+export const providerOf = (url: string): string => {
+  const host = new URL(url).hostname.replace(/\.+$/, '')
+  return host.startsWith('[') || /^\d+(\.\d+){3}$/.test(host) ? host : host.split('.').slice(-2).join('.')
+}
+export const providersIn = (urls: readonly string[]): number => new Set(urls.map(providerOf)).size
+
+/**
+ * The provider pool of a setting: https URLs separated by commas or white space, each once, and only the first MAX_PROVIDERS are used.
+ * Anything that is not an https URL is dropped. In the order written, but for a second address of a provider, which goes after the first of
+ * every other (otto/mamoru#670): of those that are used, as many are of different providers as there are.
+ */
+export function providerUrls(raw: string | undefined): string[] {
+  const urls = new Map<string, string>()
+  for (const u of (raw ?? '').split(/[\s,]+/)) {
     try {
-      return new URL(u).protocol === 'https:'
+      const { protocol, href } = new URL(u)
+      if (protocol === 'https:' && !urls.has(href)) urls.set(href, u)
     } catch {
-      return false
+      // Not a URL.
     }
-  })
-  return [...new Set(urls)].slice(0, most)
+  }
+  const all = [...urls.values()]
+  const first = new Map([...all].reverse().map((u) => [providerOf(u), u]))
+  const again = (u: string) => first.get(providerOf(u)) !== u
+  return [...all.filter((u) => !again(u)), ...all.filter(again)].slice(0, MAX_PROVIDERS)
 }
 
 type Balances = { block: number; usdc: string; eth: string }
