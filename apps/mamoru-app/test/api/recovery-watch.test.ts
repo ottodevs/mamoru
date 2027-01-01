@@ -444,7 +444,7 @@ describe('claimCancelled: the cancel only hides the recovery it stopped, the cha
     await storeRecoveries(db, waits(), at(0))
     const said: string[] = []
     const log = console.error
-    console.error = (...a: unknown[]) => void said.push(a.join(' '))
+    console.error = (...a: unknown[]) => void (a.join(' ').startsWith('recovery-watch: the answer to a cancel') && said.push(a.join(' ')))
     try {
       // The one it stopped still waits: alone, or in the list. A first one that the list does not have; a list with nothing first.
       for (const o of [{ request: q(DUE) }, { request: q(DUE + 9), requests: [q(DUE + 9), q(DUE)] }, { request: q(DUE + 9), requests: [q(DUE + 8)] }, { request: q(DUE + 9), requests: [] }, { request: null, requests: [q(DUE + 9)] }]) expect(await claimCancelled(db, done(o), HERE, at(1))).toBe(false)
@@ -781,7 +781,7 @@ describe('the Safes besides the home (#652)', () => {
     db.raw.exec('ALTER TABLE recovery_requests_by_module DROP COLUMN home_key')
     const err = spyOn(console, 'error').mockImplementation(() => {})
     await expect(watchedAsOf(db, a, 143, safe)).resolves.toBe(false)
-    expect(err.mock.calls.length).toBe(1)
+    expect(err.mock.calls.filter((c) => String(c[0]).includes('home_key')).length).toBe(1)
     err.mockRestore()
     const broken = { ...db, prepare: () => ({ bind: () => ({ first: async () => Promise.reject(new Error('D1_ERROR: overloaded')) }) }) } as unknown as typeof db
     await expect(watchedAsOf(broken, a, 143, safe)).rejects.toThrow('overloaded')

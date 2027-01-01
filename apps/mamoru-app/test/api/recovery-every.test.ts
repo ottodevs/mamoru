@@ -234,7 +234,7 @@ describe('a recovery of every Safe of the account (#613)', () => {
       const c = await challenge(w)
       const err = spyOn(console, 'error').mockImplementation(() => {})
       const said = await answer(await w.post('/targets', await shown(c)))
-      const alerts = err.mock.calls.filter((l) => String(l[0]).startsWith('[alert]')).length
+      const alerts = err.mock.calls.filter((l) => String(l[0]).startsWith('[alert] guardian-recovery')).length
       err.mockRestore()
       expect([i, ...said, alerts]).toEqual([i, 502, 'BUILD_MISMATCH', 1])
       expect(rowOf(w, c.nonce).targets_json).toBeNull()
@@ -447,7 +447,7 @@ describe('a recovery of every Safe of the account (#613)', () => {
       err.mockClear()
       const c = await challenge(w)
       const said = await answer(await w.post('/targets', await shown(c)))
-      const alerts = err.mock.calls.map((l) => l.join(' ')).filter((l) => l.startsWith('[alert]'))
+      const alerts = err.mock.calls.map((l) => l.join(' ')).filter((l) => l.startsWith('[alert] guardian-recovery'))
       return [...said, rowOf(w, c.nonce).targets_json !== null, alerts.map((l) => l.split(': ').slice(1).join(': ')).join()]
     }
     try {

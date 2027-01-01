@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, mayHoldMoney, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, mayHoldMoney, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf, whyBehind } from '../lib/recovery-flow.ts'
 import { knownOwners } from '../lib/recovery-owners.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
@@ -64,6 +64,18 @@ function FilePick({ id, label, name, none, bad = false, onPick, testid }: { id: 
 
 const Alarm = ({ children }: { children: ReactNode }) => (
   <div role="alert">{children ? <p className="rc-alarm" data-testid="recover-error">{children}</p> : null}</div>
+)
+const Support = () => (
+  <a className="ink-lk" href="/help">
+    {copy.support}
+  </a>
+)
+/** What went wrong, and the way to support when its text names it. */
+const Problem = ({ of }: { of: RecoveryProblem | null }) => (
+  <>
+    <Alarm>{of?.text}</Alarm>
+    {of?.help ? <div><Support /></div> : null}
+  </>
 )
 
 /** About the networks that stay behind, or the owners that the Safe of one of them will have. */
@@ -544,7 +556,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
             </button>
           </div>
         </div>
-        <Alarm>{problem?.text}</Alarm>
+        <Problem of={problem} />
         <div className="ink-acts">
           <button type="submit" className="ink-act" disabled={busy !== null} aria-busy={busy !== null || undefined} data-testid="recover-use-file">
             {busy ? copy[busy] : one ? copy.start : copy.continue}
@@ -555,12 +567,12 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       leave && 'safes' in leave ? (
         <div data-testid="recover-leave">
           <h3 tabIndex={-1}>{copy.leaveTitle(leave.safes.map((s) => s.network))}</h3>
-          {new Set(leave.safes.map((s) => s.reason)).size === 1 ? (
-            <p className="ink-sub">{copy.leaveWhy[leave.safes[0]!.reason]}</p>
+          {new Set(leave.safes.map(whyBehind)).size === 1 ? (
+            <p className="ink-sub">{whyBehind(leave.safes[0]!)}</p>
           ) : (
             leave.safes.map((s) => (
               <p className="ink-sub" key={`${s.chainId}:${s.safe}`}>
-                {copy.leaveWhyOn(s.network, copy.leaveWhy[s.reason])}
+                {copy.leaveWhyOn(s.network, whyBehind(s))}
               </p>
             ))
           )}
@@ -589,7 +601,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       ) : (
         <div className="rc-form">
           <p className="ink-sub">{problem?.signsIn ? copy.kept : made ? copy.made : copy.passkeyBody}</p>
-          <Alarm>{problem?.text}</Alarm>
+          <Problem of={problem} />
           <div className="ink-acts">
             {problem?.signsIn && !busy ? (
               <>
@@ -635,9 +647,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
         {canSignIn ? <div className="ink-flow">{signInButton}</div> : null}
         {progress.state === 'taken' || progress.targets.some((t) => t.held === 'home-changed') ? (
           <div className="ink-flow">
-            <a className="ink-lk" href="/help">
-              {copy.support}
-            </a>
+            <Support />
           </div>
         ) : null}
         {progress.state === 'unsettled' ? (

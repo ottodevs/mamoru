@@ -160,10 +160,10 @@ which can then do everything the first passkey did.
   would not refuse it. Before any request of the module is signed the browser asks the network of that Safe itself,
   by three nodes of different operators, that the module is on, that the file is a guardian there and which nonce
   comes next. Each node says the three of one block, and what two of them say alike counts. It signs no request when
-  no two of them say the same, or when they say other than the list: by the Worker's word alone the file could sign
-  for a later nonce, good long after this recovery is over. When only the nonce differs and theirs is the one before,
-  the page says that the network is not up to date yet. When the person was asked about a Safe that stays behind
-  (RC-22), the nodes are asked again after the answer.
+  no two of them say the same within 20 seconds, or when they say other than the list: by the Worker's word alone the
+  file could sign for a later nonce, good long after this recovery is over. Either side can be the one that is wrong or
+  behind, so the page says that the two differ and not which one, and how to reach support. When the person was asked
+  about a Safe that stays behind (RC-22), the nodes are asked again after the answer.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
@@ -172,15 +172,18 @@ which can then do everything the first passkey did.
   text names it as left out and the chain shows it does not hold the file, or holds beside it a guardian that Mamoru
   did not add, or asks for two of them, or has two recovery modules on. That one is left out, whatever waits on it: a
   refusal would keep the home from being recovered for as long as it is so. At home it refuses the start. The browser
-  asks the nodes of RC-20 whether the reason of any other Safe that is left out is so. When the file is a guardian
-  there on a module that is on, the passkey factory is there after all, or there is a Safe where none was said to be,
-  it signs nothing. One that the list does not name at all is not asked about: on Ethereum it can be one that somebody
-  else deployed (RC-10), with the file as guardian when the account was created with it, and a refusal would let
-  anybody hold back the home's recovery. A Safe that was set up and stays behind stops the start until the person
-  leaves it out by name, whatever it is said to hold: Mamoru reads the network's coin and what its registry names, and
-  nothing tells it of anything else. One that was never set up stops it only when it holds some of those, or that
-  could not be read. No Safe is added to the account while an attempt is open. The recovery of one Safe alone (RC-37)
-  has its own check instead of this list.
+  asks the nodes of RC-20 whether the reason of each Safe that is left out is so. It signs nothing when two of them say
+  that it is not: the file is a guardian there on a module that is on, and was said not to be; or it is not, or it
+  recovers that Safe alone, and another guardian was said to keep it behind; or the passkey factory is there after
+  all, or a Safe where none was said to be. When no two of them say the same of it, the start is not refused, or two
+  nodes that are down on one network would keep the home from being recovered: the person is told that it could not be
+  checked and that it stays behind if they go on. One that the list does not name at all is not asked about: on
+  Ethereum it can be one that somebody else deployed (RC-10), with the file as guardian when the account was created
+  with it, and a refusal would let anybody hold back the home's recovery. A Safe that was set up and stays behind stops
+  the start until the person leaves it out by name, whatever it is said to hold: Mamoru reads the network's coin and
+  what its registry names, and nothing tells it of anything else. One that was never set up stops it only when it holds
+  some of those, or that could not be read, or the nodes could not say that it is not there. No Safe is added to the
+  account while an attempt is open. The recovery of one Safe alone (RC-37) has its own check instead of this list.
 - **RC-23** Nothing is sent until every target passes its check (the file is its guardian, the module is on, no request
   waits, the nonce is the signed one, the factory has code, the call simulates) and every operator has stored its
   signed requests. The home's operator then records one decision, send or drop, that is never changed. The others

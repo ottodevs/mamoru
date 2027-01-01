@@ -203,7 +203,8 @@ describe('a set-up on another Safe of the account (#613)', () => {
     const said = spyOn(console, 'error').mockImplementation(() => {})
     try {
       for (const by of [1, 2, -1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'CHAIN_UNREADABLE'])
-      expect(said.mock.calls.map((c) => String(c[0]))).toEqual(Array(3).fill(`guardian setup on 1 refused for ${w.key}: another nonce`))
+      // Another test file can write a line of its own meanwhile.
+      expect(said.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('guardian setup on'))).toEqual(Array(3).fill(`guardian setup on 1 refused for ${w.key}: another nonce`))
     } finally {
       said.mockRestore()
     }

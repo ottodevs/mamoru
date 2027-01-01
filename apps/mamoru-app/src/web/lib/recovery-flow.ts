@@ -33,9 +33,11 @@ export type RecoveryProgress = {
   leftOut: { chainId: number; network: string; safe: Address }[]
 }
 
-export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean }
-/** The person is asked about one of these. What was set up can hold something that Mamoru does not read; where nothing was, only what it did read counts. */
-export const mayHoldMoney = (s: Pick<LeftOutSafe, 'reason' | 'hasMoney'>): boolean => s.hasMoney || s.reason !== 'not-deployed'
+export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean; /** Its network did not say whether the reason is so. */ unread?: true }
+/** The person is asked about one of these. What was set up can hold something that Mamoru does not read; where nothing was, only what it did read counts, unless nobody could check that. */
+export const mayHoldMoney = (s: Pick<LeftOutSafe, 'reason' | 'hasMoney' | 'unread'>): boolean => s.hasMoney || s.reason !== 'not-deployed' || !!s.unread
+/** Why one stays behind, in the question about it. */
+export const whyBehind = (s: Pick<LeftOutSafe, 'reason' | 'unread'>): string => (s.unread ? recoveryCopy.leaveUnread : recoveryCopy.leaveWhy[s.reason])
 
 export type RecoveryStart = { attempt: string; progress: RecoveryProgress }
 
@@ -113,6 +115,8 @@ export const recoveryCopy = {
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Recovery was changed there outside Mamoru, so your file alone is not enough.' } satisfies Record<LeftOutWhy, string>,
+  /** The reason is Mamoru's word alone. */
+  leaveUnread: 'It could not be checked just now. If you go on, it stays behind.',
   /** More than one network, each for its own reason. */
   leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
   /** Also for one whose balance nobody could read, or that reads as empty. */
@@ -170,8 +174,8 @@ export const recoveryCopy = {
   gone: 'Mamoru has no record of the recovery this device started. It may still arrive, so keep your new passkey.',
 }
 
-/** What went wrong, and which screen can fix it. `anew`: only with another passkey, so this one is let go. `signsIn`: this one opens the account already. */
-export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string; anew?: true; signsIn?: true }
+/** What went wrong, and which screen can fix it. `anew`: only with another passkey, so this one is let go. `signsIn`: this one opens the account already. `help`: the text names support. */
+export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string; anew?: true; signsIn?: true; help?: true }
 
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && 'code' in e && typeof e.code === 'string' ? e.code : '')
 
@@ -191,7 +195,7 @@ export function recoveryProblem(e: unknown, made: boolean, out = mayArrive(e)): 
   if (code === 'RECOVERY_ON_ITS_WAY') return { at: 'passkey', text: recoveryCopy.onItsWay }
   const p = problemOf(code, made, (nothing, why) => (out ? why : nothing))
   const kept = made && ['file', 'password'].includes(p.at)
-  if (out) return { at: p.at, text: `${p.text} ${recoveryCopy.stillOut}`, ...(p.signsIn ? { signsIn: true } : {}) }
+  if (out) return { at: p.at, text: `${p.text} ${recoveryCopy.stillOut}`, ...(p.signsIn ? { signsIn: true } : {}), ...(p.help ? { help: true } : {}) }
   return { ...p, text: `${p.text}${kept ? ` ${recoveryCopy.kept}` : ''}` }
 }
 
@@ -209,7 +213,7 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? say('The new passkey could not sign, so nothing was started. Try again.', 'The new passkey could not sign. Try again.') : 'The new passkey could not be made. Try again.' }
   if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: say('Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.', 'Mamoru prepared something other than this recovery, so this try was not signed. Reload the page and try again.') }
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: say('One network could not take the request, so nothing was sent. Try again later.', 'One network could not take the request. Try again later.') }
-  if (code === 'RECOVERY_OTHER_GUARDIANS') return { at: 'passkey', text: say('The recovery of this account was changed outside Mamoru, so your file alone is not enough here. Nothing was sent. Contact support.', 'The recovery of this account was changed outside Mamoru, so your file alone is not enough here. Contact support.') }
+  if (code === 'RECOVERY_OTHER_GUARDIANS') return { at: 'passkey', help: true, text: say('The recovery of this account was changed outside Mamoru, so your file alone is not enough here. Nothing was sent. Contact support.', 'The recovery of this account was changed outside Mamoru, so your file alone is not enough here. Contact support.') }
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: `${say('A recovery of this account already waits, with another passkey.', 'A recovery of this account already waits, and it may be with another passkey.')} ${recoveryCopy.notYours}` }
   if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }
@@ -218,12 +222,13 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
   if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
   if (code === 'CHAIN_UNREADABLE' || code === 'RECOVERY_READ_UNAVAILABLE') return { at: 'passkey', text: say('The account could not be read, so nothing was sent. Try again in a minute.', 'The account could not be read. Try again in a minute.') }
-  if (code === 'RECOVERY_NETWORK_BEHIND') return { at: 'passkey', text: say('A network does not show the last change of your account yet, so nothing was sent. Try again in a minute.', 'A network does not show the last change of your account yet. Try again in a minute.') }
+  // Which of them is wrong is not known: a node can be behind, and so can Mamoru.
+  if (code === 'RECOVERY_NETWORKS_DIFFER') return { at: 'passkey', help: true, text: `${say('Mamoru and a network do not say the same of your account, so nothing was sent.', 'Mamoru and a network do not say the same of your account.')} If it was changed just now, try again in a minute. If it happens again, contact support.` }
   // Of one Safe alone.
   if (code === 'RECOVERY_ONE_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. If it did, this page shows it in a few minutes.' }
   if (code === 'RECOVERY_HOME_FIRST') return { at: 'passkey', text: 'Your account on Base is not recovered yet, so nothing was sent. Try again when it is.' }
   if (code === 'RECOVERY_NOT_BEHIND') return { at: 'passkey', text: 'This account has the new owners already, or a recovery of it runs. Nothing was sent.' }
-  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', text: 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour. If it happens again, contact support.' }
+  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', help: true, text: 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour. If it happens again, contact support.' }
   if (code === 'RECOVERY_TOO_MANY_OWNERS') return { at: 'passkey', text: 'Your account has more than 10 signers on Base, and one network alone can be given 10 at most, so nothing was sent. Remove some of them on Base first.' }
   // Never the message of an error: it may carry what it was given, the password included.
   return { at: 'passkey', text: say('The recovery could not be started. Try again.', 'This try failed. Try again.') }

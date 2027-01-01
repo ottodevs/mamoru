@@ -122,7 +122,7 @@ function signDigest(key: Uint8Array, digest: Hex): Hex {
  * it is not; the request is not signed then. The module it is signed for.
  */
 export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian: Address, newOwner: Address): Address {
-  const registry = t.chainId === BASE && c.chainIds.includes(BASE) ? registryFor(BASE) : null
+  const registry = t.chainId === BASE ? registryFor(BASE) : null
   const module = registry && preparedModule(t.module, registry)
   const ok =
     !!module &&
@@ -138,16 +138,17 @@ export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian:
 }
 
 /**
- * otto/mamoru#642 (spec 018 RC-20): each network says itself, by two nodes, that the file is a guardian of that Safe now and which request
+ * otto/mamoru#642 (spec 018 RC-20): each network says itself, by two of three nodes, that the file is a guardian of that Safe now and which request
  * comes next, before the file signs one. By Mamoru's word alone it could sign one for later, good when this recovery is long over. And that a Safe
- * that stays behind is not one that the file recovers.
+ * that stays behind is not one that the file recovers; the networks where that could not be read are given back. The Worker has had the proof of the
+ * file by then, and no request.
  */
-async function onChain(named: Named, guardian: Address, read: StartOptions['chain']): Promise<void> {
-  const is = await (read ?? (async (...a) => (await import('./recovery-nodes.ts')).asNamed(...a)))(named, guardian).catch(() => {
+async function onChain(named: Named, guardian: Address, read: StartOptions['chain']): Promise<SafeChainId[]> {
+  const { same, unread } = await (read ?? (async (...a) => (await import('./recovery-nodes.ts')).asNamed(...a)))(named, guardian).catch(() => {
     throw new RecoveryRequestError('CHAIN_UNREADABLE', 'The account could not be read from its networks. The request was not signed.')
   })
-  if (is === 'behind') throw new RecoveryRequestError('RECOVERY_NETWORK_BEHIND', 'A network does not show yet what Mamoru saw of this account. The request was not signed.')
-  if (is !== 'same') throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru prepared something other than what the networks say of this account. The request was not signed.')
+  if (!same) throw new RecoveryRequestError('RECOVERY_NETWORKS_DIFFER', 'Mamoru and a network do not say the same of this account. The request was not signed.')
+  return unread
 }
 
 export const askChallenge = async (account: Address, send: Post = post): Promise<RecoveryChallenge> => (await send('/api/recovery/challenge', { account })) as RecoveryChallenge
@@ -177,6 +178,8 @@ const begin = async (opts: StartOptions) => ({ newOwner: recoveryPasskeyOwner(Bi
  */
 export async function startRecoveryWithFile(opts: StartOptions): Promise<RecoveryStarted & { attempt: string; waitSeconds: number }> {
   const { send, guardian, newOwner, c } = await begin(opts)
+  // The page speaks of Base, and the text that the file signs names every network of the challenge.
+  if (String(c.chainIds) !== String(BASE)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another network. Nothing was signed.')
   const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, waitSeconds: c.waitSeconds, nonce: c.nonce, issuedAt: c.issuedAt })
   // The new passkey signs the nonce first (one prompt), so the file is opened only for a passkey that works.
   const assertion = await (opts.assert ?? assertNewPasskey)(opts.newPasskey.credentialId, c.nonce, c.rpId)
@@ -201,8 +204,9 @@ export async function startRecoveryWithFile(opts: StartOptions): Promise<Recover
 /**
  * otto/mamoru#613 (spec 018 RC-20 to RC-23): the same for every Safe of the account, from one opening of the file. It signs first that
  * it is held here, and the server says which Safes it recovers and which it leaves out; `leaveOut` is asked about those
- * when one of them may hold money, with the file open, and false stops it. Then the browser builds the text that names each of them and the request of each target, for the owner it
- * derived itself, and the file signs them. The rest is as in `startRecoveryWithFile`; it starts on every Safe, or on none.
+ * when one of them may hold money or could not be checked, with the file open, and false stops it. Then the browser builds the text that
+ * names each of them and the request of each target, for the owner it derived itself, and the file signs them. The rest is as in
+ * `startRecoveryWithFile`; it starts on every Safe, or on none.
  */
 export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }): Promise<RecoveryStart> {
   const { send, guardian, newOwner, c } = await begin(opts)
@@ -216,11 +220,14 @@ export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes
       opts.preparing?.()
       const list = recoveryTargetsOf(await send('/api/recovery/targets', { account: c.account, nonce: c.nonce, guardian, proof: sign(fileProofMessage(said)) }), c.account)
       if (!list) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru listed something other than the Safes of this account. The request was not signed.')
-      await onChain(list, guardian, opts.chain)
-      if (list.leftOut.some(mayHoldMoney)) {
-        if (!(await opts.leaveOut(list.leftOut.map((s) => ({ ...s, network: SAFE_NETWORKS[s.chainId] }))))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
-        // That question has no time limit, and the networks go on meanwhile.
-        await onChain(list, guardian, opts.chain)
+      // Asked once, and again only when one more could not be checked. The question has no time limit, so the networks are read after each answer.
+      const told = new Set<SafeChainId>()
+      for (let asks = list.leftOut.some(mayHoldMoney); ; asks = false) {
+        const unread = await onChain(list, guardian, opts.chain)
+        if (!asks && unread.every((id) => told.has(id))) break
+        for (const id of unread) told.add(id)
+        const safes = list.leftOut.map((s) => ({ ...s, network: SAFE_NETWORKS[s.chainId], ...(unread.includes(s.chainId) && { unread: true as const }) }))
+        if (!(await opts.leaveOut(safes))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
       }
       return {
         proof: sign(everyRecoveryMessage({ ...said, newOwner, ...list })),

@@ -35,7 +35,7 @@ describe('one Safe recovered alone, browser (#613)', () => {
     let yes = true
     const asked: OwnerSet[] = []
     const read: unknown[] = []
-    let says: 'same' | 'behind' | 'other' | Error = 'same'
+    let says: boolean | Error = true
     const go = (over: Partial<Parameters<typeof recoverOneSafe>[0]> = {}) =>
       recoverOneSafe({
         account: SAFE,
@@ -60,7 +60,7 @@ describe('one Safe recovered alone, browser (#613)', () => {
           steps.push('networks')
           read.push([named, guardian])
           if (says instanceof Error) throw says
-          return says
+          return { same: says, unread: [] }
         },
         preparing: () => void steps.push('used'),
         owners: async (set) => (steps.push('owners?'), asked.push(set), yes),
@@ -101,11 +101,11 @@ describe('one Safe recovered alone, browser (#613)', () => {
     // otto/mamoru#642: the network of that Safe says something else of it than Mamoru, or nobody knows. Nothing of it is signed.
     home = { owners: [NEW, K2], threshold: 1 }
     expect(read.at(-1)).toEqual([{ targets: [alone.target] }, f.address])
-    for (const [other, want] of [['other', 'BUILD_MISMATCH'], ['behind', 'RECOVERY_NETWORK_BEHIND'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+    for (const [other, want] of [[false, 'RECOVERY_NETWORKS_DIFFER'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
       says = other
       expect(await again()).toEqual([want, 'networks'])
     }
-    says = 'same'
+    says = true
     // Base is not read, or there are too many of them: the file is not opened, and Mamoru is asked nothing.
     for (const [e, want] of [[new Error('down'), 'CHAIN_UNREADABLE'], [Object.assign(new Error('11 owners'), { code: 'RECOVERY_TOO_MANY_OWNERS' }), 'RECOVERY_TOO_MANY_OWNERS']] as const) {
       home = e

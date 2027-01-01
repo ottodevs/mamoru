@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress, recoverMessageAddress, recoverTypedDataAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
+import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { everyRecoveryMessage, fileProofMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { assertNewPasskey, checkPrepared, RecoveryRequestError, startEveryRecovery, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
@@ -29,11 +30,11 @@ describe('recovery with the recovery file, browser (#497)', () => {
       return { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1765447200' }
     }
     const read: unknown[] = []
-    let says: 'same' | 'behind' | 'other' | Error = 'same'
+    let says: boolean | Error = true
     const chain = async (named: Named, guardian: Address) => {
       read.push([named, guardian])
       if (says instanceof Error) throw says
-      return says
+      return { same: says, unread: [] }
     }
     const done = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })
     expect(done.state).toBe('requested')
@@ -47,21 +48,28 @@ describe('recovery with the recovery file, browser (#497)', () => {
 
     // otto/mamoru#642: Base says itself that this is the next request of this file there. When it does not, or nobody knows, nothing is signed.
     expect(read).toEqual([[{ targets: [{ chainId: 8453, safe: SAFE, module: RECOVERY_MODULE, recoveryNonce: '2' }] }, f.address]])
-    for (const [other, code] of [['other', 'BUILD_MISMATCH'], ['behind', 'RECOVERY_NETWORK_BEHIND'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+    for (const [other, code] of [[false, 'RECOVERY_NETWORKS_DIFFER'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
       calls.length = 0
       says = other
       const e = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) }).catch((x: unknown) => x)
       expect([(e as RecoveryRequestError).code, calls.map((x) => x.path)]).toEqual([code, ['/api/recovery/challenge', '/api/recovery/prepare']])
     }
 
-    // The page speaks of Base: a request for another network is not signed, whatever the challenge named.
-    says = 'same'
+    // The page speaks of Base: a request for another network is not signed.
+    says = true
     calls.length = read.length = 0
     const onBase = prepared
     prepared = (body) => ({ ...onBase(body), chainId: 1, recoveryHash: recoveryHash({ chainId: 1, safe: SAFE, newOwners: [owner], nonce: 2n, module: RECOVERY_MODULE }) })
-    c.chainIds = [8453, 1]
     const elsewhere = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) }).catch((x: unknown) => x)
     expect([(elsewhere as RecoveryRequestError).code, calls.length, read]).toEqual(['BUILD_MISMATCH', 2, []])
+    // And a challenge that names another one: the text that the file signs would name it. Neither the passkey nor the file signs anything.
+    for (const chainIds of [[8453, 1], [1], [1, 8453], [], ['8453,1'], undefined]) {
+      calls.length = 0
+      c.chainIds = chainIds as number[]
+      let prompts = 0
+      const other = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => (prompts++, Promise.reject(new Error('asked'))) }).catch((e: unknown) => e)
+      expect([chainIds, (other as RecoveryRequestError).code, calls.map((x) => x.path), prompts]).toEqual([chainIds, 'BUILD_MISMATCH', ['/api/recovery/challenge'], 0])
+    }
     c.chainIds = [8453]
 
     // A prepare for another owner: nothing is signed, no request is sent.
@@ -105,9 +113,10 @@ describe('recovery with the recovery file, browser (#497)', () => {
     const asked: unknown[] = []
     let answer = true
     const read: unknown[] = []
-    let says: 'same' | 'behind' | 'other' | Error = 'same'
-    /** What they say after the question. */
-    let then = 'same' as 'same' | 'behind' | 'other' | Error
+    type Says = boolean | number[] | Error
+    let says: Says = true
+    /** What they say after the question, and after another one. */
+    let then: Says[] = [true]
     const go = () =>
       startEveryRecovery({
         account: SAFE,
@@ -123,11 +132,12 @@ describe('recovery with the recovery file, browser (#497)', () => {
         preparing: () => void steps.push('used'),
         sending: (attempt) => void steps.push(`sending ${attempt === c.nonce}`),
         chain: async (named, guardian) => {
-          const now = steps.includes('left out?') ? then : says
+          const times = steps.filter((x) => x === 'left out?').length
+          const now = times ? then[Math.min(times, then.length) - 1]! : says
           steps.push('networks')
           read.push([named, guardian])
           if (now instanceof Error) throw now
-          return now
+          return { same: now !== false, unread: (Array.isArray(now) ? now : []) as SafeChainId[] }
         },
         leaveOut: async (safes) => {
           steps.push('left out?')
@@ -164,14 +174,14 @@ describe('recovery with the recovery file, browser (#497)', () => {
     expect([await again(), steps.at(-1)]).toEqual(['RECOVERY_LEFT_OUT', 'left out?'])
     // otto/mamoru#642: a network says something else of a Safe than Mamoru, or nobody knows. Nobody is asked anything, and nothing is signed.
     answer = true
-    for (const [other, code] of [['other', 'BUILD_MISMATCH'], ['behind', 'RECOVERY_NETWORK_BEHIND'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+    for (const [other, code] of [[false, 'RECOVERY_NETWORKS_DIFFER'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
       says = other
       expect([await again(), steps.at(-1), asked]).toEqual([code, 'networks', []])
       // They change, or go, while the person reads.
-      says = 'same'
-      then = other
+      says = true
+      then = [other]
       expect([await again(), steps.slice(-3)]).toEqual([code, ['networks', 'left out?', 'networks']])
-      then = 'same'
+      then = [true]
     }
     answer = false
     // Nothing is left out, or one that was never set up and has nothing: nobody is asked, so its networks are once, and the text says it all the same.
@@ -181,6 +191,27 @@ describe('recovery with the recovery file, browser (#497)', () => {
       expect([await again(), asked, steps.filter((s) => s === 'networks').length]).toEqual(['ok', [], 1])
       expect((bodies.start as { proof: { message: string } }).proof.message).toBe(everyRecoveryMessage({ ...said, newOwner: owner, ...list, leftOut }))
     }
+    // A Safe that stays behind and that its network says nothing of holds nobody back: the person is told that it was not checked, whatever Mamoru says of it.
+    const sibling = { ...out!, chainId: 1 as const, safe: SAFE }
+    const empty = { reason: 'not-deployed' as const, hasMoney: false }
+    listed = { targets: list.targets.slice(0, 1), leftOut: [{ ...sibling, ...empty }, { ...out!, ...empty }] }
+    const told = () => (asked as { chainId: number; unread?: true }[][]).map((l) => l.map((s) => [s.chainId, s.unread]))
+    says = [143]
+    expect([await again(), told()]).toEqual(['RECOVERY_LEFT_OUT', [[[1, undefined], [143, true]]]])
+    answer = true
+    // Once, while it stays so, and no more when it answers in the end.
+    for (const after of [[143], true] as Says[]) {
+      then = [after]
+      expect([await again(), told(), steps.filter((s) => s === 'networks').length]).toEqual(['ok', [[[1, undefined], [143, true]]], 2])
+    }
+    // Again for another one that stopped answering meanwhile, and not for the first one once more.
+    then = [[1], [143]]
+    expect([await again(), told(), steps.filter((s) => s === 'networks').length]).toEqual(['ok', [[[1, undefined], [143, true]], [[1, true], [143, undefined]]], 3])
+    then = [false]
+    expect([await again(), steps.at(-1)]).toEqual(['RECOVERY_NETWORKS_DIFFER', 'networks'])
+    says = true
+    then = [true]
+    answer = false
     // One of them has: it is asked about all.
     listed = { targets: list.targets.slice(0, 1), leftOut: [{ ...out!, chainId: 1, safe: SAFE, hasMoney: false }, out] }
     expect([await again(), (asked as { chainId: number }[][]).map((l) => l.map((s) => s.chainId))]).toEqual(['RECOVERY_LEFT_OUT', [[1, 143]]])

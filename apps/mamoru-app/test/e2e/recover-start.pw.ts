@@ -218,7 +218,7 @@ test('an account with a Safe elsewhere, or with a recovery that waits: said, and
 
 test('Base itself says that another request comes next, or no two of its nodes say the same: nothing is signed, and the passkey is kept; one that is down stops nobody', async ({ page }) => {
   await toStart(page, first.named, first.file)
-  for (const [nodes, text] of [[[1, 1, 0], 'so the request was not signed'], [[0, 1, null], 'The account could not be read, so nothing was sent.']] as const) {
+  for (const [nodes, text] of [[[1, 1, 0], 'Mamoru and a network do not say the same of your account, so nothing was sent.'], [[0, 1, null], 'The account could not be read, so nothing was sent.']] as const) {
     await tell({ nodes })
     await page.getByTestId('recover-start').click()
     await expect(problem(page)).toContainText(text, { timeout: 30_000 })

@@ -8,7 +8,7 @@ const same = (a: unknown, b: Address) => String(a).toLowerCase() === b.toLowerCa
 
 /**
  * What a public node of a network answers the browser about a Safe before the file signs (src/web/lib/recovery-nodes.ts): `module` is on, `guardian`
- * is its guardian there, and its next request has `nonce`. Only when it is asked in one call, which is of one block. Null: it is another call.
+ * is its only guardian there and is enough alone, and its next request has `nonce`. Only when it is asked in one call, which is of one block. Null: it is another call.
  */
 export function nodeSays(body: { id?: number; method?: string; params?: unknown[] }, has: Has): Response | null {
   const { to, data } = (body.params?.[0] ?? {}) as { to?: Address; data?: Hex }
@@ -30,7 +30,8 @@ export function read(to: Address, data: Hex, has: Has): Hex | null {
     }
     const { functionName, args } = decodeFunctionData({ abi: socialRecoveryModuleAbi, data })
     const its = same(to, has.module)
-    return functionName === 'nonce' ? say(its ? has.nonce : 0n) : functionName === 'isGuardian' ? say(its && same(args[1], has.guardian)) : null
+    if (functionName === 'getGuardians') return encodeAbiParameters([{ type: 'address[]' }], [its ? [has.guardian] : []])
+    return functionName === 'nonce' ? say(its ? has.nonce : 0n) : functionName === 'threshold' ? say(its ? 1n : 0n) : functionName === 'isGuardian' ? say(its && same(args[1], has.guardian)) : null
   } catch {
     return null
   }

@@ -195,6 +195,30 @@ test('a network that stays behind is asked about; no sends nothing', async ({ pa
   await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
 })
 
+test('one that could not be checked is said to be so, and the person can go on without it', async ({ page }) => {
+  await open(page)
+  await toPasskey(page, 'unchecked')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  const asks = page.getByTestId('recover-leave')
+  await expect(asks).toContainText('Monad stays behind')
+  await expect(asks).toContainText('It could not be checked just now. If you go on, it stays behind.')
+  await expect(asks).toContainText('You may have money on Monad. This recovery does not reach it.')
+  await expect(asks).not.toContainText('not set up there')
+  await page.getByTestId('recover-leave-go').click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
+})
+
+test('a network says otherwise than Mamoru: nothing was sent, and support is a link', async ({ page }) => {
+  await open(page)
+  await toPasskey(page, 'differ')
+  await page.getByTestId('recover-create').click()
+  await expect(page.getByRole('link', { name: 'Contact support' })).toHaveCount(0)
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-error')).toContainText('Mamoru and a network do not say the same of your account, so nothing was sent.')
+  await expect(sheet(page).getByRole('link', { name: 'Contact support' })).toHaveAttribute('href', '/help')
+})
+
 test('a passkey that signs already is kept: sign in with it, or make another one', async ({ page }) => {
   await open(page)
   await toPasskey(page, 'signer')

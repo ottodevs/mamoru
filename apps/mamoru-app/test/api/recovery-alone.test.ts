@@ -177,7 +177,7 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       try {
         const r = await answer(await w.post('/alone', await shown(c, { target: { chainId: a.target.chainId, safe: a.target.safe } })))
         const kept = rowOf(w, c.nonce).targets_json
-        return [...r, kept !== null, errors.mock.calls.filter((l) => String(l[0]).startsWith('[alert]')).length]
+        return [...r, kept !== null, errors.mock.calls.filter((l) => String(l[0]).startsWith('[alert] guardian-recovery')).length]
       } finally {
         errors.mockRestore()
         gone(w, c.nonce)

@@ -1,6 +1,6 @@
 // otto/mamoru#497, dev only: the recovery screens without a server, a chain or a passkey. `?recover=<case>`: the state the
 // attempt is in (`flow`: it starts and waits). The password "wrong" does not open the file, "other" is another account's
-// file (known only by the server), "behind" asks about two networks that stay behind, "signer" and "refused" are of a passkey that cannot be used;
+// file (known only by the server), "behind" asks about two networks that stay behind and "unchecked" about one that did not answer, with "differ" one says otherwise than Mamoru, "signer" and "refused" are of a passkey that cannot be used;
 // the passkey prompt is closed the first time with `&nopasskey`. One network alone will have two signers with `&two`.
 import type { Address } from '@mamoru/domain'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
@@ -51,6 +51,7 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
     // The same, with a request of before that can still arrive.
     if (password === 'signer-out') throw stillOut(failed('RECOVERY_ALREADY_OWNER'))
     if (password === 'refused') throw failed('RECOVERY_PASSKEY_REFUSED')
+    if (password === 'differ') throw failed('RECOVERY_NETWORKS_DIFFER')
   }
   return {
     check: async ({ password }) => {
@@ -67,7 +68,8 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
     },
     start: async ({ password, leaveOut }) => {
       await open(password)
-      if (password === 'behind' && !(await leaveOut(LEFT_OUT))) throw failed('RECOVERY_LEFT_OUT')
+      const asks: Record<string, LeftOutSafe[]> = { behind: LEFT_OUT, unchecked: [{ ...LEFT_OUT[1]!, reason: 'not-deployed', hasMoney: false, unread: true }] }
+      if (asks[password] && !(await leaveOut(asks[password]))) throw failed('RECOVERY_LEFT_OUT')
       state = 'waiting'
       return { attempt: 'fixture', progress: progressFixture('waiting') }
     },

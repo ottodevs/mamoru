@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, mayHoldMoney, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf, whyBehind } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -54,13 +54,24 @@ describe('what went wrong', () => {
     const { at, text } = recoveryProblem(coded('RECOVERY_OWNERS_DIFFER'), false)
     expect([at, text]).toEqual(['passkey', 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour. If it happens again, contact support.'])
   })
+  test('Mamoru and a network do not say the same: which of them is wrong is not said, and there is somebody to ask when it does not pass', () => {
+    const rest = 'If it was changed just now, try again in a minute. If it happens again, contact support.'
+    const differ = coded('RECOVERY_NETWORKS_DIFFER')
+    expect(recoveryProblem(differ, false)).toEqual({ at: 'passkey', help: true, text: `Mamoru and a network do not say the same of your account, so nothing was sent. ${rest}` })
+    expect(recoveryProblem(differ, true, true)).toEqual({ at: 'passkey', help: true, text: `Mamoru and a network do not say the same of your account. ${rest} ${recoveryCopy.stillOut}` })
+  })
+  test('the way to support is there for each text that names it, and for no other', () => {
+    const codes = ['RECOVERY_NETWORKS_DIFFER', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_OWNERS_DIFFER', 'BUILD_MISMATCH', 'CHAIN_UNREADABLE', 'RECOVERY_LEFT_OUT', 'RECOVERY_ALREADY_OWNER', 'wrong-password', 'x']
+    for (const out of [false, true]) for (const code of codes) expect([code, out, recoveryProblem(coded(code), false, out).help === true]).toEqual([code, out, /contact support/i.test(recoveryProblem(coded(code), false, out).text)])
+    expect(codes.filter((code) => recoveryProblem(coded(code), false).help)).toEqual(codes.slice(0, 3))
+  })
   test('with a passkey made, it says that one is kept, never that none was made', () => {
     expect(recoveryProblem(coded('wrong-password'), true).text).toEndWith(recoveryCopy.kept)
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), true).text).not.toContain('No passkey was made')
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
   })
   test('the message of an error is never shown: it may carry what it was given', () => {
-    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_NETWORK_BEHIND']) {
+    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_NETWORKS_DIFFER']) {
       const { text } = recoveryProblem(coded(code, 'hunter2'), false)
       expect(text).not.toContain('hunter2')
       expect(text).not.toBe('The recovery could not be started. Try again.')
@@ -221,6 +232,12 @@ describe('the wait', () => {
       '2 of them sign together. After the wait, only these sign there.',
     ])
   })
+  test('one that stays behind: who is asked about it, and why it does, by Mamoru or by nobody', () => {
+    const out = { reason: 'not-deployed', hasMoney: false } as const
+    expect([out, { ...out, hasMoney: true }, { ...out, unread: true as const }, { ...out, reason: 'no-file' as const }].map(mayHoldMoney)).toEqual([false, true, true, true])
+    expect([out, { ...out, unread: true as const }].map(whyBehind)).toEqual(['Your account is not set up there yet.', 'It could not be checked just now. If you go on, it stays behind.'])
+  })
+
   test('the networks in a sentence', () => {
     expect(listOf(['Monad'])).toBe('Monad')
     expect(listOf(['Ethereum', 'Monad'])).toBe('Ethereum and Monad')
