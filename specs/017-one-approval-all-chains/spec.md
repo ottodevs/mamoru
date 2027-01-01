@@ -215,16 +215,18 @@ OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
   another chain shows nowhere else.
 - **OA-35** Every transaction the app builds outside an approval that installs or removes the validator, changes owners or
   guardians, or stops the engine, calls `revokeAll()` in the same batch, and the Worker refuses one without it. The app puts
-  it **first** in the batch, so nothing pending is good while the other calls run. The batch reverts whole, so what it ends
-  does not depend on the position; the fork tests have it first and last. The Worker checks that it is a `CALL`, with value 0,
+  it **first** in the batch. The batch reverts whole, so what it ends does not depend on the position; the fork tests have
+  it first and last for the Stop and the install, and last for the owner change and the uninstall. The Worker checks that it is a `CALL`, with value 0,
   to the validator's address, and that there is code there on that chain: a `DELEGATECALL`, or a call to an address with no
   code, succeeds and revokes nothing. An operation under an approval needs no `revokeAll`: the contract changes the epoch.
   Two more transactions call it:
   - the first owner transaction after a recovery, on each chain (OA-04b);
   - the first owner transaction of any account made without an approval: a sibling, or a first account with the validator in
-    its setup. An operation signed for epoch 0 can land between the creation and that transaction, so after it the app reads
-    back the owners and threshold, the modules, the validators and the fallback handler, and money goes there only when they
-    are what the setup and that transaction left.
+    its setup. An operation signed for epoch 0 can land between the creation and that transaction, and it can leave things
+    no list shows, such as a token allowance. So after that transaction the app reads the EntryPoint's nonce for the
+    validator, lane 0: 0 means that no approval ever ran there. It also reads back the owners and threshold, the modules,
+    the validators and the fallback handler. Money goes there only when the nonce is 0 and the rest is what the setup and
+    that transaction left.
 - **OA-38** Every operation the app builds under an approval is one `execute` in Safe7579's batch mode that reverts whole
   (call type `0x01`, exec type `0x00`). Its first call goes to the validator, with value 0:
   `requireNotRevoked(revocationsOf(account))`, with the count of that chain read when the tree is built. The Worker refuses
@@ -253,7 +255,10 @@ OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
   it ignores the preimage and asks contract owners (passkeys) over the hash: not tested, so not supported.
 - **OA-39** No session policy allows a call to the validator, and no Safe module, executor or other, makes one for the
   account. A session that calls `revokeAll` voids a pending Stop, and a direct `validateUserOp` call spends an approval
-  without running it. `checkBuilt` refuses the validator as a target, except for the calls of OA-35 and OA-38.
+  without running it. `checkBuilt` refuses the validator as a target of a session or a policy it builds, and of any call
+  but those of OA-35 and OA-38. It cannot see what the code of an installed module calls: there the control is the list of
+  modules the app installs, and an account with a module that is not on it gets no approvals (this covers a recovery module
+  the Worker does not know, OA-04b).
 
 ### Engine operations
 

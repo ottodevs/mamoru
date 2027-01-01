@@ -64,9 +64,10 @@ reviewer per round, recorded with `bun run verdict`.
   - the recovery delay is read on each chain and an account whose delay is not longer than `MAX_WINDOW` gets no approvals
     (OA-04b, OAS-13b);
   - the first owner transaction after a recovery, the hand-over, calls `revokeAll` first (OA-04b);
-  - `checkBuilt` refuses the validator as a target of a session, a policy or a module (OA-39, OAS-49);
-  - an account made without an approval gets money only after its first `revokeAll` and a read-back of its owners, modules,
-    validators and fallback handler (OA-35, OAS-50).
+  - `checkBuilt` refuses the validator as a target of a session or a policy, and an account with a module that is not on the
+    app's list gets no approvals (OA-39, OAS-49);
+  - an account made without an approval gets money only after its first `revokeAll`, with the EntryPoint's nonce for the
+    validator at 0 and a read-back of its owners, modules, validators and fallback handler (OA-35, OAS-50).
 - **T7 Review and audit.** Two independent reviews of T2, T3 and T4b at the high-stakes level, then an external audit of
   the validator and the setup contract before any mainnet deploy. Candide's audit covers the original, not this port. Must not: deploy before the audit report and the owner's GO.
 

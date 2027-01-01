@@ -14,6 +14,9 @@ Three forks. On each, the same account: a Safe 1.4.1 with Safe7579, SmartSession
 the validator installed, and one V4 session. Base is home, Ethereum is a sibling, Monad a design-C Safe. Variants add an
 EOA owner, a factory signer, a threshold of 2 and the recovery module with one guardian.
 
+The tests behind the ticks use a stand-in for the V4 session: a live SmartSession session on a `Counter` whose policy
+accepts every call. They show that sessions and approvals run side by side, not that a real V4 session does: that is T3.
+
 ## Authorization
 
 | Id | Given | When | Then | Accepts |
@@ -49,7 +52,7 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-20 | owner lists in a different order on each fork | "remove owner X, threshold 1" | each leg carries its chain's `prevOwner`; X is an owner nowhere | OA-05 |
 | OAS-21 ✓ | the shared signer and a factory signer | "remove the shared signer" | succeeds with no `DELEGATECALL`; the factory signer still signs | OA-16 |
 | OAS-22 | a factory signer with the same key as the shared signer | the app prepares the add | refused before signing | OA-15 |
-| OAS-23 ✓ | the factory signer not deployed on Ethereum | the relayer deploys it, then sends the leg | succeeds; same address on all three | OA-14 |
+| OAS-23 ✓ | the factory signer not deployed on one chain (in the tests Monad, which also lacks the factory: they replay its creation first) | the relayer deploys it, then sends the leg | succeeds; same address on all three | OA-14 |
 | OAS-24 | a recovery waits on Base and Monad, none on Ethereum | one authorization cancels it | cancelled on Base and Monad; Ethereum gets no leg | OA-04b, OA-23 |
 | OAS-25 | a V4 session on each fork | "set engine": the V4 session replaced by a new one | atomic on each fork; live ids are exactly the new one; with a failing enable, the old session stays | OA-12, OA-23 |
 | OAS-25c | a Safe that trusts the Rhinestone attester | set engine | after the leg, the Safe trusts only itself and has a live attestation of each listed policy and of the OwnableValidator with type 7 | OA-27 |
@@ -61,7 +64,7 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-29 ✓ | the owner uninstalls the validator with an ordinary Safe transaction | a pending leg is sent; a session operation is sent | the first is refused, the second runs | OA-02, threats |
 | OAS-30 ✓ | a session key's signature, in either form | sent as an approval | refused; and sessions run before and after an approval | OA-02 |
 | OAS-31 ✓ | an approval's signature given to ERC-1271 | `isValidSignature` | refused | OA-33 |
-| OAS-32 ✓ | an operation that validates and then fails | sent | nothing changes, and the same approval cannot run again | OA-07 |
+| OAS-32 ✓ | an operation that validates and then fails | sent | none of its calls takes effect; the nonce and the epoch are spent, so the same approval cannot run again | OA-07 |
 | OAS-33 ✓ | a sender that gives too little gas | sent | the transaction reverts and the approval still works | OA-07 |
 | OAS-34 ✓ | a validation with a passkey in the setup, an added passkey and a wallet | traced | no ERC-7562 violation | OA-34 |
 
@@ -78,8 +81,8 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-46 | an account that added a second passkey after creation, no original owner removed | a new sibling is deployed on a fork | it starts with the original owners; one ordinary Safe transaction signed by the original passkey adds the new owner and enables the module; its owner state then equals the account's | plan, siblings |
 | OAS-47 | an account created with two owners, one of them later removed | a new sibling is requested | the Worker refuses to deploy it | plan, siblings |
 | OAS-48 | the leaves, the root, the digest and the signature bytes | computed in TypeScript and in Solidity for the same inputs | equal | OA-03, OA-03a |
-| OAS-49 | an operation without its first call, or with it second, in a batch that goes on after a failure, as a `DELEGATECALL`, or with another chain's count; an ordinary Stop whose `revokeAll` is a `DELEGATECALL` or goes to an address with no code; a session, a policy or a module that names the validator as a target | given to the Worker (`checkOwnerOp`, `checkBuilt`) | refused | OA-35, OA-38, OA-39 |
-| OAS-50 | an account made without an approval; a variant where an operation signed for epoch 0 landed before its first `revokeAll` and added a module | the first `revokeAll` lands | the app reads back owners, modules, validators and fallback handler; money goes there only when they are what the setup and that transaction left, so not in the variant | OA-35 |
+| OAS-49 | an operation without its first call, or with it second, in a batch that goes on after a failure, as a `DELEGATECALL`, or with another chain's count; an ordinary Stop whose `revokeAll` is a `DELEGATECALL` or goes to an address with no code; a session or a policy that names the validator as a target; a module that is not on the list the app installs | given to the Worker (`checkOwnerOp`, `checkBuilt`) | refused | OA-35, OA-38, OA-39 |
+| OAS-50 | an account made without an approval; a variant where an operation signed for epoch 0 landed before its first `revokeAll` and added a module | the first `revokeAll` lands | the app reads the EntryPoint's nonce for the validator (lane 0) and reads back owners, modules, validators and fallback handler; money goes there only when the nonce is 0 and the rest is what the setup and that transaction left, so not in the variant | OA-35 |
 
 ## Infrastructure checks (live RPC, read only)
 

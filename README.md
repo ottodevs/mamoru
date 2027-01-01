@@ -40,7 +40,7 @@ This is beta software that handles real money. Read [the risks](https://mamoru.l
 - **Non-custodial.** The passkey is the only owner of the Safe. Mamoru's servers hold no owner key.
 - **Bounded engine.** The engine signs with a session key that an on-chain policy limits to specific contracts, selectors, tokens, price bands and spending windows. We test it as if the key had leaked: every attack in [`scenarios/catalog/`](scenarios/catalog/) must be refused on a Base fork.
 - **Walkaway.** With the recovery kit you can withdraw with Mamoru switched off ([guide](docs/walkaway.md)).
-- **Open code.** Everything that touches funds is in this repository under the MIT license, except one contract under LGPL-3.0 ([License](#license)).
+- **Open code.** Everything that touches funds is in this repository, under open licenses ([License](#license)).
 
 ## Repository
 
@@ -88,4 +88,7 @@ Built by Rowan and Otto ([@ottodevs](https://github.com/ottodevs)).
 
 ## License
 
-[MIT](LICENSE), except [`contracts/owner-ops/`](contracts/owner-ops), which is [LGPL-3.0-only](contracts/owner-ops/LICENSES/LGPL-3.0-only.txt): its contract derives from Candide's `Safe4337MultiChainSignatureModule`.
+[MIT](LICENSE), except the files that declare another license in their first line:
+
+- [`contracts/action-policy/`](contracts/action-policy): GPL-2.0-or-later.
+- [`contracts/owner-ops/`](contracts/owner-ops): the contract is [LGPL-3.0-only](contracts/owner-ops/LICENSES/LGPL-3.0-only.txt), because it derives from Candide's `Safe4337MultiChainSignatureModule`; its tests are GPL-2.0-or-later.
