@@ -2661,7 +2661,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
   }
   // Not while the screen where it is approved again is open, or says it itself.
-  const retries = histRows.flatMap((r) => {
+  const retries = (opsKept || kept ? [] : histRows).flatMap((r) => {
     if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
     const op = r.entry.op
     return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && (lastOwn.get(op.kind)?.opId === op.opId || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, opList)))) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
