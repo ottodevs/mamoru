@@ -152,7 +152,7 @@ export type AloneStage = Pick<StageBody, 'account' | 'guardian' | 'proof' | 'non
 
 /** The operator of another chain, for one Safe there. */
 export type RecoveryPeer = {
-  recoverySafe(ctx: AccountContext, guardian: Address): Promise<SafeForRecovery>
+  recoverySafe(ctx: AccountContext, guardian: Address, account: Address): Promise<SafeForRecovery>
   recoveryStage(ctx: AccountContext, body: StageBody): Promise<void>
   /** RC-37. It sends it by itself once it has it on disk. */
   recoveryAlone(ctx: AccountContext, body: AloneStage): Promise<void>
@@ -317,7 +317,7 @@ export class RecoveryAttempts {
     if (s.ctx === undefined) return (await this.deps.relay(s.chainId)?.standing(s.safe, guardian, isHome)) ?? unread
     if (!s.ctx || !this.deps.peer) return unread
     try {
-      const said = await this.deps.peer.recoverySafe(s.ctx, guardian)
+      const said = await this.deps.peer.recoverySafe(s.ctx, guardian, getAddress(acc.ctx.address) as Address)
       // About this Safe, with the wait that its module has, or it says nothing of it.
       const its = said.kind !== 'target' || recoveryModulePin(said.module, registryFor(s.chainId))?.waitSeconds === said.waitSeconds
       return its && said.chainId === s.chainId && isAddressEqual(said.safe, s.safe) ? said : unread
@@ -1128,7 +1128,8 @@ export class RecoveryAttempts {
     if (s.kind === 'left-out') return refuse(409, s.reason === 'no-file' ? 'RECOVERY_NOT_GUARDIAN' : 'RECOVERY_TARGET_REFUSED', s.reason === 'no-file' ? `this recovery file is not on your account on ${net}: only its owners can change it` : `your account on ${net} cannot be recovered now`)
     if (s.kind === 'refused') return refuse(409, ...cannotStart(s.why, net))
     const { kind: _kind, ...target } = s
-    const signed = at.ctx === undefined ? insteadOf(this.slot(acc, asked.chainId).guardianRecovery, target) : this.ofNonce(a, target)
+    // Of another operator, those it said something of: it counts what it keeps too, and what never came there cannot use the limit up.
+    const signed = at.ctx === undefined ? insteadOf(this.slot(acc, asked.chainId).guardianRecovery, target) : this.ofNonce(a, target).filter(({ t }) => 'stands' in t && t.stands)
     this.fewSigned(signed.length, net)
     let set: HomeOwners
     let keys: { x: string; y: string }[]
@@ -1172,7 +1173,7 @@ export class RecoveryAttempts {
 
   /** Each of them can land until an owner closes that Safe, so none is forgotten: no more than these are signed for one nonce. */
   private fewSigned(signed: number, net: string): void {
-    if (signed >= SIGNED_MOST) refuse(409, 'RECOVERY_TARGET_REFUSED', `your account on ${net} has ${signed} recoveries that this file signed and that can still land: one of its owners has to close them first`)
+    if (signed >= SIGNED_MOST) refuse(409, 'RECOVERY_TARGET_REFUSED', `your account on ${net} has ${signed} recoveries that this file signed, and none has landed yet: the file can sign again once one does, or once an owner of that account closes them`)
   }
 
   /** Whether one of those owners is a contract, by what was read of the home or on the network of the Safe, and not the signer of one of `keys`. */
@@ -1266,11 +1267,18 @@ export class RecoveryAttempts {
 
   // ---- the operator of another chain ----------------------------------------------------------------------------------
 
-  /** Asked by the home's operator: what the account's Safe here is to a recovery by that file. */
-  async safeHere(acc: AccountState, body: { guardian?: unknown } | null): Promise<SafeForRecovery> {
-    const guardian = addressOrNull(body?.guardian)
-    if (!guardian) return refuse(400, 'BAD_REQUEST', 'the recovery file is not an address')
-    return this.deps.relay(this.deps.chainId)!.standing(getAddress(acc.ctx.address) as Address, guardian)
+  /**
+   * Asked by the home's operator: what the account's Safe here is to a recovery by that file. With the home that it is asked for, as `stageHere` compares it:
+   * a target that is refused there would be signed for and refused at each try. Nobody read what it holds.
+   */
+  async safeHere(acc: AccountState, body: { guardian?: unknown; account?: unknown } | null): Promise<SafeForRecovery> {
+    const [guardian, account] = [addressOrNull(body?.guardian), addressOrNull(body?.account)]
+    if (!guardian || !account) return refuse(400, 'BAD_REQUEST', 'the recovery file or the home is not an address')
+    const at = { chainId: this.deps.chainId, safe: getAddress(acc.ctx.address) as Address }
+    const home = this.deps.home(acc)
+    if (!home) return { kind: 'unread', ...at }
+    if (!isAddressEqual(home, account)) return { kind: 'left-out', ...at, reason: 'another-home', hasMoney: true, moneyUnread: true }
+    return this.deps.relay(at.chainId)!.standing(at.safe, guardian)
   }
 
   /** RC-22, RC-23: this operator's own part, checked against the text the file signed and against this chain, and stored. Nothing is sent. */
@@ -1394,7 +1402,7 @@ export class RecoveryAttempts {
     const rec = this.recordOf(acc, this.deps.chainId, body.attempt)
     // One Safe alone that its home put over goes on once it waits and the home is again as it was signed for.
     const over = rec && (rec.to ? closedForGood(rec) : !!rec.over)
-    return { ...said, ...(over ? { over: true } : {}), ...(said.state === 'left-behind' && rec?.kept ? { kept: true } : {}), ...(said.state === 'done' && rec?.state !== 'done' ? { final: true } : {}) }
+    return { ...said, ...(over ? { over: true } : {}), ...(said.state === 'left-behind' && rec?.kept ? { kept: true } : {}), ...(rec && (rec.state === 'recovered' || isHomeState(rec.state)) ? { final: true } : {}) }
   }
 
   /** How the request of an attempt stands on one network, also once it ended there. */
@@ -1432,7 +1440,7 @@ export class RecoveryAttempts {
     if (!a.decision) return []
     const free = this.word(acc, a) === 'free'
     const last: readonly PeerStands['state'][] = free || a.ended || a.decision === 'drop' ? [...OVER, 'done'] : OVER
-    return a.peers.filter((p) => p.told && (!free || p.byHand) && (!p.stands || !!p.stands.kept || !last.includes(p.stands.state)) && this.askedAgain(a.id, p.chainId))
+    return a.peers.filter((p) => p.told && (!free || p.byHand) && (!p.stands || !!p.stands.kept || !last.includes(p.stands.state)))
   }
 
   /**
@@ -1442,7 +1450,7 @@ export class RecoveryAttempts {
   private asksAlone(acc: AccountState, a: RecoveryAttempt): AloneSafe[] {
     const known = (s: AloneSafe) => this.ofNonce(a, s).every(({ t }) => t.at)
     // One that it says it has nothing of can still be on its way there, while its text is good.
-    return (a.alone ?? []).filter((s) => this.elsewhere(acc, s) && !known(s) && (s.stands === null ? this.now() - Date.parse(s.startedAt) < ID_KEPT_MS : !s.stands || !!s.stands.kept || !OVER.includes(s.stands.state)) && this.askedAgain(s.id, s.chainId))
+    return (a.alone ?? []).filter((s) => this.elsewhere(acc, s) && !known(s) && (s.stands === null ? this.now() - Date.parse(s.startedAt) < ID_KEPT_MS : !s.stands || !!s.stands.kept || !OVER.includes(s.stands.state)))
   }
 
   /** An owner stops one there, or tries: what its operator has to say can be new, so the next pass asks for it, however seldom it was asked until now. */
@@ -1506,7 +1514,8 @@ export class RecoveryAttempts {
 
   /** How the requests that other operators hold are, by their word: for the person who looks, and to end an attempt sooner. */
   private async askPeers(acc: AccountState, a: RecoveryAttempt): Promise<void> {
-    const all = [...this.asks(acc, a).map((p) => [p, a.id] as const), ...this.asksAlone(acc, a).map((s) => [s, s.id] as const)]
+    // When each is asked again is for here alone: one whose time has not come is still followed.
+    const all = [...this.asks(acc, a).map((p) => [p, a.id] as const), ...this.asksAlone(acc, a).map((s) => [s, s.id] as const)].filter(([p, id]) => this.askedAgain(id, p.chainId))
     const known = () => JSON.stringify(all.map(([p]) => p.stands))
     const had = known()
     for (const [p, id] of all) {

@@ -1242,6 +1242,21 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     expect([w.sent()[0], w.baseOp.acc.recoveryAttempt!.peers[0]!.told]).toEqual([1, true])
   })
 
+  test('an attempt that ended goes on following one whose operator is asked seldom: that its time has not come is not that nothing is left to hear', async () => {
+    const { w } = await started()
+    const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 1 })
+    expect(await said(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }))).toBe('OK')
+    const peer = w.baseOp.op.cfg.remotePeers![143]! as unknown as { recoveryStands(...a: unknown[]): Promise<unknown> }
+    const { recoveryStands } = peer
+    let asks = 0
+    peer.recoveryStands = async (...a) => (asks++, { ...((await recoveryStands.apply(peer, a)) as object), state: 'left-behind', kept: true })
+    for (let i = 0; i < 4; i++) (later(w, MIN), await pass(w, ['base']))
+    for (asks = 1; asks; ) (later(w, MIN), (asks = 0), await pass(w, ['base']))
+    const { acc } = w.baseOp
+    const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { wants(a: typeof acc): boolean } }).recoveryAttempts()
+    expect([!!acc.recoveryAttempt!.ended, [acc, acc.recoveryElsewhere?.[1]].map((at) => at?.guardianRecovery?.kept), attempts.wants(acc)]).toEqual([true, [undefined, undefined], true])
+  })
+
   /** An owner cancels on Ethereum and that is not on disk: a pass that is at work by then holds what the account had before. */
   const notStored = async (w: World) => {
     const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 1 })

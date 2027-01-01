@@ -246,7 +246,7 @@ for (const at of ['eth', 'monad'] as const)
       const peer = w.baseOp.op.cfg.remotePeers![143]!
       const over = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
       const heardBy = (said: unknown, ...x: Parameters<RemotePeer['recoveryStands']>) => RemotePeer.prototype.recoveryStands.call({ chainId: 143, recovery: async () => over(said) } as never, ...x)
-      peer.recoverySafe = async (_c, guardian) => over(await attempts().safeHere(side.acc, { guardian }))
+      peer.recoverySafe = async (_c, guardian, account) => over(await attempts().safeHere(side.acc, { guardian, account }))
       peer.recoveryAlone = async (_c, stage) => void (await attempts().aloneHere(side.acc, over(stage) as AloneStage, () => () => {}))
       peer.recoveryStands = async (_c, id) => {
         line.asked++

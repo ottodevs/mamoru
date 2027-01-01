@@ -696,10 +696,13 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
       const a = w.baseOp.acc.recoveryAttempt!
       const own = a.alone!.at(-1)!
       const said = (n: number) => void (at === 'monad' && (a.alone = Array.from({ length: n }, () => ({ ...own }))))
-      const full = async () => (await asked(w, at).then(() => 'ok', (e) => `${e.status} ${e.code} ${e.message}`)).slice(0, 100)
+      const words = () => asked(w, at).then(() => 'ok', (e) => `${e.status} ${e.code} ${e.message}`)
+      const full = async () => (await words()).slice(0, 100)
       keeps(SIGNED_MOST)
       said(SIGNED_MOST)
       expect(await full()).toStartWith(`409 RECOVERY_TARGET_REFUSED your account on ${at === 'eth' ? 'Ethereum' : 'Monad'} has 10 recoveries that this file signed`)
+      // One with no signer left has nobody to close them.
+      expect(await words()).toEndWith('the file can sign again once one does, or once an owner of that account closes them')
       // One of another nonce is not counted, nor of another module.
       const [first] = a.alone!
       if (at === 'monad') {
@@ -707,6 +710,9 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
           a.alone![0] = { ...first!, ...other }
           expect([other, await full()]).toEqual([other, 'ok'])
         }
+        // Nor one that its operator holds nothing of: it never came there, or is no more.
+        a.alone![0] = { ...first!, stands: null }
+        expect(await full()).toBe('ok')
         // The other operator counts what it keeps itself.
         expect(await code(sends(w, await signed(w, await taken(asked(w, at)))))).toBe('409 RECOVERY_TARGET_REFUSED')
       }
@@ -811,6 +817,37 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     expect([w.monad.n.owners, await ends()]).toEqual([TWO.owners, ['split', [undefined, 'gone']]])
     silent = false
     expect(await ends()).toEqual(['bound', ['recovered', 'gone']])
+  })
+
+  test('an operator that is asked seldom is still one to follow: its time is not up, and that is not that there is nothing left to hear', async () => {
+    const { w } = await split('monad')
+    await started(w, 'monad')
+    await pass(w)
+    const real = monadsPeer(w).recoveryStands!.bind(monadsPeer(w))
+    monadsPeer(w).recoveryStands = async (c, id) => ({ ...(await real(c, id))!, state: 'left-behind', kept: true }) as never
+    after(READY_AGAIN_MS)
+    const asks = [await askedOf(w)]
+    for (let i = 0; i < 3; i++) (after(KEPT_RETRY_MS), asks.push(await askedOf(w)))
+    expect(asks.some((n) => n > 0) && asks.includes(0)).toBe(true)
+    while (await askedOf(w)) after(KEPT_RETRY_MS)
+    expect([w.baseOp.acc.guardianRecovery?.kept, attemptsOf(w.baseOp.op).wants(w.baseOp.acc)]).toEqual([undefined, true])
+  })
+
+  test('its operator says that it is over by a final block of the states that only one of those gives, and of no other', async () => {
+    const { w } = await split('monad')
+    await started(w, 'monad')
+    const rec = recOf(w, 'monad')
+    const final = (['staged', 'sending', 'waiting', 'done', 'recovered', 'home_ready', 'bound', 'split', 'taken'] as const).filter((state) => {
+      rec.state = state
+      return attemptsOf(w.monadOp.op).standsHere(w.monadOp.acc, { attempt: rec.challenge })!.final
+    })
+    expect(final).toEqual(['recovered', 'home_ready', 'bound', 'split'])
+  })
+
+  test('one that its operator knows with another home is not recovered alone, and nothing is signed for it', async () => {
+    const { w } = await split('monad')
+    spyOn(w.monadOp.op as unknown as { designCHome(c: unknown): Address | null }, 'designCHome').mockReturnValue(other.address as Address)
+    expect(await code(asked(w, 'monad'))).toBe('409 RECOVERY_TARGET_REFUSED')
   })
 
   test('two were signed for its nonce and its operator holds nothing of them any more: what the chain shows is all there is', async () => {
@@ -2779,7 +2816,7 @@ describe('one of several requests for a nonce lands: each has its own end (RC-37
           for (const c of [ctx, monadCtx]) for (const of of ['guardian', 'ops']) said.push(await route(c, 'GET', of))
           for (const [of, body] of [['progress', { newOwner: K3 }], ['alone', { guardian: FILE, target: targetOf(at), passkeys: keys }], ['targets', { guardian: FILE }]] as const) said.push(await route(ctx, 'POST', `guardian-recovery/${of}`, body))
           for (const of of ['cancel', 'close']) said.push(await route(ctx, 'POST', `guardian/${of}/prepare`, on))
-          for (const [of, body] of [['recovery-stands', { attempt: recOf(w, at).challenge }], ['recovery-safe', { guardian: FILE }]] as const) said.push(await route(monadCtx, 'POST', of, body))
+          for (const [of, body] of [['recovery-stands', { attempt: recOf(w, at).challenge }], ['recovery-safe', { guardian: FILE, account: HOME }]] as const) said.push(await route(monadCtx, 'POST', of, body))
           return said.filter((l) => /^40[0145]/.test(l))
         }
         expect(await views()).toEqual([])

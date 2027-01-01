@@ -96,6 +96,12 @@ export const RECOVERY_FINAL_ASK_MS = 24 * 60 * 60_000
 /** Since when its end is known, and not only that it was gone. */
 export const endKnown = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>): number => Date.parse(e.foundAt ?? e.endedAt!)
 
+/** That a block is from after an entry's end was found, and not one that a provider that is behind still shows. `time`: unix seconds. */
+export const afterEnd = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>, time: number): boolean => time * 1000 > endKnown(e)
+
+/** That a read shows again a request whose end was told and is not for good: a reorganisation can have taken that end. */
+export const backAgain = (e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>, time: number): boolean => !e.final && waitsStill(e, r) && r.recoveryNonce <= BigInt(e.recoveryNonce) && afterEnd(e, time)
+
 /** How many denied ends are kept of one request, so that a search goes on past them. */
 export const RECOVERY_DENIED_KEPT = 50
 export const alsoDenied = (denied: readonly string[] = [], tx: string): string[] => [...denied.filter((x) => !sameTx(x, tx)), tx].slice(-RECOVERY_DENIED_KEPT)
@@ -339,7 +345,7 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
  * `block`: the one it was made in, with its time in unix seconds; absent when that is one provider's word (otto/mamoru#652): an entry keeps the one it had. `noBlock`: it is, and then a request that this read does not
  * show waits as before, for nobody could say how it ended. How a request that is gone ended is not for a read to say: it is
  * `ended` here, and its events tell. `stands`: the block of an entry's end was read just now and is the chain's. `lost`: the block an
- * entry was last seen to wait in was, and is not. `alone`: what this read says of an entry that was known otherwise is one provider's word (otto/mamoru#642): it stays as it was.
+ * entry was last seen to wait in was, and is not. `alone`: what this read says of an entry that was known otherwise cannot be taken (otto/mamoru#642, `knownByTwo`): it stays as it was.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],

@@ -40,7 +40,7 @@ export const mayHoldMoney = (s: Pick<LeftOutSafe, 'reason' | 'hasMoney' | 'unrea
 export const whyBehind = (s: Pick<LeftOutSafe, 'reason' | 'unread'>): string => (s.unread ? recoveryCopy.leaveUnread : recoveryCopy.leaveWhy[s.reason])
 /** What the question says of the money on those that stay behind. Null: there is none to speak of. */
 export function moneyBehind(safes: readonly LeftOutSafe[]): string | null {
-  const known = safes.filter((s) => s.hasMoney && !s.moneyUnread)
+  const known = safes.filter((s) => s.hasMoney && !s.moneyUnread && !s.unread)
   const may = safes.filter((s) => mayHoldMoney(s) && !known.includes(s))
   return known.length + may.length ? recoveryCopy.leaveMoney(listOf(known.map((s) => s.network)), listOf(may.map((s) => s.network))) : null
 }
@@ -121,7 +121,7 @@ export const recoveryCopy = {
   notYours: 'If it is not yours, whoever still has a signer of the account signs in and cancels it, in Home or in Security, before the wait ends.',
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
-  leaveWhy: { 'no-file': 'Your recovery file is not active there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Recovery was changed there outside Mamoru.', unread: COULD_NOT_CHECK } satisfies Record<LeftOutWhy, string>,
+  leaveWhy: { 'no-file': 'Your recovery file is not active there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Recovery was changed there outside Mamoru.', 'another-home': 'It belongs with another account on Base.', unread: COULD_NOT_CHECK } satisfies Record<LeftOutWhy, string>,
   /** The reason is Mamoru's word alone. */
   leaveUnread: COULD_NOT_CHECK,
   /** More than one network, each for its own reason. */

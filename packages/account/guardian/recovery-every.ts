@@ -23,8 +23,8 @@ import { addressOrNull, RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
  */
 export const RECOVERS_EVERY_SAFE = false
 
-/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians and does not recover it alone, for another one that Mamoru did not add, for two that have to ask, or for two modules that are on. `unread`: of two that are on, one was not read and the file is not on the other, so which of the two reasons it is nobody knows. */
-export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians' | 'unread'
+/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians and does not recover it alone, for another one that Mamoru did not add, for two that have to ask, or for two modules that are on. `another-home`: the operator of its network knows it as the Safe of another account on Base, and would take no request for it. `unread`: of two that are on, one was not read and the file is not on the other, so which of the two reasons it is nobody knows. */
+export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians' | 'another-home' | 'unread'
 /** A Safe the file recovers, with what its request is signed for: the module it has on, its wait and its nonce now. */
 export type RecoveryTarget = { chainId: SafeChainId; safe: Address; module: Address; waitSeconds: number; recoveryNonce: string }
 /** `hasMoney`: it holds some, or nobody could say that it does not, and then `moneyUnread` is there. */
@@ -32,7 +32,7 @@ export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: Lef
 /** The home first in `targets`: it is always one of them. */
 export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeftOut[] }
 
-const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed', 'other-guardians', 'unread']
+const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed', 'other-guardians', 'another-home', 'unread']
 
 /** One target as it travels. Null: not a recovery module of that network, not the wait that it has, or no nonce. */
 export function recoveryTargetAt(at: { chainId: SafeChainId; safe: Address }, x: Record<string, unknown> | null): RecoveryTarget | null {

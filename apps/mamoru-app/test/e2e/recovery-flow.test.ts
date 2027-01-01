@@ -245,6 +245,8 @@ describe('the wait', () => {
     const at = (network: string, reason: LeftOutWhy, hasMoney: boolean, unread = false) => ({ chainId: 1, network, safe: SAFE, reason, hasMoney, ...(unread && { moneyUnread: true as const }) })
     // Nobody checked that one, and Mamoru read nothing there.
     expect(moneyBehind([{ ...at('Nowhere', 'not-deployed', false), unread: true }])).toBe('You may have money on Nowhere. This recovery does not reach it.')
+    // Nor what it read, when nobody could check what was said of that Safe.
+    expect(moneyBehind([{ ...at('Monad', 'no-file', true), unread: true }])).toBe('You may have money on Monad. This recovery does not reach it.')
     const [known, unread, empty, none] = [at('Monad', 'no-file', true), at('Ethereum', 'not-deployed', true, true), at('Base', 'no-file', false), at('Nowhere', 'not-deployed', false)]
     expect([[known], [unread], [empty], [none], [], [known, unread, empty, none]].map(moneyBehind)).toEqual([
       'You have money on Monad. This recovery does not reach it.',

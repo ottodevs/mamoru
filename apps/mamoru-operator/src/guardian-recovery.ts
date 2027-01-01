@@ -1057,6 +1057,7 @@ export class GuardianRecoveryRelay {
     const how = this.endedAs(rec, { owners: r.owners, threshold: r.threshold, nonce: r.recoveryNonce, request: r.request })
     if (how === 'waits' && !isRequestFor(r.request, newOwnersOf(rec))) return { kind: 'foreign', newOwners: r.request!.newOwners, executeAfter: r.request!.executeAfter }
     const landed = how !== 'before'
+    // Of one alone: with its nonce spent and nothing of it waiting it can land no more, so that its Safe has them is what counts, also when an owner put them there and cancelled it.
     if (how === 'done' && !several) return this.take(rec, { kind: 'seen', seen: this.seenAt('done', block, r.owners) })
     // It is over when its nonce is older than the last one used, whatever waits there now: that is another request, with an end of its own.
     if (plan.kind === 'none' || plan.kind === 'done' || (landed && how !== 'waits')) {

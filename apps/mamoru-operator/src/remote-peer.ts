@@ -13,7 +13,7 @@ type Stands = PeerStands
 /** What a request can be, by the operator that has it. A state that the type has and this has not does not compile. */
 const STANDS: Record<Stands['state'], true> = { staged: true, sending: true, unsettled: true, waiting: true, done: true, cancelled: true, 'left-behind': true, taken: true, open: true }
 type Of<K extends SafeForRecovery['kind']> = Extract<SafeForRecovery, { kind: K }>
-const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true, 'other-guardians': true, unread: true }
+const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true, 'other-guardians': true, 'another-home': true, unread: true }
 const REFUSED: Record<Of<'refused'>['why'], true> = { waits: true, guardians: true }
 const isOne = (of: Record<string, true>, x: unknown) => typeof x === 'string' && Object.hasOwn(of, x)
 const isSafe = (x: unknown): x is Address => typeof x === 'string' && isAddress(x, { strict: false })
@@ -194,8 +194,9 @@ export class RemotePeer {
     throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
   }
 
-  async recoverySafe(remote: AccountContext, guardian: Address): Promise<SafeForRecovery> {
-    const s = await this.recovery(remote, 'recovery-safe', { guardian })
+  /** `account`: the home, which that operator compares with the one it knows. */
+  async recoverySafe(remote: AccountContext, guardian: Address, account: Address): Promise<SafeForRecovery> {
+    const s = await this.recovery(remote, 'recovery-safe', { guardian, account })
     if (!saysWhatItIs(s)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say what its Safe is')
     return s
   }

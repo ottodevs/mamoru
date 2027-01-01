@@ -96,6 +96,8 @@ async function notSo({ chainId, safe, reason }: Pick<RecoveryLeftOut, 'chainId' 
   const code = async (at: Address): Promise<Hex> => (await node.getCode({ address: at })) ?? '0x'
   if (reason === 'not-deployed') return (await code(safe)) !== '0x'
   if (reason === 'no-passkey-signer') return keccak256(await code(SIGNER_FACTORY)) === SIGNER_FACTORY_CODEHASH
+  // By its address no node knows whose a Safe is: that is Mamoru's word alone, and the person is told so.
+  if (reason === 'another-home') throw new Error('no node says whose a Safe is')
   const on = (await modulesOf(chainId, safe, node)).filter((m) => m.on)
   const has = on.some((m) => m.guardians.some((g) => isAddressEqual(g, guardian)))
   if (reason === 'no-file') return has

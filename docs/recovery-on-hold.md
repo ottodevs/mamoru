@@ -20,7 +20,7 @@ So there are two ways out. A signer that the network has now cancels it: always 
 
    ```sh
    jq '.accounts["<account key>"].recoveryElsewhere["1"].guardianRecovery | {safe, module, to, recoveryNonce, executeAfter, held}' accounts.json
-   jq '.accounts[].guardianRecovery | select(.safe == "<the Safe on Monad>") | {safe, module, to, recoveryNonce, executeAfter, held}' accounts.json
+   jq --arg safe "<the Safe on Monad>" '.accounts[].guardianRecovery | select((.safe // "" | ascii_downcase) == ($safe | ascii_downcase)) | {safe, module, to, recoveryNonce, executeAfter, held}' accounts.json
    ```
 
    `held` says why: `home-changed` is the case of this page. `closed` is that a signer closed it in the app, or its attempt ended, and it landed after that: ask the person why before going on, for somebody wanted it stopped. With none it is not on hold, and Mamoru goes on with it. `safe` is `SAFE` below, and `module` is `MODULE`: with no `module` it is the one of 7 days, `0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2`.
