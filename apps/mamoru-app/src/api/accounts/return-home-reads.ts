@@ -7,6 +7,7 @@ import { address, entry, erc20Abi, type Registry } from '@mamoru/registry'
 import { poolObserveAbi, twapTickOf } from '@mamoru/uniswap-v3/twap'
 import { rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
+import { another, atNonce, type Another, type SaidNonce } from './stop-reads.ts'
 
 // otto/mamoru#428 (spec 014, RH-03): what the Worker reads itself on the remote chain before a return home may be signed, so
 // the amount and the sessions are not only the operator's word: the Safe's USDC balance and every session SmartSession
@@ -41,13 +42,21 @@ export async function fromOneProvider<T>(urls: readonly string[], chainId: numbe
   return null
 }
 
-/** The Safe's USDC, its WMON and its enabled sessions, from one provider; null when no provider answers all three. */
-export function readReturnHomeChain(fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address): Promise<{ usdc: bigint; wmon: bigint; enabled: Hex[] } | null> {
-  return fromOneProvider(urls, registry.chainId, async (url) => ({
-    usdc: await balanceOf(fetcher, url, address('USDC', registry), safe),
-    wmon: await balanceOf(fetcher, url, address(MONAD_SELL_TOKEN, registry), safe),
-    enabled: await enabledSessions(fetcher, url, registry, safe),
-  }))
+/**
+ * The Safe's USDC, its WMON and its enabled sessions, from one provider that has it at `nonce`, the one the return spends
+ * (otto/mamoru#670); null when no provider answers all of it, or `another`. One is enough: it only takes the money home.
+ */
+export async function readReturnHomeChain(fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, nonce: string): Promise<{ usdc: bigint; wmon: bigint; enabled: Hex[] } | Another | null> {
+  const said: SaidNonce[] = []
+  const read = await fromOneProvider(urls, registry.chainId, async (url) => {
+    await atNonce(fetcher, url, safe, nonce, said)
+    return {
+      usdc: await balanceOf(fetcher, url, address('USDC', registry), safe),
+      wmon: await balanceOf(fetcher, url, address(MONAD_SELL_TOKEN, registry), safe),
+      enabled: await enabledSessions(fetcher, url, registry, safe),
+    }
+  })
+  return read ?? another(said, nonce)
 }
 
 /**

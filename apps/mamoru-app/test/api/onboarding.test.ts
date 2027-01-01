@@ -32,14 +32,14 @@ describe('config', () => {
     const h = harness()
     const env = {
       ...h.env,
-      // Not https, twice the same, a fourth one: none of them is asked.
+      // Not https, twice the same, a second one of a provider when there are three: none of them is asked.
       BASE_RPC_URLS: 'https://base.one.test/key-1, http://two.test/rpc https://base.one.test/key-1,https://eu.one.test/key-2,https://three.test/x,https://four.test/x',
-      MONAD_RPC_URLS: 'https://one.test/key-3',
+      MONAD_RPC_URLS: 'https://a.one.test/key-3,https://b.one.test/key-3,https://two.test/x',
       ETHEREUM_RPC_URLS: 'https://one.test/key-4',
       ETH_RPC_URL: 'https://one.test/key-4',
     }
     const body = await (await h.app.request('https://app.mamoru.lol/api/config', {}, env)).text()
-    expect((JSON.parse(body) as AppConfig).chainReads).toEqual({ 1: { addresses: 1, domains: 1 }, 143: { addresses: 1, domains: 1 }, 8453: { addresses: 3, domains: 2 } })
+    expect((JSON.parse(body) as AppConfig).chainReads).toEqual({ 1: { addresses: 1, domains: 1 }, 143: { addresses: 3, domains: 2 }, 8453: { addresses: 3, domains: 3 } })
     expect(body).not.toMatch(/\.test|key-/)
   })
 

@@ -69,20 +69,25 @@ export function guardiansToTake(home: readonly ModuleHolds[], team: Address | nu
   return want.length ? want : 'the home holds no guardian this account can take'
 }
 
-/** Why the last way back into a Safe on another network stays, with what would count there: that is not what counts at home. */
-export const lastMethodThere = (chainId: ChainThere) =>
-  `Your account on ${NETWORK[chainId]} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${NETWORK[chainId]}, or a recovery method that your account on Base has too. Add one there first, then remove this one.`
+/** Why the last way back into a Safe on another network stays, with what would count there: that is not what counts at home. `methods`: whether a recovery method can. */
+export const lastMethodThere = (chainId: ChainThere, methods = true) =>
+  `Your account on ${NETWORK[chainId]} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${NETWORK[chainId]}${methods ? ', or a recovery method that your account on Base has too' : ''}. Add one there first, then remove this one.`
+/** The same once Base let the signer go: until this Safe is as Base the account takes no new signer, so nobody is told to add one. */
+export const heldThere = (chainId: ChainThere) =>
+  `Your account on ${NETWORK[chainId]} keeps this signer, because without it that account would be left with one way in. Nothing was changed there. Contact support before you change anything else.`
 
 /**
  * One Safe of the account as its rules read it (`removalVerdict`), from what two providers of its network say; the home's comes from its
  * operator. A guardian there is a way back only while the home holds it (`noWayBackThere`): a file that was taken off because it was
  * lost still opens this Safe, and so does the team. One of the team's keeps its name: it does not count, and it is nobody unknown.
+ * `onHome` null: the home has two recovery modules on, and its operator reads one of them. As there, no guardian that stays counts then,
+ * and the one that is `going` does.
  */
-export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[]; teams: TeamSafes | null; going: Address }): GuardianStatusJson {
+export function statusThere(o: { safe: Address; chainId: ChainThere; read: WaysInAnswer; onHome: readonly Address[] | null; teams: TeamSafes | null; going?: Address }): GuardianStatusJson {
   const { read } = o
   const on = read.modules.filter((h) => h.on)
   const isTeam = (g: Address) => !!teamSafeAt(o.teams, g)
-  const none = noWayBackThere(o.onHome, isTeam)
+  const none = o.onHome ? noWayBackThere(o.onHome, isTeam) : (g: Address, going?: Address) => !going || !isAddressEqual(g, going)
   const guardians = on.length === 1 ? on[0]!.guardians : []
   const guardianThreshold = on.length === 1 ? on[0]!.threshold : 0n
   const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())

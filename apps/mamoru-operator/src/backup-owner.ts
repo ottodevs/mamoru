@@ -155,6 +155,8 @@ export type BackupAccount = {
    * It is never the way back that stays, and it can always be taken off. Absent: not said, and none is.
    */
   found?: (guardian: string) => boolean
+  /** otto/mamoru#671: the home could not be read, so no guardian of another Safe counts now, and that is said as "not now". */
+  homeUnread?: true
   /**
    * otto/mamoru#508: runs right before the send, after the simulation: a following Safe's operator reads the home's owners
    * on Base again and throws (a BackupOwnerRefusal) when they are not the set this add ends with. Nothing is sent then.
@@ -282,8 +284,10 @@ export class BackupOwnerRelay {
   }
 
   /** Asked at the prepare, at the send and once it is signed, with no read: the guardians on a Safe change only with its nonce, but the team's Safe can stop counting without it. */
-  private stillRecovers(account: Pick<BackupAccount, 'found'>, left: Parameters<typeof guardianMethods>[0]): void {
-    if (!guardianMethods(guardiansThatCount(left, (g) => this.deps.uncounted(g) || !!account.found?.(g))).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+  private stillRecovers(account: Pick<BackupAccount, 'found' | 'homeUnread'>, left: Parameters<typeof guardianMethods>[0]): void {
+    if (guardianMethods(guardiansThatCount(left, (g) => this.deps.uncounted(g) || !!account.found?.(g))).ok) return
+    if (account.homeUnread) refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your account on Base could not be read just now: nothing was sent, try again in a minute')
+    refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
   }
 
   private hold(account: BackupAccount, change: OwnerChange, tx: SafeTx, safeTxHash: Hex, owners: Address[], expectedOwners: Address[], left?: Prepared['left']): BackupOwnerToSign {

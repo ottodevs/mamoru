@@ -21,7 +21,12 @@ describe('smokeTest', () => {
       const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res(config, 'application/json')) })
       return [r.ok, r.checks.at(-1)!.detail]
     }
-    expect(await said('{"chainReads":{"1":{"addresses":2,"domains":2},"8453":{"addresses":1,"domains":1}}}')).toEqual([true, '200 application/json; RPC addresses chain 1: 2 of 2 domains, chain 8453: 1 of 1 domains'])
+    expect(await said('{"chainReads":{"1":{"addresses":2,"domains":2},"8453":{"addresses":1,"domains":1}}}')).toEqual([true, '200 application/json; RPC addresses chain 1: 2 of 2 domains, chain 8453: 1 of 1 domains (WARNING: it needs 3)'])
+    // Base signs people in, and needs one to spare; Monad needs two.
+    const warned = async (base: number, monad: number) => (await said(`{"chainReads":{"1":{"addresses":1,"domains":1},"143":{"addresses":3,"domains":${monad}},"8453":{"addresses":3,"domains":${base}}}}`))[1]!.toString().match(/chain \d+: \d of \d domains \(WARNING: it needs \d\)/g)
+    expect(await warned(3, 2)).toBeNull()
+    expect(await warned(2, 2)).toEqual(['chain 8453: 3 of 2 domains (WARNING: it needs 3)'])
+    expect(await warned(3, 1)).toEqual(['chain 143: 3 of 1 domains (WARNING: it needs 2)'])
     expect(await said('{}')).toEqual([true, '200 application/json'])
   })
   it('fails when the asset is the HTML fallback', async () => {

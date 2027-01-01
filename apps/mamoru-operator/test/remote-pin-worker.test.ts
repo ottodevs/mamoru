@@ -15,6 +15,7 @@ import { world } from './owner-world.ts'
 import { accountContext } from '../../mamoru-app/src/api/accounts/operator.ts'
 import type { AccountRow } from '../../mamoru-app/src/api/accounts/store.ts'
 import { harness, PASSKEY_A, register, sessionCookie } from '../../mamoru-app/test/api/helpers.ts'
+import { modulesAnswer } from '../../mamoru-app/test/api/recovery-modules.ts'
 
 const SECRET = 'operator-secret-for-tests-only-0123456789'
 const ZERO = '0x0000000000000000000000000000000000000000' as const
@@ -40,7 +41,12 @@ async function worker(monadUrl: string, prepare: (b: AccountRow) => unknown) {
     if (init.method === 'POST' && url.endsWith('/prepare')) return new Response(JSON.stringify(prepare(base)), { headers: { 'content-type': 'application/json' } })
     return new Response(JSON.stringify({ state: 'none' }), { headers: { 'content-type': 'application/json' } })
   }
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: BASE_URL, OPERATOR_URL_143: monadUrl, OPERATOR_SECRET: SECRET }, operatorFetch })
+  // otto/mamoru#670: two nodes of Base have the Safe at the nonce that the prepare spends.
+  const chainFetch = async (_: string, init: RequestInit) => {
+    const { id, params } = JSON.parse(String(init.body)) as { id: number; params: [{ data: `0x${string}` }] }
+    return Response.json({ jsonrpc: '2.0', id, result: modulesAnswer(params[0].data, {}) })
+  }
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: BASE_URL, OPERATOR_URL_143: monadUrl, OPERATOR_SECRET: SECRET, BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc' }, operatorFetch, chainFetch })
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
   const { accountKey } = (await res.json()) as { accountKey: string }

@@ -73,19 +73,41 @@ async function ethCall(fetcher: ChainFetch, url: string, to: Address, data: stri
   return answer.result as `0x${string}`
 }
 
+/** otto/mamoru#670: whose an address is, by its domain. Two addresses of one provider are one opinion, and go down together. */
+export const providerOf = (url: string): string => new URL(url).hostname.replace(/\.+$/, '').split('.').slice(-2).join('.')
+export const providersIn = (urls: readonly string[]): number => new Set(urls.map(providerOf)).size
+
+/** The settings whose IP addresses were told of: a list is read many times in one request. */
+const told = new Set<string>()
+
 /**
- * The provider pool from ETHEREUM_RPC_URLS: https URLs separated by commas or white space, tried in the order
- * written. Anything that is not an https URL is dropped, and only the first MAX_PROVIDERS are used.
+ * The provider pool of a setting: https URLs separated by commas or white space, each once, and only the first MAX_PROVIDERS are used.
+ * Anything that is not an https URL is dropped, and so is an IP address: nothing says whose it is, and two of one provider would be taken
+ * for two. In the order written, but for a second address of a provider, which goes after the first of every other (otto/mamoru#670): of
+ * those that are used, as many are of different providers as there are.
  */
 export function providerUrls(raw: string | undefined): string[] {
-  const urls = (raw ?? '').split(/[\s,]+/).filter((u) => {
+  const urls = new Map<string, string>()
+  const ips = new Set<string>()
+  for (const u of (raw ?? '').split(/[\s,]+/)) {
     try {
-      return new URL(u).protocol === 'https:'
+      // The URL says every form of an IPv4 address as four numbers, and IPv6 in brackets.
+      const { protocol, href, hostname } = new URL(u)
+      if (protocol !== 'https:') continue
+      if (/^(\[|\d+(\.\d+){3}$)/.test(hostname)) ips.add(href)
+      else if (!urls.has(href)) urls.set(href, u)
     } catch {
-      return false
+      // Not a URL.
     }
-  })
-  return [...new Set(urls)].slice(0, MAX_PROVIDERS)
+  }
+  if (ips.size && !told.has(raw!)) {
+    told.add(raw!)
+    console.error(`RPC setting: ${ips.size} address(es) dropped, an IP address says nothing of whose it is`)
+  }
+  const all = [...urls.values()]
+  const first = new Map([...all].reverse().map((u) => [providerOf(u), u]))
+  const again = (u: string) => first.get(providerOf(u)) !== u
+  return [...all.filter((u) => !again(u)), ...all.filter(again)].slice(0, MAX_PROVIDERS)
 }
 
 type Balances = { block: number; usdc: string; eth: string }

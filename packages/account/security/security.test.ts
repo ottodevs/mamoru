@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import type { GuardianStatusJson } from '../guardian/index.ts'
-import { accountSecurity, guardiansThatCount, levelWith, removalVerdict, securityNotice, signersOf, unknownGuardians, waitingUnread, type SecurityStatus } from './index.ts'
+import { accountSecurity, guardiansThatCount, levelWith, opensWithout, removalVerdict, securityNotice, signersOf, unknownGuardians, waitingUnread, type SecurityStatus } from './index.ts'
 
 // otto/mamoru#493: the account's security level, from the guardian status read from chain and the kit flag only.
 const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
@@ -299,6 +299,19 @@ describe('signer removal verdict', () => {
 })
 
 // otto/mamoru#615: `team.keys` 1: that Safe can recover the account, and nothing is allowed because it is there.
+test('otto/mamoru#671: whether a Safe still opens without a signer: by what is left, and not known while it is not read', () => {
+  const without = (o: Partial<Deployed>, who = WALLET) => opensWithout(status(o), who)
+  expect(without({ owners: [SIGNER, WALLET] })).toBe(false)
+  expect(without({ owners: [SIGNER, WALLET], guardians: [FILE] })).toBe(true)
+  expect(without({ owners: [SIGNER, WALLET, FILE] })).toBe(true)
+  // In capitals, as an address comes from elsewhere.
+  expect(without({ owners: [SIGNER, WALLET] }, getAddress(WALLET))).toBe(false)
+  // A recovery that waits stops a removal at home, and not here: the signer is gone there already.
+  expect(without({ owners: [SIGNER, WALLET], guardians: [FILE], request: { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '9' } })).toBe(true)
+  expect(without({ owners: [SIGNER, WALLET, FILE], modulesNotRead: [WALLET] })).toBe(null)
+  expect(opensWithout({ state: 'not-deployed' } as SecurityStatus, WALLET)).toBe(null)
+})
+
 describe("the team's Safe that one key controls is no way back to count on", () => {
   const ONE = '0x5a7ec1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1'
   const team = (keys: 1 | 2 | undefined, address = ONE) => ({ team: { offered: false, address, on: true, ...(keys ? { keys } : {}) } })

@@ -257,6 +257,27 @@ export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_ke
 }
 
 /**
+ * otto/mamoru#613 (spec 018 RC-14), #671: a Safe of the account on another network as the rules read it (`statusThere`), from what two
+ * providers of each network say of it and of the home now, with the owners Mamoru cannot sign with there left out of the count. `there`:
+ * what was read of it, its nonce too. `going`: the guardian that is being taken off. `letGo`: a signer that the home let go already, so this
+ * Safe ends with the owners that the home has, and its second passkeys count with their flag off since (#671). That is never more than the
+ * home counted: one it did not count, with the flag off then too, was beside a wallet that it did, and that wallet is an owner here as well.
+ * `last`: what is said when nothing would be left there. Null: not read, or whose its guardians are cannot be told.
+ */
+export async function waysInThere(c: Context<AppEnv>, row: AccountRow, at: { chainId: ChainThere; safe: Address }, { going, letGo = false }: { going?: Address; letGo?: boolean } = {}): Promise<{ status: DeployedStatus; there: WaysInAnswer; last: string } | null> {
+  const teams = teamSafes(c.env)
+  if (teams === 'unread') return null
+  const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, at.safe)])
+  if (home.kind !== 'safe' || read.kind !== 'safe') return null
+  const counted = await approvingThere(c.env.DB, row, read, letGo)
+  if (!counted) return null
+  const onHome = home.modules.filter((m) => m.on).length > 1 ? null : home.guardians
+  const said = statusThere({ safe: at.safe, chainId: at.chainId, read, onHome, teams, ...(going ? { going } : {}) })
+  const status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
+  return status?.state === 'deployed' ? { status, there: read, last: lastMethodThere(at.chainId, !!onHome) } : null
+}
+
+/**
  * otto/mamoru#615: a deployed status with what is known of the team's Safes among its guardians; none is offered here. The operator has
  * its own configuration and has read those Safes, this side has the environment's: whichever of the two trusts a guardian less is right
  * about it, so one that needs a single key for either needs one, and one that does not count for either does not, and needs one too. When
@@ -422,13 +443,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return { ...r, text: JSON.stringify(told) }
   }
 
-  /**
-   * The answer to a prepare that is not what was asked for: nothing of it passes. Of the nonce alone it is no more than "not now", since
-   * the providers it is held against can be a block behind. The line is there for that too: one that repeats is an operator to look at.
-   */
+  /** The answer to a prepare that is not what was asked for: nothing of it passes. For the nonce alone, `anotherNonce` says why it can be asked again. */
   const unconfirmed = (c: Context<AppEnv>, row: AccountRow, what: string, why: string) => {
-    console.error(`guardian ${what} refused for ${row.account_key}: ${why}`)
-    return why === ANOTHER_NONCE ? apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE') : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    const again = why === ANOTHER_NONCE
+    console.error(`${again ? '[alert] ' : ''}guardian ${what} refused for ${row.account_key}: ${why}`)
+    return apiError(c, 502, `Mamoru could not confirm what you are about to approve. Nothing was signed.${again ? ' Try again in a minute.' : ''}`, 'BUILD_MISMATCH')
   }
 
   /**
@@ -467,6 +486,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const unread = () => apiError(c, 503, `Mamoru could not read your account just now. Nothing was ${asks}. Try again in a minute.`, 'SIGNER_NOT_READ')
     let status: SecurityStatus | null
     let there: WaysInAnswer | null = null
+    let last: string | null = null
     if (at === 'home') {
       const st = await operatorCall(c, row, 'GET', 'guardian', '', true)
       if (st instanceof Response) return st
@@ -475,23 +495,16 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       const named = typeof at.safe === 'string' && isAddress(at.safe, { strict: false }) ? (getAddress(at.safe) as Address) : null
       const safe = named ?? ((at.chainId === ETHEREUM ? row.address : (await designCRow(c.env.DB, row))?.address) as Address | undefined)
       if (!safe || (at.chainId === ETHEREUM && !isAddressEqual(safe, row.address))) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-      // Which of its guardians is the team's, and which one the account's own, cannot be told then.
-      const teams = teamSafes(c.env)
-      if (teams === 'unread') return unread()
-      const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, safe)])
-      if (home.kind !== 'safe' || read.kind !== 'safe') return unread()
-      const counted = await approvingThere(c.env.DB, row, read)
-      if (!counted) return unread()
-      there = read
-      const said = statusThere({ safe, chainId: at.chainId, read, onHome: home.guardians, teams, going: guardian })
-      status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
+      const read = await waysInThere(c, row, { chainId: at.chainId, safe }, { going: guardian })
+      if (!read) return unread()
+      ;({ status, there, last } = read)
     }
     if (!status || status.state !== 'deployed') return unread()
     const owners = status.owners.map((o) => getAddress(o) as Address)
     const signer = hintedOwner(await approvalsOf(c, row, 'owner'), owners) ?? address('SafeWebAuthnSharedSigner', baseRegistry)
     const verdict = removalVerdict(status, signer, { kind: 'recovery-file', address: guardian }, false)
     if (verdict.ok) return { safe: getAddress(status.safe) as Address, status, owners, there }
-    return apiError(c, 409, at !== 'home' && verdict.code === 'SIGNER_LAST_METHOD' ? lastMethodThere(at.chainId) : verdict.message, verdict.code)
+    return apiError(c, 409, last && verdict.code === 'SIGNER_LAST_METHOD' ? last : verdict.message, verdict.code)
   }
 
   /** The Safe that a stop names on another network, when it is the account's: by the owners it was made with, or as the watch found it (otto/mamoru#652). */

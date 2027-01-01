@@ -20,7 +20,7 @@ import { accountOfUser, passkeyFlagsView } from './accounts/store.ts'
 import { recordActivity } from './accounts/activity.ts'
 import { accounts } from './accounts/routes.ts'
 import { pools } from './pools/routes.ts'
-import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
+import { onlyOk, operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
 import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
 import { ownerRpcCounts } from './accounts/safe-owners.ts'
@@ -73,7 +73,7 @@ const kitchenOnBeta: Handler<AppEnv> = (c) => {
 
 export function createApp(options: AppOptions = {}) {
   const now = options.now ?? (() => new Date())
-  const operatorFetch: OperatorFetch = options.operatorFetch ?? ((input, init) => fetch(input, init))
+  const operatorFetch = onlyOk(options.operatorFetch ?? ((input, init) => fetch(input, init)))
   const app = new Hono<AppEnv>()
 
   app.use('/api/*', async (c, next) => {

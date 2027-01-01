@@ -72,12 +72,12 @@ describe('operator proxy', () => {
   })
 
   test('GET forwards path+search with the account context and a correct HMAC; status and JSON pass through', async () => {
-    const op = fakeOperator(() => Response.json({ ops: [] }, { status: 202 }))
+    const op = fakeOperator(() => Response.json({ ops: [] }))
     const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
     const { cookie, owner } = await onboard(h)
     const path = `/api/accounts/${owner.accountKey}/ops?after=op-1`
     const res = await h.request(path, { cookie })
-    expect(res.status).toBe(202)
+    expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ ops: [] })
 
     const [s] = op.seen

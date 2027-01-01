@@ -199,19 +199,19 @@ describe('a set-up on another Safe of the account (#613)', () => {
 
   test('only at the nonce that Safe is at: one for later would bring a file back after it was taken off, one behind goes nowhere', async () => {
     const w = await world()
-    // Not now, and not "never": the two providers can be a block behind. The line is in the log all the same.
+    // The two providers can be a block behind, so it can be asked again; an operator that does it twice is one to look at.
     const said = spyOn(console, 'error').mockImplementation(() => {})
     try {
-      for (const by of [1, 2, -1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'CHAIN_UNREADABLE'])
+      for (const by of [1, 2, -1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'BUILD_MISMATCH'])
       // Another test file can write a line of its own meanwhile.
-      expect(said.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('guardian setup on'))).toEqual(Array(3).fill(`guardian setup on 1 refused for ${w.key}: another nonce`))
+      expect(said.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('guardian setup on'))).toEqual(Array(3).fill(`[alert] guardian setup on 1 refused for ${w.key}: another nonce`))
     } finally {
       said.mockRestore()
     }
     const r = await w.post('/prepare', { chainId: 1 })
-    expect([r.status, r.body.error]).toEqual([503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.'])
+    expect([r.status, r.body.error]).toEqual([502, 'Mamoru could not confirm what you are about to approve. Nothing was signed. Try again in a minute.'])
     w.nonces[1] = 4n
-    expect(await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))).toBe('CHAIN_UNREADABLE')
+    expect(await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))).toBe('BUILD_MISMATCH')
     expect(await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), 1))).toBe(200)
     // Not said is no nonce zero.
     w.nonces[1] = null
@@ -474,9 +474,9 @@ describe('a removal on another Safe of the account (#613)', () => {
     const ask = { chainId: 1, guardian: FILE }
     w.chain[1] = on(FILE)
     const good = removal(w.home, 1, SENTINEL, FILE, 0n)
-    for (const by of [1, 2, -1]) expect([by, await w.prepared(ask, shifted(good, by), '/remove/prepare')]).toEqual([by, 'CHAIN_UNREADABLE'])
+    for (const by of [1, 2, -1]) expect([by, await w.prepared(ask, shifted(good, by), '/remove/prepare')]).toEqual([by, 'BUILD_MISMATCH'])
     w.nonces[1] = 4n
-    expect([await w.prepared(ask, good, '/remove/prepare'), await w.prepared(ask, shifted(good, 1), '/remove/prepare')]).toEqual(['CHAIN_UNREADABLE', 200])
+    expect([await w.prepared(ask, good, '/remove/prepare'), await w.prepared(ask, shifted(good, 1), '/remove/prepare')]).toEqual(['BUILD_MISMATCH', 200])
     const n = w.seen.length
     w.behind.add(1)
     expect([await w.prepared(ask, shifted(good, 1), '/remove/prepare'), w.seen.length]).toEqual(['SIGNER_NOT_READ', n])
@@ -845,6 +845,24 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
     }
   })
 
+  test('with two recovery modules on at home no other guardian is the way back that stays, as for the operator of that Safe', async () => {
+    const two = (long: Address[], on_ = true) => ({ ...on(FILE, NOW.address), [LONG]: { guardians: long, on: on_ } })
+    for (const net of [1, 143] as const) {
+      const x = async (home: OnModules, owners: Address[] = [SHARED]) => {
+        const { w, both } = await with_({ owners }, [NOW.address, FILE], [], FILE, { net })
+        w.chain[8453] = home
+        return [await both(), w.seen.length > 0]
+      }
+      // One module on: the team's Safe, which Base holds, is what stays.
+      expect([net, await x(on(FILE, NOW.address))]).toEqual([net, [[200, 200], true]])
+      expect([net, await x(two([STRANGER], false))]).toEqual([net, [[200, 200], true]])
+      // Two, whatever the second one holds: the operator there counts none that stays, and is not asked to say so.
+      for (const long of [[STRANGER], [NOW.address], []]) expect([net, long, await x(two(long))]).toEqual([net, long, [LAST, false]])
+      // Owners that can sign there are enough on both sides.
+      expect([net, await x(two([STRANGER]), [SHARED, WALLET])]).toEqual([net, [[200, 200], true]])
+    }
+  })
+
   test('the team keeps its name where it does not count: it is nobody unknown', async () => {
     const read = { kind: 'safe', owners: [SHARED], threshold: 1n, nonce: 3n, block: 1, modules: [{ module: RECOVERY_MODULE, on: true, guardians: [NOW.address, FILE, STRANGER], threshold: 1n, waits: false }] } as unknown as Parameters<typeof statusThere>[0]['read']
     const said = (onHome: Address[], going: Address) => statusThere({ safe: at('5a'), chainId: 1, read, onHome, teams: { current: NOW, beta: null, former: [OLD] }, going }) as { foundGuardians?: string[]; uncountedGuardians?: string[] }
@@ -861,8 +879,15 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
       for (const [path, more] of [['/remove/prepare', {}], ['/remove', SIG]] as const) {
         const r = await x.w.post(path, { ...more, chainId: net, guardian: FILE })
         expect([r.status, r.body.code, r.body.error]).toEqual([409, 'SIGNER_LAST_METHOD', expect.stringContaining(`Your account on ${network} would be left with one way in.`)])
-        expect(r.body.error).toContain(`can approve on ${network}`)
+        expect(r.body.error).toContain(`a passkey that can approve on ${network}, or a recovery method that your account on Base has too.`)
       }
+      // With two recovery modules on at home none would count there, so none is offered.
+      x.w.chain[8453] = { ...on(FILE), [LONG]: { guardians: [STRANGER] } }
+      for (const [path, more] of [['/remove/prepare', {}], ['/remove', SIG]] as const)
+        expect((await x.w.post(path, { ...more, chainId: net, guardian: FILE })).body.error).toBe(`Your account on ${network} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${network}. Add one there first, then remove this one.`)
+      // Any other refusal keeps its own words.
+      x.w.chain[net] = { [SEVEN]: { guardians: [FILE], waits: true } }
+      expect((await x.w.post('/remove/prepare', { chainId: net, guardian: FILE })).body.error).toBe('A recovery of your account is waiting. Cancel it before you change your signers.')
       expect(x.w.seen).toEqual([])
     }
   })
@@ -993,7 +1018,7 @@ describe('the Safe on Monad that is not created yet (#613)', () => {
     const there = (by: number) =>
       w.prepared({}, (c: Ctx) => ({ ...shifted(setup(follower(c), 143, [FILE]), by), remote: follower(c), step: 'setup', offer: { chainId: 143, address: follower(c), spec: specOf(c.address) } }), '/remote/prepare')
     w.signers[143] = { owners: [SHARED] }
-    expect([await there(0), await there(1), await there(2), await there(-1)]).toEqual([200, 'CHAIN_UNREADABLE', 'CHAIN_UNREADABLE', 'CHAIN_UNREADABLE'])
+    expect([await there(0), await there(1), await there(2), await there(-1)]).toEqual([200, 'BUILD_MISMATCH', 'BUILD_MISMATCH', 'BUILD_MISMATCH'])
     w.behind.add(143)
     expect(await there(0)).toBe('CHAIN_UNREADABLE')
     w.behind.clear()

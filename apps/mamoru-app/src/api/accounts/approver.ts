@@ -307,12 +307,13 @@ function approving(home: AccountRow, passkeys: readonly AccountPasskey[], read: 
 
 /**
  * otto/mamoru#613: the owners (lowercase) of one Safe of the account, read as `read`, that are a passkey able to approve there now.
- * None while second passkeys do not approve. Null: the flags or the passkeys could not be read.
+ * None while second passkeys do not approve, unless `off`: then with the flags off too, as the Safe itself takes them. Null: the flags or
+ * the passkeys could not be read.
  */
-export async function approvingThere(db: Db, home: AccountRow, read: OwnersRead): Promise<Set<string> | null> {
+export async function approvingThere(db: Db, home: AccountRow, read: OwnersRead, off = false): Promise<Set<string> | null> {
   try {
-    const flags = await liveState(db)
-    return new Set(flags && approvesAny(flags, home) ? approving(home, await passkeysOf(db, home), read).map((p) => p.owner.toLowerCase()) : [])
+    const flags = off ? null : await liveState(db)
+    return new Set(off || (flags && approvesAny(flags, home)) ? approving(home, await passkeysOf(db, home), read).map((p) => p.owner.toLowerCase()) : [])
   } catch (e) {
     console.error('approving passkeys of a Safe not read', e instanceof Error ? e.message : String(e))
     return null

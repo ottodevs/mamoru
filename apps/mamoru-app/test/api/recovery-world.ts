@@ -42,6 +42,7 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
     seen.push({ path, body })
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
     const a = (answers[path.split('/').at(-1) as keyof typeof answers] ?? answers.request)(ctx.address, body)
+    if (a.status === 204) return new Response(null, { status: 204 })
     // A page of something in between is not JSON.
     return typeof a.body === 'string' && a.body.startsWith('<') ? new Response(a.body, { status: a.status }) : Response.json(a.body, { status: a.status })
   }

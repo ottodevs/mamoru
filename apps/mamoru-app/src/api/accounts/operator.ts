@@ -14,6 +14,7 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
 import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
+import { anotherNonce, nonceRefusal } from './safe-nonce.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -26,6 +27,21 @@ import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain
 // the Worker forwards the same route to the operator with a signed account context (app-api.ts AccountContext).
 
 export type OperatorFetch = (input: string, init: RequestInit) => Promise<Response>
+
+/**
+ * otto/mamoru#670: what an operator answers, as every route reads it. Each of its routes answers 200 or refuses (400 and up), and what it
+ * prepared is checked on a 200: with any other answer under 400 it would reach the page, which takes every 2xx, unchecked. That one is a
+ * 502 with no code of an operator's: for a prepare there is nothing to sign, and a send is one that may have arrived.
+ */
+export const onlyOk =
+  (fetcher: OperatorFetch): OperatorFetch =>
+  async (input, init) => {
+    const res = await fetcher(input, init)
+    if (res.status === 200 || res.status >= 400) return res
+    console.error(`[alert] an operator answered ${res.status} to ${init.method ?? 'GET'} ${new URL(input).pathname}: not passed on`)
+    await res.body?.cancel().catch(() => {})
+    return Response.json({ error: 'Mamoru could not confirm what happened. Look at your account again in a minute.' }, { status: 502 })
+  }
 
 export const MAX_BODY_BYTES = 8 * 1024
 export const OPERATOR_TIMEOUT_MS = 90_000
@@ -279,12 +295,15 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       if (sibling && hash.toLowerCase() !== (body.built?.safeTxHash ?? '').toLowerCase()) return 'hash'
       return null
     })()
-    if (why || !sibling) return why ? refusedBuild(c, row, why) : null
+    if (why) return refusedBuild(c, row, why)
+    // otto/mamoru#670: kept for a later nonce, this would give Mamoru its permissions back after the owner stopped it.
+    const nonceNow = () => nonceRefusal(c, { chainId: input.chainId, safe: input.safe }, input.safeNonce, `one-authorization prepare for ${row.account_key}`)
+    if (!sibling) return nonceNow()
     // otto/mamoru#613 (spec 018 RC-13): a sibling is set up with exactly the guardians the account's Safe on Base has. Both Safes are
     // read here and the change is worked out again, whether or not the operator's answer has one: it does not get to say who can
     // recover the account, nor to leave out that somebody should, or that the file of the creation should not any more.
     try {
-      return sameFollow(input.guardians, await siblingFollow(c.env, row, BigInt(input.safeNonce) > 0n)) ? null : refusedBuild(c, row, 'guardians')
+      return sameFollow(input.guardians, await siblingFollow(c.env, row, BigInt(input.safeNonce) > 0n)) ? nonceNow() : refusedBuild(c, row, 'guardians')
     } catch (e) {
       if (e instanceof GuardianError && e.code === 'NOT_READ') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
       return refusedBuild(c, row, `guardians: ${e instanceof Error ? e.message : String(e)}`)
@@ -330,11 +349,12 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       return refusedBuild(c, row, `build: ${e instanceof Error ? e.message : String(e)}`)
     }
     if (hash.toLowerCase() !== (body.safeTxHash ?? '').toLowerCase()) return refusedBuild(c, row, 'hash')
-    const read = chain ? await readReturnHomeChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address) : null
+    const read = chain ? await readReturnHomeChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, String(input.safeNonce)) : null
     if (!read) {
       console.error(`return-home prepare for ${row.account_key} not checked: no chain read`)
       return apiError(c, 503, 'Mamoru could not check this transfer against the chain just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
     }
+    if ('another' in read) return anotherNonce(c, `return home of ${row.account_key} on ${row.chain_id}`, input.safeNonce, read.another)
     // Equality at the block read: a balance that moved since the prepare is a stale prepare, built again on the next try.
     if (!/^[0-9]+$/.test(input.amountUsdc) || BigInt(input.amountUsdc) !== read.usdc) return refusedBuild(c, row, 'amount is not the Safe\'s USDC balance')
     const sessions = sessionSetMismatch(input.removeIds, read.enabled)
@@ -429,11 +449,12 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     }
     if (said) return refusedBuild(c, row, `summary: ${said}`)
     const swaps = stopQuotes(input, registryOf(row.chain_id))
-    const read = chain ? await readStopChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, swaps) : null
+    const read = chain ? await readStopChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, swaps, String(input.safeNonce)) : null
     if (!read) {
       console.error(`stop prepare for ${row.account_key} not checked: no chain read`)
       return apiError(c, 503, 'Mamoru could not check this Stop against the chain just now. Nothing was signed. Try again in a minute.', 'STOP_CHECK_UNAVAILABLE')
     }
+    if ('another' in read) return anotherNonce(c, `Stop of ${row.account_key} on ${row.chain_id}`, input.safeNonce, read.another)
     const why = uncoveredSessions(input, read.enabled) ?? quoteFloorMismatch(swaps, read.quotes)
     return why ? refusedBuild(c, row, why) : null
   }

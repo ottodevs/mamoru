@@ -111,6 +111,7 @@ export function world(o: World = {}) {
     if (isAddressEqual(to, o.safe ?? SAFE)) {
       const { functionName, args } = decodeFunctionData({ abi: safeAbi, data })
       if (functionName === 'enableModule') chain.modules.unshift(args[0] as Address)
+      else if (functionName === 'removeOwner') chain.owners = chain.owners.filter((x) => !isAddressEqual(x, args[1] as Address))
       else if (functionName === 'disableModule') chain.modules = chain.modules.filter((m) => !isAddressEqual(m, args[1] as Address))
       else throw new Error(functionName)
       return

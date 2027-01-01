@@ -100,6 +100,8 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   const noFactory = new Set<number>()
   /** What the 7-day module has for the account's Safe at home, on when there is anything. */
   const guardians: Address[] = []
+  /** The same of its Safe on another network, by chain id. */
+  const guardiansThere: Record<number, Address[]> = {}
   /** The sessions SmartSession lists on the account's Safe; null: it does not say. */
   let sessions: Hex[] | null = null
   let paused = false
@@ -129,19 +131,21 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
       if (sessions && isAddressEqual(to, address('SmartSession', baseRegistry) as Address)) return encodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', result: sessions })
       if (isAddressEqual(to, address('MamoruActionPolicyV3', baseRegistry) as Address)) return encodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', result: paused })
-      if (id === 8453 && homeAddress && guardians.length) {
-        if (isAddressEqual(to, homeAddress) && data.startsWith(IS_MODULE_ENABLED)) return encodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', result: data.toLowerCase().endsWith(RECOVERY_MODULE.slice(2).toLowerCase()) })
+      const held = id === 8453 ? guardians : (guardiansThere[id] ?? [])
+      if (homeAddress && owners) {
+        if ((isAddressEqual(to, homeAddress) || elsewhere.has(to.toLowerCase())) && data.startsWith(IS_MODULE_ENABLED)) return encodeFunctionResult({ abi: safeAbi, functionName: 'isModuleEnabled', result: held.length > 0 && data.toLowerCase().endsWith(RECOVERY_MODULE.slice(2).toLowerCase()) })
         const module = recoveryModules(baseRegistry).find((m) => isAddressEqual(m.address, to))
         if (module) {
           const { functionName } = decodeFunctionData({ abi: socialRecoveryModuleAbi, data })
           const on = module.address === RECOVERY_MODULE
-          if (functionName === 'getGuardians') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: on ? guardians : [] })
-          if (functionName === 'threshold') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: on ? 1n : 0n })
+          if (functionName === 'getGuardians') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: on ? held : [] })
+          if (functionName === 'threshold') return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName, result: on && held.length ? 1n : 0n })
           return encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', result: { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] } })
         }
       }
       // Only the account's own Safe has code; any other address answers like an empty one.
       if (!owners || (homeAddress && !isAddressEqual(to, homeAddress) && !elsewhere.has(to.toLowerCase()))) return '0x'
+      if (data === encodeFunctionData({ abi: safeAbi, functionName: 'getThreshold' })) return encodeFunctionResult({ abi: safeAbi, functionName: 'getThreshold', result: 1n })
       return data === encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) ? encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: safe?.nonce ?? 0n }) : encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: owners })
     }
     const { to, data } = req.params[0] as { to: Address; data: Hex }
@@ -172,7 +176,8 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     const call = { method: init?.method ?? 'GET', path, body, ctx, headers }
     calls.push(call)
     const over = await answer?.(call)
-    if (over) return Response.json(over.body, { status: over.status })
+    // A 204 has no body.
+    if (over) return over.status === 204 ? new Response(null, { status: 204 }) : Response.json(over.body, { status: over.status })
     if (path === '/guardian' && init?.method === 'GET') return Response.json(status(ctx))
     const at = url.includes('operator-monad') ? 143 : body.chainId === 1 ? 1 : 8453
     const safe = chain[at]
@@ -244,6 +249,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     chainFetch,
     chain,
     guardians,
+    guardiansThere,
     elsewhere,
     noFactory,
     broken,
@@ -374,7 +380,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
         h.env,
       )
       const text = await res.text()
-      return { status: res.status, text, body: JSON.parse(text) as Record<string, unknown>, cookie: res.headers.get('set-cookie') ? sessionCookie(res) : null }
+      return { status: res.status, text, body: JSON.parse(text || '{}') as Record<string, unknown>, cookie: res.headers.get('set-cookie') ? sessionCookie(res) : null }
     },
     async guardian(cookie = id.cookie) {
       const res = await h.request(`/api/accounts/${id.accountKey}/guardian`, { cookie })

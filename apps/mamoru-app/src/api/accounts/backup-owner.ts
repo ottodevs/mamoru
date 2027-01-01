@@ -11,16 +11,18 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, chainReady, ownedSleeve } from '../sleeves.ts'
 import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc, rpcQuantity } from './chain-funding.ts'
-import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
+import { MAX_PROVIDERS, providersIn, type ChainFetch } from './other-chains.ts'
 import { ownerRpcUrls } from './safe-owners.ts'
 import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, credentialsOn, hintedOwner, ownerThatSigned, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
 import { confirmedOwners, ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
 import { heldOf, keeps, keptForRemoval } from './session-owners.ts'
-import { statusForRules } from './guardian.ts'
+import { statusForRules, waysInThere } from './guardian.ts'
+import { heldThere, isChainThere, type ChainThere } from './guardian-safes.ts'
+import { nonceRefusal, nonceTwice, NOTHING_CHANGED } from './safe-nonce.ts'
 import { keepNamedSigner, recordProvenSigner } from './passkeys.ts'
-import { removalVerdict } from '@mamoru/account/security'
+import { opensWithout, removalVerdict } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#507: a backup owner on the account's Safe (#493), relayed.
@@ -212,9 +214,9 @@ async function readBlock(fetcher: ChainFetch, url: string, chainId: number, fina
  * `chainId` (eth_chainId) and answer every read, all of them taken at one block number per provider (owners and nonce of
  * the same block); a provider that does not answer (down, refusing, timing out) is left out, logged with why
  * (otto/mamoru#594: one provider of three down failed every add on beta, 10 Dec). At least `quorum` of them must answer
- * (by default two, or the one provider configured), and all that answer must agree (no code everywhere, or the same
- * owners in the same order and the same nonce). A provider on another chain still refuses the read: it is misconfigured,
- * not down. `final`: that block is the finalized one (a reorg cannot undo what it shows).
+ * (by default two, or the one provider configured; two addresses of one provider count once, otto/mamoru#670), and all that
+ * answer must agree (no code everywhere, or the same owners in the same order and the same nonce). A provider on another
+ * chain still refuses the read: it is misconfigured, not down. `final`: that block is the finalized one (a reorg cannot undo what it shows).
  * Anything else, any error included, is `unread`: the caller refuses. `known`: D1 knows a Safe of the account there, so
  * "no code" cannot be right and is `unread` too.
  */
@@ -222,8 +224,8 @@ export async function readFollowerOwners(fetcher: ChainFetch, urls: readonly str
   const ownersCall = encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' })
   const nonceCall = encodeFunctionData({ abi: safeAbi, functionName: 'nonce' })
   const pool = urls.slice(0, MAX_PROVIDERS)
-  const quorum = o.quorum ?? Math.min(2, pool.length)
-  if (!pool.length || pool.length < quorum) return { kind: 'unread' }
+  const quorum = o.quorum ?? Math.min(2, providersIn(pool))
+  if (!pool.length || providersIn(pool) < quorum) return { kind: 'unread' }
   // otto/mamoru#675: every provider at once, and what one is asked at once too: a slow or refusing one holds up no other.
   const one = async (url: string, i: number): Promise<FollowerRead | 'elsewhere' | null> => {
     try {
@@ -253,8 +255,9 @@ export async function readFollowerOwners(fetcher: ChainFetch, urls: readonly str
   // One on another chain, or a Safe with no owners: nothing of this read is believed.
   if (all.some((r) => r === 'elsewhere' || (r !== null && r.kind === 'safe' && !r.owners.length))) return { kind: 'unread' }
   const reads = all.filter((r): r is FollowerRead => r !== null)
-  if (reads.length < quorum) {
-    console.error('backup-owner follower read: too few providers answered', `chain ${o.chainId}: ${reads.length} of ${pool.length}, ${quorum} needed`)
+  const heard = providersIn(pool.filter((_, i) => all[i] !== null))
+  if (heard < quorum) {
+    console.error('backup-owner follower read: too few providers answered', `chain ${o.chainId}: ${heard} of ${providersIn(pool)}, ${quorum} needed`)
     return { kind: 'unread' }
   }
   const first = reads[0]!
@@ -310,6 +313,9 @@ export function confirmedOwnerSet(reported: readonly Address[] | null, signed: r
   if (!sameOwners(chain, signed)) return { skip: `the home Safe holds ${chain.join(',')}` }
   return { record: [...signed] }
 }
+
+/** The nonce of a prepare that was rebuilt already. */
+const nonceIn = (prepared: unknown): unknown => (prepared as { tx: { nonce: unknown } }).tx.nonce
 
 export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: ChainFetch = (input, init) => fetch(input, init)) {
   const routes = new Hono<AppEnv>()
@@ -490,9 +496,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
    * Spec 024 (otto/mamoru#676): the same change on each of the account's other Safes, to be approved right after the one on
    * Base and before Base has it. Built here from the Worker's own read of that Safe (`synced`: it holds the home's set, so it
    * ends with the home's next one): no operator is asked and no hold is taken. A Safe with nobody to approve is left out, and
-   * so are all of them when this fails: they are then approved after Base, one by one, as without this.
+   * so is one that an add finds at another nonce (otto/mamoru#670; a removal asked each Safe before this), and all of them when this
+   * fails: they are then approved after Base, one by one, as without this.
    */
-  const nextApprovals = async (c: Context<AppEnv>, change: { op: 'add' | 'remove'; owner: Address }, synced: readonly Follower[], expiresAt: unknown): Promise<NextApproval[]> => {
+  const nextApprovals = async (c: Context<AppEnv>, home: AccountRow, change: { op: 'add' | 'remove'; owner: Address }, synced: readonly Follower[], expiresAt: unknown): Promise<NextApproval[]> => {
     const { op, owner } = change
     const one = async ({ chainId, row, read }: Follower): Promise<NextApproval | null> => {
       if (read.kind !== 'safe' || typeof expiresAt !== 'string') return null
@@ -504,6 +511,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       const a = op === 'remove' ? withoutOwner(every, read.owners, owner) : every
       const credentialIds = a ? await credentialsOn(c, a, chainId, safe) : undefined
       if (credentialIds && !credentialIds.length) return null
+      // As when it is approved after Base: not of a later nonce.
+      if (op === 'add' && (await nonceTwice(c, { chainId, safe })) !== read.nonce) return null
       return {
         chainId,
         network: NETWORK[chainId]!,
@@ -703,6 +712,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         console.error(`backup-owner prepare refused for ${row.account_key}: ${why}`)
         return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
       }
+      const later = await nonceRefusal(c, { chainId: BASE, safe: row.address as Address }, nonceIn(parsed), `backup-owner prepare for ${row.account_key}`)
+      if (later) return later
       // The operator built on the Safe as it read it then: it must be the set settled above, or an earlier backup landed
       // in between (#498 round 2) and naming this one would leave that one unrecorded. Asked again, it settles first.
       const base = settled.owners ?? ownersOf(row)
@@ -728,7 +739,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         return apiError(c, 409, 'Your account changed just now. Nothing was prepared. Try again.', 'BACKUP_OWNERS_UNSETTLED')
       }
       await recordProvenSigner(db, row.account_key, backup, ch.kind, at)
-      next = await nextApprovals(c, { op: 'add', owner: backup }, synced, (parsed as { expiresAt?: unknown }).expiresAt)
+      next = await nextApprovals(c, row, { op: 'add', owner: backup }, synced, (parsed as { expiresAt?: unknown }).expiresAt)
     }
     return pass(withNext(await answerWithCredentials(c, a, by, r), next))
   })
@@ -898,12 +909,13 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const a = change.op === 'remove' ? withoutOwner(every, owners, change.owner) : every
     // Its removal on Base was another passkey's: here only the one that goes may approve, or owns this Safe.
     if (change.op === 'remove' && a?.passkeys.length === 0) return apiError(c, 409, `None of your other passkeys can approve on ${NETWORK[chainId]} yet, so this signer stays there. Nothing was sent.`, 'SIGNER_NOT_OWNER')
+    const last = change.op === 'remove' && (await removalThere(c, row, { chainId, safe: f.row.address as Address }, change.owner, nonce))
+    if (last) return last
     const forwarded = JSON.stringify({ ...(change.op === 'add' ? { backup: change.owner } : { remove: change.owner }), intendedOwners: home.owners, ...(chainId === ETHEREUM ? { chainId } : {}) })
     const { r, by } = await operatorPrepare(c, a, f.row, forwarded, owners)
     if (r instanceof Response) return r
     if (again && r.status >= 400 && IN_FLIGHT.has(operatorCode(r.text) ?? '')) return answer('pending')
-    // Only an operator refusal passes through; any other answer than 200 is not something to sign.
-    if (r.status !== 200) return r.status >= 400 ? pass(r) : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    if (r.status !== 200) return pass(r)
     let parsed: unknown
     try {
       parsed = JSON.parse(r.text)
@@ -914,14 +926,18 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const why =
       (change.op === 'add' ? preparedMismatch : preparedRemoveMismatch)({ address: f.row.address, chain_id: chainId }, change.owner, parsed) ??
       (sameOwners(addresses(p?.expectedOwners), home.owners) ? null : 'not the home set') ??
-      // The operator's starting owners and nonce must be the ones the Worker read on that chain itself.
+      // The operator's starting owners must be the ones the Worker read on that chain itself.
       (sameOwners(addresses(p?.owners), owners) ? null : `the operator started from ${String(p?.owners)}, the chain holds ${owners.join(',')}`) ??
-      (p?.tx?.nonce === nonce.toString() ? null : `the operator prepared nonce ${String(p?.tx?.nonce)}, the chain is at ${nonce}`) ??
       (isPrepareId(p?.prepareId) ? null : 'no prepare id')
+    const what = `backup-owner follow on ${chainId} for ${row.account_key}`
     if (why) {
-      console.error(`backup-owner follow on ${chainId} refused for ${row.account_key}: ${why}`)
-      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+      console.error(`${what} refused: ${why}`)
+      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was changed.', 'BUILD_MISMATCH')
     }
+    // And the nonce, as two providers say it. The hold is for the one that was read before: if that Safe moved since, it is asked again.
+    const later = await nonceRefusal(c, { chainId, safe: f.row.address as Address }, nonceIn(parsed), what)
+    if (later) return later
+    if (nonceIn(parsed) !== nonce.toString()) return apiError(c, 503, NOTHING_CHANGED, 'CHAIN_UNREADABLE')
     // The hold: taken (or, for the same change, kept with the new prepare id). Over one that was sent only as it was read
     // above: sent again meanwhile, it stays.
     const at = c.var.now().toISOString()
@@ -995,6 +1011,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const all = await approvalsOf(c, f.row, 'owner')
     const approver = change.op === 'add' ? approverNamed(c, all, body.credentialId) : approverOfRemoval(c, all, owners, change.owner, body.credentialId)
     if (approver instanceof Response) return approver
+    const last = change.op === 'remove' && (await removalThere(c, row, { chainId, safe: f.row.address as Address }, change.owner, nonce))
+    if (last) return last
     const forwarded = { authenticatorData, clientDataJSON, signature, ...(change.op === 'add' ? { namedBackup: change.owner } : { namedRemove: change.owner }), ...(chainId === ETHEREUM ? { chainId } : {}) }
     return sendFollow(c, row, chainId, hold, f.row, forwarded, home.owners, change.owner, approver)
   }
@@ -1032,10 +1050,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     // It has one of this account in flight there, which can be this same change from before.
     if (r.status >= 400 && code === 'BACKUP_PENDING') return pending()
     if ((r.status >= 400 && r.status < 500) || (r.status >= 500 && NOT_SENT.has(code ?? ''))) return notSent(pass(r))
-    if (r.status !== 200) {
-      if (r.status < 400) console.error(`[alert] backup-owner ${row.account_key}: follow submit on ${chainId} answered ${r.status}`)
-      return r.status < 400 ? apiError(c, 502, 'Mamoru could not confirm what happened. Check again in a few minutes.', 'BUILD_MISMATCH') : pending(true)
-    }
+    if (r.status !== 200) return pending(true)
     const after = await readFollower(c, row, chainId, target.address as Address, true)
     if (after.kind !== 'safe' || after.nonce <= BigInt(hold.safe_nonce)) return pending()
     await releaseHold(c, row, hold)
@@ -1108,6 +1123,12 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const verdict = removalVerdict(status, signer, { kind: 'owner', address: owner }, others)
     if (!verdict.ok) return apiError(c, 409, verdict.message, verdict.code)
     if (others && ownersOf(row).some((o) => isAddressEqual(o, owner))) return apiError(c, 409, 'This signer was set up with your account, which has Safes on other networks. It cannot be removed here yet.', 'SIGNER_OTHER_NETWORKS')
+    // otto/mamoru#671: each other Safe says now, before anything is signed, whether this signer can go from it too. Once Base let it go, one
+    // that says no would stay behind, and nothing would go on or off at home any more. So one that is not read stops it too.
+    const there = await Promise.all(synced.map(({ chainId, row: at, read }) => (read.kind === 'safe' ? goesThere(c, row, { chainId, safe: getAddress(at.address) as Address }, owner, read.nonce) : null)))
+    const no = there.find((t) => t && !t.opens)
+    if (no) return apiError(c, 409, no.last, 'SIGNER_LAST_METHOD')
+    if (there.includes(null)) return apiError(c, 503, NOTHING_CHANGED, 'SIGNER_NOT_READ')
     const { r, by } = await operatorPrepare(c, a, row, JSON.stringify({ remove: owner }), base)
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(withNext(r))
@@ -1122,6 +1143,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       console.error(`signer removal prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
     }
+    const later = await nonceRefusal(c, { chainId: BASE, safe: row.address as Address }, nonceIn(parsed), `signer removal prepare for ${row.account_key}`)
+    if (later) return later
     const at = c.var.now().toISOString()
     const kept = await keptForRemoval(c.env.DB, row, owner)
     const name = c.env.DB.prepare(
@@ -1129,7 +1152,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
        ON CONFLICT(account_key) DO UPDATE SET owner = excluded.owner, owners_before = excluded.owners_before, state = 'named', home_tx = NULL, named_at = excluded.named_at, updated_at = excluded.updated_at`,
     ).bind(row.account_key, owner, JSON.stringify(base), at, at)
     await (kept.length ? c.env.DB.batch([name, ...kept]) : name.run())
-    const next = await nextApprovals(c, { op: 'remove', owner }, synced, (parsed as { expiresAt?: unknown }).expiresAt)
+    const next = await nextApprovals(c, row, { op: 'remove', owner }, synced, (parsed as { expiresAt?: unknown }).expiresAt)
     return pass(withNext(await answerWithCredentials(c, a, by, r), next))
   })
 
@@ -1196,6 +1219,36 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (!onBase || !next.length) return pass(withNext(r))
     goOn(c, row, next)
     return pass(withNext(r, next.map((n) => n.chainId)))
+  }
+
+  /**
+   * otto/mamoru#671: whether `owner` can go from the account's Safe on `chainId` too: not while that Safe would be left with one way in, and
+   * what the home does not hold any more is none, the team's Safe too (`waysInThere`, as for a recovery method). `nonce`: the one its
+   * removal spends, which two providers have to say as well (otto/mamoru#670). `letGo`: the home removed it already. `last`: what is said if
+   * not. Null: not read.
+   */
+  const goesThere = async (c: Context<AppEnv>, row: AccountRow, at: { chainId: number; safe: Address }, owner: Address, nonce: bigint, letGo = false): Promise<{ opens: boolean; last: string } | null> => {
+    let why = 'the ways in there could not be read'
+    try {
+      const read = isChainThere(at.chainId) ? await waysInThere(c, row, { chainId: at.chainId, safe: at.safe }, { letGo }) : null
+      const opens = read && read.there.nonce === nonce ? opensWithout(read.status, owner) : null
+      if (read && opens !== null) return { opens, last: read.last }
+      if (read) why = read.there.nonce === nonce ? 'what is left there could not be told' : `it spends nonce ${nonce}, the Safe is at ${read.there.nonce}`
+    } catch (e) {
+      why = e instanceof Error ? e.message : String(e)
+    }
+    console.error(`signer removal on ${at.chainId} for ${row.account_key} held: ${why}`)
+    return null
+  }
+
+  /** The same for a signer that the home let go already, as the answer to its owner. Null: it can go. */
+  const removalThere = async (c: Context<AppEnv>, row: AccountRow, at: { chainId: number; safe: Address }, owner: Address, nonce: bigint): Promise<Response | null> => {
+    const goes = await goesThere(c, row, at, owner, nonce, true)
+    if (!goes) return apiError(c, 503, NOTHING_CHANGED, 'SIGNER_NOT_READ')
+    if (goes.opens) return null
+    // The home asked this Safe before it let the signer go: what is kept of them here changed since.
+    console.error(`[alert] signer removal on ${at.chainId} for ${row.account_key} refused: the last way in there, and not on Base`)
+    return apiError(c, 409, heldThere(at.chainId as ChainThere), 'SIGNER_LAST_METHOD')
   }
 
   return routes

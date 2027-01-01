@@ -152,7 +152,7 @@ export async function rpcQuantity(fetcher: ChainFetch, url: string, method: stri
   return BigInt(result)
 }
 
-/** The provider pool for `chainId` from BASE_RPC_URLS / MONAD_RPC_URLS: https URLs, at most MAX_PROVIDERS, in order. */
+/** The provider pool for `chainId` from BASE_RPC_URLS / MONAD_RPC_URLS: https URLs, at most MAX_PROVIDERS, as `providerUrls` orders them. */
 export function fundingRpcUrls(env: Env, chainId: number): string[] {
   return providerUrls(chainId === BASE_CHAIN_ID ? env.BASE_RPC_URLS : chainId === 143 ? env.MONAD_RPC_URLS : undefined)
 }

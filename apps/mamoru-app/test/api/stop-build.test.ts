@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { encodeAbiParameters, encodeFunctionData, getAddress, hashTypedData, toFunctionSelector, type Hex } from 'viem'
 import type { StopInput } from '@mamoru/domain'
 import { ownerSafeTx } from '@mamoru/account/live'
@@ -19,21 +19,28 @@ const POLICY = `8453:${RELAYER}:1000000000`
 /** What QuoterV2 answers the Worker for a swap: 1,440,000 units, so input()'s minimum out (1,400,000) is over 97 % of it. */
 const QUOTE = 1_440_000n
 const GET_PERMISSION_IDS = toFunctionSelector('getPermissionIDs(address)')
+const NONCE = toFunctionSelector('nonce()')
 /**
- * A provider that answers SmartSession.getPermissionIDs with `enabled` and any other eth_call as QuoterV2 with `quote`,
- * or is down (`quote` null); `calls` counts what it was asked.
+ * A provider that answers SmartSession.getPermissionIDs with `enabled`, the Safe's nonce with `at` (the one every Stop here spends) and
+ * any other eth_call as QuoterV2 with `quote`,
+ * or is down (`quote` null), or fails what is read after the nonce (`after`); `calls` counts what it was asked.
  */
-const node = (quote: bigint | null, calls: string[] = [], enabled: Hex[] = []) => async (_url: string, init: RequestInit) => {
+const down = (): never => {
+  throw new TypeError('connect ECONNREFUSED')
+}
+const node = (quote: bigint | null, calls: string[] = [], enabled: Hex[] = [], at: (url: string) => bigint = () => 4n, after: (url: string) => void = () => {}) => async (url: string, init: RequestInit) => {
   calls.push(String(init.body))
   if (quote === null) throw new TypeError('connect ECONNREFUSED')
   const { params } = JSON.parse(String(init.body)) as { params: [{ data: Hex }] }
+  if (params[0].data !== NONCE) after(url)
   const result = params[0].data.startsWith(GET_PERMISSION_IDS)
     ? encodeAbiParameters([{ type: 'bytes32[]' }], [enabled])
+    : params[0].data === NONCE ? encodeAbiParameters([{ type: 'uint256' }], [at(url)])
     : encodeAbiParameters([{ type: 'uint256' }, { type: 'uint160' }, { type: 'uint32' }, { type: 'uint256' }], [quote, 1n, 1, 1n])
   return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { headers: { 'content-type': 'application/json' } })
 }
 
-function world(prepare: (safe: Hex) => unknown, status = 200, policy: string | undefined = POLICY, quote: bigint | null = QUOTE, enabled: Hex[] = []) {
+function world(prepare: (safe: Hex) => unknown, status = 200, policy: string | undefined = POLICY, quote: bigint | null = QUOTE, enabled: Hex[] = [], at?: Record<string, bigint | null | 'then down'>) {
   const reads: string[] = []
   let safe: Hex = '0x0000000000000000000000000000000000000000'
   const seen: string[] = []
@@ -43,7 +50,7 @@ function world(prepare: (safe: Hex) => unknown, status = 200, policy: string | u
     if (url.endsWith('/stop/prepare')) return new Response(JSON.stringify(prepare(safe)), { status, headers: { 'content-type': 'application/json' } })
     return json({ ok: true })
   }
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://rpc.test', ...(policy ? { STOP_REFUND_POLICY: policy } : {}) }, operatorFetch, chainFetch: node(quote, reads, enabled) })
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: at ? Object.keys(at).join(',') : 'https://rpc.test', ...(policy ? { STOP_REFUND_POLICY: policy } : {}) }, operatorFetch, chainFetch: node(quote, reads, enabled, at && ((url) => (at[url] === 'then down' ? 4n : at[url]) ?? down()), at && ((url) => void (at[url] === 'then down' && down()))) })
   return {
     seen,
     reads,
@@ -179,6 +186,41 @@ describe('stop/prepare is rebuilt by the Worker (#430)', () => {
     const res = await (await low.owner())('/stop/prepare')
     expect(res.status).toBe(502)
     expect(((await res.json()) as { code: string; safeTxHash?: string }).code).toBe('BUILD_MISMATCH')
+  })
+
+  test('otto/mamoru#670: at the nonce its Safe is at now, or not at all: one for later would still sell with the minimums of today', async () => {
+    const stop = async (at: Record<string, bigint | null | 'then down'>) => {
+      const res = await (await world((safe) => offer(input(safe)), 200, POLICY, QUOTE, [], at).owner())('/stop/prepare')
+      return [res.status, ((await res.json()) as { code?: string }).code]
+    }
+    const [OK, LATER] = [[200, undefined], [502, 'BUILD_MISMATCH']]
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    // It spends nonce 4: two providers have its Safe past it, or one or two short of it. Ops is told of each: it is an operator to look at.
+    const both = (now: bigint) => ({ 'https://a.test': now, 'https://b.test': now })
+    for (const now of [5n, 3n, 2n]) expect([now, await stop(both(now))]).toEqual([now, LATER])
+    const alerts = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.startsWith('[alert]')).map((l) => l.replace(/of \S+ /, ''))
+    expect(alerts()).toEqual([5, 3, 2].map((now) => `[alert] Stop on 8453 refused: the operator prepared nonce 4, the Safe is at ${now}`))
+    // The third one does not change what two say, whatever it is.
+    for (const c of [null, 3n]) expect([c, await stop({ 'https://c.test': c, ...both(5n) })]).toEqual([c, LATER])
+    // One that has the Safe there is enough, wherever it is in the list: nobody is held by another that is down or behind.
+    for (const other of [null, 3n]) for (const at of [{ 'https://a.test': other, 'https://b.test': 4n }, { 'https://b.test': 4n, 'https://a.test': other }]) expect([at, await stop(at)]).toEqual([at, OK])
+    expect(await stop({ ...both(3n), 'https://c.test': 4n })).toEqual(OK)
+    // And so it is when three addresses of one that is down are written before it.
+    expect(await stop({ 'https://a1.one.test': null, 'https://a2.one.test': null, 'https://a3.one.test': null, 'https://b1.two.test': 4n })).toEqual(OK)
+    log.mockClear()
+    // Not two that say the same other one: one that is behind for a moment, two of one provider, two that differ, or one that has it there and fails after. Not read, and no alert.
+    for (const at of [
+      { 'https://a.test': 3n },
+      { 'https://a.test': null, 'https://b.test': 3n },
+      { 'https://a1.one.test': 3n, 'https://a2.one.test': 3n, 'https://b1.two.test': null },
+      { 'https://a.test': 3n, 'https://b.test': 5n },
+      { ...both(3n), 'https://c.test': 'then down' },
+      { 'https://a.test': null, 'https://b.test': null },
+    ] as Record<string, bigint | null | 'then down'>[])
+      expect([at, await stop(at)]).toEqual([at, [503, 'STOP_CHECK_UNAVAILABLE']])
+    expect(alerts()).toEqual([])
+    expect(log.mock.calls.map(([l]) => l)).toContain('prepared at nonce 4, one provider has the Safe at 3')
+    log.mockRestore()
   })
 
   test('#434: a Stop that leaves a session SmartSession lists as enabled is refused; one that revokes them all is passed on', async () => {

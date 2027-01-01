@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
@@ -57,6 +57,8 @@ function world(env: Record<string, string> = {}) {
   const ctx = { waitUntil: (p: Promise<unknown>) => void later.push(p), passThroughOnException() {}, props: {} } as unknown as Parameters<ReturnType<typeof harness>['app']['request']>[3]
   /** Set: how far the nonce of what the operator prepares for a guardian is from the home's, and of what the second provider says. */
   const off = { prepared: 0n, second: 0n }
+  /** What the recovery module holds on the account's Safe on another network, and what is wrong with a read of it or of the home there. */
+  const there: { guardians: Address[]; moved: bigint; down: 'home' | 'there' | null } = { guardians: [], moved: 0n, down: null }
   const status = () => ({
     state: 'deployed',
     chainId: 8453,
@@ -119,7 +121,7 @@ function world(env: Record<string, string> = {}) {
     const isEth = url.includes('eth-rpc')
     if (req.method === 'eth_chainId') return ok(`0x${(isMonad ? 143 : isEth ? 1 : 8453).toString(16).padStart(4, '0')}`)
     if (!isEth && !isMonad) {
-      if (req.method !== 'eth_call') return new Response('down', { status: 503 })
+      if (req.method !== 'eth_call' || (there.down === 'home' && url.includes('rpc2'))) return new Response('down', { status: 503 })
       const held = modulesAnswer((req.params[0] as { data: Hex }).data, chain.guardians.length ? { [RECOVERY_MODULE.toLowerCase()]: { guardians: chain.guardians } } : {}, 8453, chain.base.nonce + (url.includes('rpc2') ? off.second : 0n))
       if (held) return ok(held)
       const second = url.includes('rpc2')
@@ -130,6 +132,9 @@ function world(env: Record<string, string> = {}) {
     if (req.method === 'eth_getBlockByNumber') return isMonad ? Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unsupported tag' } }) : ok({ number: '0x5a' })
     const s = isMonad ? (req.params.includes('0x5a') && final.monad ? final.monad : chain.monad) : chain.ethereum
     if (isMonad && !s) return new Response('down', { status: 503 })
+    // otto/mamoru#671: what the rule of a removal asks of that Safe, in one call.
+    const ways = s?.owners.length && req.method === 'eth_call' ? modulesAnswer((req.params[0] as { data: Hex }).data, there.guardians.length ? { [RECOVERY_MODULE.toLowerCase()]: { guardians: there.guardians } } : {}, isMonad ? 143 : 1, s.nonce + there.moved, { owners: s.owners, threshold: 1, factory: true }) : null
+    if (ways) return there.down === 'there' && url.includes('rpc2') ? new Response('down', { status: 503 }) : ok(ways)
     if (!s) return ok('0x')
     if (req.method === 'eth_getCode') return ok(s.owners.length ? '0x6080' : '0x')
     const data = (req.params[0] as { data: Hex }).data
@@ -157,6 +162,7 @@ function world(env: Record<string, string> = {}) {
       }
     },
     off,
+    there,
     answer(f: typeof answer) {
       answer = f
     },
@@ -183,6 +189,7 @@ function world(env: Record<string, string> = {}) {
   }
 }
 
+type World = ReturnType<typeof world>
 const sig = (prepareId: string) => ({ prepareId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
 /** An approval as the passkey gives it: its client data name the hash that it signed. */
 const signed = (p: { prepareId: string; safeTxHash: Hex }) => ({ ...sig(p.prepareId), clientDataJSON: Buffer.from(JSON.stringify({ challenge: Buffer.from(p.safeTxHash.slice(2), 'hex').toString('base64url') })).toString('base64url') })
@@ -361,6 +368,24 @@ describe('#594: removing a signer (Worker)', () => {
     expect(w.seen.filter((c) => c.path === '/backup-owner' && !c.body.chainId && c.who === 'base').every((c) => !('next' in c.body))).toBe(true)
   })
 
+  test('otto/mamoru#670, #671: a removal is prepared on Base only when every other Safe is read, as two providers say', async () => {
+    const asked = async (wrong: Partial<World['there']>) => {
+      const w = world()
+      w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+      w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+      w.chain.ethereum = { owners: [wallet2, wallet, SIGNER], nonce: 2n }
+      const o = await w.owner({ monad: true })
+      Object.assign(w.there, wrong)
+      const r = await o.post('/signers/remove/prepare', { owner: wallet })
+      const b = (await json(r)) as { code?: string; next?: { chainId: number }[] }
+      return [r.status, b.code ?? b.next?.map((n) => n.chainId), w.removal().length, w.seen.filter((s) => s.path.endsWith('/prepare')).length]
+    }
+    expect(await asked({})).toEqual([200, [143, 1], 1, 1])
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    for (const wrong of [{ moved: 1n }, { moved: -1n }, { down: 'there' }] as const) expect([wrong, await asked(wrong)]).toEqual([wrong, [503, 'SIGNER_NOT_READ', 0, 0]])
+    log.mockRestore()
+  })
+
   test('otto/mamoru#676: two prepares of the follow removal that cross: the same removal is sent again once; with the owners in another order it is another transaction, and it is not', async () => {
     for (const moved of [false, true]) {
       const w = world()
@@ -407,6 +432,144 @@ describe('#594: removing a signer (Worker)', () => {
     const s = await o.post('/backup-owner/follow/submit', { chainId: 1, ...signed(f.prepared) })
     expect(await json(s)).toMatchObject({ state: 'done', chainId: 1, owners: [wallet2, SIGNER] })
     expect(w.chain.ethereum).toEqual({ owners: [wallet2, SIGNER], nonce: 3n })
+  })
+
+  // otto/mamoru#671: the home removed the wallet and has two ways to sign left. The other Safe is left with its passkey alone, so what else opens it decides.
+  for (const [name, chainId, key] of [['Ethereum', 1, 'ethereum'], ['Monad', 143, 'monad']] as const) {
+    const followed = async (o: { home?: Address[]; there?: Address[]; env?: Record<string, string> } = {}) => {
+      const w = world(o.env)
+      w.chain.base = { owners: [wallet, SIGNER], nonce: 3n }
+      w.chain[key] = { owners: [wallet, SIGNER], nonce: 7n }
+      w.chain.guardians = o.home ?? []
+      w.there.guardians = o.there ?? []
+      const acc = await w.owner({ monad: chainId === 143, recorded: [wallet, SIGNER] })
+      // Taken off on Base, outside this test: what is left there is not what is asked of here.
+      w.chain.base = { owners: [SIGNER], nonce: 4n }
+      w.h.db.raw.query("UPDATE account_owner_sets SET backup = ?, owners_json = ?").run(SIGNER, JSON.stringify([SIGNER]))
+      w.h.db.raw.query("INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'done', 'x', 'x')").run(acc.accountKey, wallet, JSON.stringify([wallet, SIGNER]))
+      // Mamoru knows how it signs: on that Safe it is one way in, until it goes.
+      w.h.db.raw.query("INSERT OR REPLACE INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(acc.accountKey, wallet.toLowerCase())
+      const ask = async () => {
+        const r = await acc.post('/backup-owner/follow', { chainId })
+        const b = (await json(r)) as { code?: string; error?: string; state?: string; prepared?: Parameters<typeof signed>[0] }
+        return { says: r.status === 200 ? b.state : `${r.status} ${b.code}`, error: b.error, prepared: b.prepared! }
+      }
+      const send = async (prepared: Parameters<typeof signed>[0]) => {
+        const r = await acc.post('/backup-owner/follow/submit', { chainId, ...signed(prepared) })
+        const b = await json(r)
+        return r.status === 200 ? b.state : `${r.status} ${b.code}`
+      }
+      const asked = () => w.seen.filter((s) => s.path.startsWith('/backup-owner')).map((s) => s.path)
+      return { w, ask, send, asked }
+    }
+
+    test(`#671: on ${name} a recovery method keeps a signer's removal possible only while Base holds it, as two providers say now`, async () => {
+      const [LAST, UNREAD] = ['409 SIGNER_LAST_METHOD', '503 SIGNER_NOT_READ']
+      // The team's keys are nobody's on the account.
+      const two = teamSafe([getAddress(`0x5a7e${'a1'.repeat(18)}`), getAddress(`0x5a7e${'a2'.repeat(18)}`)])
+      const team = { MAMORU_TEAM_SAFE: teamSafeConfig(two) }
+      const says = async (o: Parameters<typeof followed>[0]) => {
+        const f = await followed(o)
+        const { says } = await f.ask()
+        // A refusal is before its operator is asked.
+        expect([o, says === 'sign' ? 1 : 0]).toEqual([o, f.asked().length])
+        return says
+      }
+      expect(await says({ home: [FILE], there: [FILE] })).toBe('sign')
+      // It left Base, or was never there: it opens that Safe for whoever has it, and is no way back of the owner's.
+      expect(await says({ home: [], there: [FILE] })).toBe(LAST)
+      expect(await says({ home: [two.address], there: [FILE], env: team })).toBe(LAST)
+      expect(await says({ home: [FILE], there: [] })).toBe(LAST)
+      // The team's Safe answers to the same.
+      expect(await says({ home: [two.address], there: [two.address], env: team })).toBe('sign')
+      expect(await says({ home: [], there: [two.address], env: team })).toBe(LAST)
+      expect(await says({ home: [FILE], there: [two.address, FILE], env: team })).toBe('sign')
+      // Not read by two, on either network, or not at the nonce it spends: nobody knows, and nothing is asked of the operator.
+      const log = spyOn(console, 'error').mockImplementation(() => {})
+      const lines = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.includes('signer removal on ')).map((l) => l.replace(/for \S+ /, ''))
+      const unread = 'the ways in there could not be read'
+      for (const [wrong, why] of [[{ down: 'home' }, unread], [{ down: 'there' }, unread], [{ moved: 1n }, 'it spends nonce 7, the Safe is at 8'], [{ moved: -1n }, 'it spends nonce 7, the Safe is at 6']] as const) {
+        const f = await followed({ home: [FILE], there: [FILE] })
+        Object.assign(f.w.there, wrong)
+        log.mockClear()
+        expect([wrong, (await f.ask()).says, f.asked()]).toEqual([wrong, UNREAD, []])
+        expect(lines()).toEqual([`signer removal on ${chainId} held: ${why}`])
+      }
+      // Base let it go by the same count, so one that is refused is for somebody to look at. Nothing can be added until this Safe is as Base: the person is not told to.
+      log.mockClear()
+      const { says: said, error } = await (await followed({ home: [FILE], there: [] })).ask()
+      expect([said, error]).toEqual([LAST, `Your account on ${name} keeps this signer, because without it that account would be left with one way in. Nothing was changed there. Contact support before you change anything else.`])
+      expect(lines()).toEqual([`[alert] signer removal on ${chainId} refused: the last way in there, and not on Base`])
+      log.mockRestore()
+    })
+
+    test(`#671: and on ${name} it is asked again when the approval is sent`, async () => {
+      const [LAST, UNREAD] = ['409 SIGNER_LAST_METHOD', '503 SIGNER_NOT_READ']
+      for (const [change, want] of [
+        [(w: World) => void (w.chain.guardians = []), LAST],
+        [(w: World) => void (w.there.guardians = []), LAST],
+        [(w: World) => void (w.there.down = 'home'), UNREAD],
+        [(w: World) => void (w.there.moved = 1n), UNREAD],
+        [() => {}, 'done'],
+      ] as const) {
+        const f = await followed({ home: [FILE], there: [FILE] })
+        const p = await f.ask()
+        expect(p.says).toBe('sign')
+        change(f.w)
+        expect([want, await f.send(p.prepared)]).toEqual([want, want])
+        expect(f.asked()).toEqual(want === 'done' ? ['/backup-owner/prepare', '/backup-owner'] : ['/backup-owner/prepare'])
+        // Refused: the approval can still be sent once it is right.
+        if (want !== 'done') expect(f.w.holds()).toMatchObject([{ chain_id: chainId, state: 'prepared' }])
+      }
+    })
+  }
+
+  test('otto/mamoru#670: a removal on Base spends the nonce the home is at now, as two providers say: one for later would take off a signer put back since', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    const o = await w.owner()
+    const asked = async (nonce: bigint) => {
+      w.answer((c) => (c.path === '/backup-owner/prepare' ? { status: 200, body: removalPrepared(o.address, 8453, wallet, [wallet2, wallet, SIGNER], nonce, 'late') } : null))
+      return code(await o.post('/signers/remove/prepare', { owner: wallet }))
+    }
+    for (const nonce of [2n, 4n, 5n]) expect([nonce, await asked(nonce)]).toEqual([nonce, [502, 'BUILD_MISMATCH']])
+    for (const second of [1n, -1n]) {
+      w.off.second = second
+      expect([second, await asked(3n)]).toEqual([second, [503, 'CHAIN_UNREADABLE']])
+    }
+    expect(w.removal()).toEqual([])
+    w.off.second = 0n
+    expect(await asked(3n)).toEqual([200, undefined])
+  })
+
+  test('otto/mamoru#670: one provider that is down stops a removal only while there are two: with a third one nobody notices', async () => {
+    const asked = async (third: boolean) => {
+      const w = world()
+      w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+      w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 5n }
+      if (third) for (const k of ['BASE_RPC_URLS', 'MONAD_RPC_URLS'] as const) w.h.env[k] += `,https://${k === 'BASE_RPC_URLS' ? 'base' : 'monad'}-rpc3.test`
+      const o = await w.owner({ monad: true })
+      const said = async (r: Response) => [r.status, (await json(r)).error]
+      const prepare = () => o.post('/signers/remove/prepare', { owner: wallet })
+      w.there.down = 'home'
+      const home = await said(await prepare())
+      // Base is well again and has it; now one of Monad is down.
+      w.there.down = null
+      const p = (await json(await prepare())) as { prepareId: string; safeTxHash: Hex }
+      expect((await o.post('/signers/remove', signed(p))).status).toBe(200)
+      w.there.down = 'there'
+      return [home, await said(await o.post('/backup-owner/follow', { chainId: 143 }))]
+    }
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    const two = await asked(false)
+    const three = await asked(true)
+    log.mockRestore()
+    // Of the second nobody knows here whether an approval was given already.
+    const not = [503, 'Mamoru could not read your account just now. Nothing was changed. Try again in a minute.']
+    expect([two, three]).toEqual([
+      [not, not],
+      [[200, undefined], [200, undefined]],
+    ])
   })
 
   test('an owner the account was created with is not removed while it has Safes on other networks; with two left the file alone is not enough there', async () => {
@@ -495,7 +658,7 @@ describe('#594: removing a signer (Worker)', () => {
     // One for later would still be good after a new file went on; one behind goes nowhere. And with the home not read alike, nobody knows.
     for (const by of [1n, 2n, -1n]) {
       w.off.prepared = by
-      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [503, 'CHAIN_UNREADABLE']])
+      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [502, 'BUILD_MISMATCH']])
     }
     Object.assign(w.off, { prepared: 0n, second: -1n })
     expect(await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))).toEqual([503, 'CHAIN_UNREADABLE'])

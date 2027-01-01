@@ -5,7 +5,7 @@ import { SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi } from '@mamoru/acco
 import { address, baseRegistry, registryFor, safeAbi } from '@mamoru/registry'
 import type { Env } from '../env.ts'
 import { fundingRpcUrls, ReadError, rpc } from './chain-funding.ts'
-import { MAX_PROVIDERS, providerUrls, type ChainFetch } from './other-chains.ts'
+import { MAX_PROVIDERS, providerOf, providersIn, providerUrls, type ChainFetch } from './other-chains.ts'
 
 // otto/mamoru#613 (spec 018 RC-07 to RC-09): the owners a Safe has on chain now, as sign-in and the account's list of
 // approving passkeys need them: said by two providers, or not read at all. One eth_call per provider: the chain id, the block,
@@ -25,7 +25,7 @@ export const ETH_RPC_DEFAULT = 'https://ethereum-rpc.publicnode.com,https://eth.
 export type OwnersAnswer = ({ kind: 'safe'; owners: Address[] } | { kind: 'none' }) & { factory: boolean; block: number }
 /**
  * What two providers said, at the lower of their blocks. `unread`: fewer than two answered, or no two said the same about this
- * Safe, one that is behind the caller's block left out (`differ`: what each said, that one too).
+ * Safe, one that is behind the caller's block left out (`differ`: what each address said, that one too, when it was not all the same).
  */
 export type OwnersRead = OwnersAnswer | Unread<OwnersAnswer>
 
@@ -42,24 +42,20 @@ const multicallAbi = parseAbi([
 /** The same address on every chain Mamoru uses. */
 const MULTICALL3 = address('Multicall3', baseRegistry)
 
-/**
- * The RPC pool of a chain the account may have a Safe on: Base, Monad, or Ethereum (the secret pool, then the public one).
- * One provider written twice is one provider: it would otherwise agree with itself.
- */
+/** The RPC pool of a chain the account may have a Safe on: Base, Monad, or Ethereum (the secret pool, then the public one), as `providerUrls` orders it. */
 export function ownerRpcUrls(env: Env, chainId: number): string[] {
-  const urls = chainId === 1 ? [...providerUrls(env.ETHEREUM_RPC_URLS), ...providerUrls(env.ETH_RPC_URL ?? ETH_RPC_DEFAULT)] : fundingRpcUrls(env, chainId)
-  return [...new Map(urls.map((u) => [new URL(u).href, u])).values()]
+  return chainId === 1 ? providerUrls(`${env.ETHEREUM_RPC_URLS ?? ''},${env.ETH_RPC_URL ?? ETH_RPC_DEFAULT}`) : fundingRpcUrls(env, chainId)
 }
 
 /**
- * otto/mamoru#613: the same pool in numbers, as the reads below use it: addresses, and the domains they are of. Two addresses of one
- * domain pass as two here, and are one opinion. Nothing of an address is said.
+ * otto/mamoru#613: the same pool in numbers, as the reads below use it: addresses, and the domains they are of, which are what has to
+ * be two. Nothing of an address is said.
  */
 export function ownerRpcCounts(env: Env): Record<string, { addresses: number; domains: number }> {
   return Object.fromEntries(
     [1, 143, 8453].map((chainId) => {
-      const urls = ownerRpcUrls(env, chainId).slice(0, MAX_PROVIDERS)
-      return [chainId, { addresses: urls.length, domains: new Set(urls.map((u) => new URL(u).hostname.split('.').slice(-2).join('.'))).size }]
+      const urls = ownerRpcUrls(env, chainId)
+      return [chainId, { addresses: urls.length, domains: providersIn(urls) }]
     }),
   )
 }
@@ -99,9 +95,9 @@ function ownersSaid(said: Said, block: number): OwnersAnswer {
 
 /**
  * `safe`'s owners on `chainId`, said by two providers of `urls`. The first two are asked at once; the next is asked when one
- * does not answer or they do not say the same, and the first two equal answers win. Never one provider's word: with fewer
- * than two configured, nothing is ever read. `since`: the block the caller already knows these owners at; an answer from
- * before it agrees with nobody.
+ * does not answer or they do not say the same, and the first two equal answers of different providers win. Never one provider's word:
+ * with fewer than two configured, whatever number of addresses they have, nothing is ever read. `since`: the block the caller already
+ * knows these owners at; an answer from before it agrees with nobody.
  */
 export function readOwnersTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address, since = 0): Promise<OwnersRead> {
   return saidTwice('owners', urls, chainId, (url) => readOnce(fetcher, url, chainId, safe), since)
@@ -179,6 +175,21 @@ export function readRequestableTwice(fetcher: ChainFetch, urls: readonly string[
   )
 }
 
+/** otto/mamoru#670: the nonce the next transaction of `safe` spends, as two providers say. `none`: no code there. */
+export function readNonceTwice(fetcher: ChainFetch, urls: readonly string[], chainId: number, safe: Address): Promise<NonceAnswer | Unread<NonceAnswer>> {
+  return saidTwice<NonceAnswer>(
+    'nonce',
+    urls,
+    chainId,
+    async (url) => {
+      const { block, said } = await atOnce(fetcher, url, chainId, [nonceAsked(safe)])
+      return said[0]!.success && said[0]!.returnData === '0x' ? { kind: 'none', block } : { kind: 'safe', nonce: nonceSaid(said[0]!), block }
+    },
+    0,
+  )
+}
+type NonceAnswer = ({ kind: 'safe'; nonce: bigint } | { kind: 'none' }) & { block: number }
+
 const nonceAsked = (safe: Address): Asked => ({ target: safe, callData: encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) })
 
 function nonceSaid(said: Said[number]): bigint {
@@ -234,39 +245,36 @@ type Unread<T> = { kind: 'unread'; differ?: T[] }
 
 async function saidTwice<T extends { block: number }>(what: string, urls: readonly string[], chainId: number, once: (url: string) => Promise<T>, since: number): Promise<T | Unread<T>> {
   const pool = urls.slice(0, MAX_PROVIDERS)
-  const ask = async (i: number): Promise<T | null> => {
+  const reads: { of: string; said: T }[] = []
+  const ask = async (i: number): Promise<void> => {
     try {
-      return await once(pool[i]!)
+      reads.push({ of: providerOf(pool[i]!), said: await once(pool[i]!) })
     } catch (e) {
       // The reason only: a foreign error may quote the provider's URL, which may carry its key.
       console.error(`${what} read failed`, `chain ${chainId} provider ${i + 1} of ${pool.length}:`, e instanceof ReadError ? e.message : 'bad answer')
-      return null
     }
   }
-  if (pool.length < OWNERS_QUORUM) {
-    console.error(`${what} read: two providers are needed`, `chain ${chainId}: ${pool.length} configured`)
+  if (providersIn(pool) < OWNERS_QUORUM) {
+    console.error(`${what} read: two providers are needed`, `chain ${chainId}: ${providersIn(pool)} configured, ${pool.length} addresses`)
     return { kind: 'unread' }
   }
-  const reads: T[] = []
-  for (const r of await Promise.all([ask(0), ask(1)])) if (r) reads.push(r)
+  await Promise.all([ask(0), ask(1)])
   const text = (a: T) => JSON.stringify({ ...a, block: 0 }, (_, v) => (typeof v === 'bigint' ? v.toString() : v))
   const same = (a: T, b: T) => text(a) === text(b)
   const agreed = (): T | null => {
-    const fresh = reads.filter((r) => r.block >= since)
-    for (const [i, a] of fresh.entries()) {
-      const b = fresh.slice(i + 1).find((q) => same(a, q))
-      if (b) return { ...a, block: Math.min(a.block, b.block) }
+    const fresh = reads.filter((r) => r.said.block >= since)
+    for (const a of fresh) {
+      const b = fresh.find((q) => q.of !== a.of && same(a.said, q.said))
+      if (b) return { ...a.said, block: Math.min(a.said.block, b.said.block) }
     }
     return null
   }
-  for (let i = OWNERS_QUORUM; i < pool.length && !agreed(); i++) {
-    const r = await ask(i)
-    if (r) reads.push(r)
-  }
+  for (let i = OWNERS_QUORUM; i < pool.length && !agreed(); i++) await ask(i)
   const read = agreed()
   if (read) return read
-  if (reads.length < OWNERS_QUORUM) return { kind: 'unread' }
-  const behind = reads.filter((r) => r.block < since).length
+  const behind = reads.filter((r) => r.said.block < since).length
+  // One answer, or the same one twice from one provider: nobody says otherwise, and nobody else says so.
+  if (reads.length < OWNERS_QUORUM || (!behind && reads.every((r) => same(r.said, reads[0]!.said)))) return { kind: 'unread' }
   console.error(`${what} read: no two providers agree`, `chain ${chainId}${behind ? `, ${behind} behind block ${since}` : ''}`)
-  return { kind: 'unread', differ: reads }
+  return { kind: 'unread', differ: reads.map((r) => r.said) }
 }
