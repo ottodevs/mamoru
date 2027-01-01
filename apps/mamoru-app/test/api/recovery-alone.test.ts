@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import { getAddress, toHex, type Hex } from 'viem'
-import type { Address } from '@mamoru/domain'
+import { RECOVERY_ALONE_REFUSALS, type Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { aloneRecoveryMessage, aloneRequestHash, type AloneRecovery } from '@mamoru/account/guardian/recovery-alone'
@@ -250,7 +250,11 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       delete w.chain.otherOwners
     }
     // None of them is a passkey of the account: that is for the operator to say.
-    expect(await start(() => (w.chain.owners = [K2]))).toEqual([200, undefined])
+    const other = { ...alone, owners: [K2] }
+    w.chain.owners = other.owners
+    w.answers.alone = () => ({ status: 200, body: other })
+    const c = await listed(w)
+    expect(await answer(await w.post('/alone/start', await asked(c, other)))).toEqual([200, undefined])
     expect(starts(w).map((s) => s.body.passkeys)).toEqual([[]])
   })
 
@@ -297,6 +301,29 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     const d = await listed(w)
     expect((await w.post('/alone/start', await asked(d, alone))).status).toBe(200)
     expect([at.slice(2), rowOf(w, d.nonce).new_owner]).toEqual([[['alone', 1]], null])
+  })
+
+  test('the home changed since its owners were named: what the file signed for them is not handed to the operator', async () => {
+    const { w, alone } = await split()
+    const start = async (change: () => void) => {
+      const c = await listed(w)
+      const good = await asked(c, alone)
+      change()
+      const r = [...(await answer(await w.post('/alone/start', good))), starts(w).length]
+      gone(w, c.nonce)
+      return r
+    }
+    const refused = [503, 'RECOVERY_OWNERS_DIFFER', 0]
+    expect(await start(() => (w.chain.needs = 2))).toEqual(refused)
+    w.chain.needs = 1
+    expect(await start(() => (w.chain.owners = [owner]))).toEqual(refused)
+    w.chain.owners = [owner, K2]
+    // One of the two providers says so: nobody knows.
+    expect(await start(() => (w.chain.otherNeeds = 2))).toEqual([503, 'CHAIN_UNREADABLE', 0])
+    delete w.chain.otherNeeds
+    // The page says that nothing was sent: it is not one of those that may have started.
+    expect(RECOVERY_ALONE_REFUSALS).toContain('RECOVERY_OWNERS_DIFFER')
+    expect(await start(() => (w.chain.owners = [K2, owner]))).toEqual([200, undefined, 1])
   })
 
   // The same request twice: the first one may be under way, or its answer lost.

@@ -67,8 +67,8 @@ const Alarm = ({ children }: { children: ReactNode }) => (
   <div role="alert">{children ? <p className="rc-alarm" data-testid="recover-error">{children}</p> : null}</div>
 )
 
-/** About the networks that stay behind, or the owners that one of them will have. */
-type Question = { safes: LeftOutSafe[] } | { network: string; set: OwnerSet }
+/** About the networks that stay behind, or the owners that the Safe of one of them will have. */
+type Question = { safes: LeftOutSafe[] } | { network: string; safe: string; set: OwnerSet }
 type Asked = Question & { answer: (go: boolean) => void }
 
 /** Nothing more to ask about: the answer does not change. */
@@ -273,7 +273,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       await client.check({ file: file.json, password })
       if (!live.current) return
       setBusy('starting')
-      started(account, await client.one({ account, target: { chainId: target.chainId, safe: target.safe }, file: file.json, password, owners: (set) => ask({ network: target.network, set }) }))
+      started(account, await client.one({ account, target: { chainId: target.chainId, safe: target.safe }, file: file.json, password, owners: (set) => ask({ network: target.network, safe: target.safe, set }) }))
     } catch (e) {
       if (!live.current) return
       setProblem(recoveryProblem(e, false))
@@ -488,6 +488,9 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
       <div data-testid="recover-owners">
         <h3 tabIndex={-1}>{copy.ownersTitle(leave.network, leave.set.owners.length === 1)}</h3>
         <p className="ink-sub">{copy.ownersWhy(leave.set.owners.length, leave.set.threshold)}</p>
+        <p className="rc-safe" data-testid="recover-owners-safe">
+          {copy.ownersOf(leave.network)} <code>{leave.safe}</code>
+        </p>
         <ul className="rc-nets" aria-label="Signers">
           {knownOwners(leave.set.owners, kept).map((o) => (
             <li key={o.address}>

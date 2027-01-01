@@ -254,6 +254,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
   }
   /** Told once the challenge is used: the same request again is never answered with this. */
   const unreadable = (c: Context<AppEnv>) => apiError(c, 503, 'The account could not be read just now, and nothing was sent. Start again in a minute.', 'CHAIN_UNREADABLE')
+  // The owners that one Safe alone would get are not those of the home now. Before the operator has the request, signed or not.
+  const ownersDiffer = (c: Context<AppEnv>) => apiError(c, 503, 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour.', 'RECOVERY_OWNERS_DIFFER')
   const notKnown = (c: Context<AppEnv>) => apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
   const expired = (c: Context<AppEnv>) => apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
   const proofRefused = (c: Context<AppEnv>, e: unknown) => apiError(c, 400, e instanceof Error ? e.message : 'The signature does not check out.', 'RECOVERY_PROOF_REFUSED')
@@ -572,7 +574,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const alone = aloneRecoveryOf(parsed(r.text), asked)
     if (!alone) return refused('not that Safe and the owners of its home')
     // The operator reads them in a final block and this Worker now: after a change they differ until that block is final.
-    if (!sameOwnerSet(alone, now.home)) return apiError(c, 503, 'Mamoru named other signers than your account has now, so the request was not signed. If they were changed just now, try again in half an hour.', 'RECOVERY_OWNERS_DIFFER')
+    if (!sameOwnerSet(alone, now.home)) return ownersDiffer(c)
     const why = await notAsListed(c, [alone.target], guardian)
     if (why === 'unread') return unreadable(c)
     if (why) return refused(why)
@@ -615,6 +617,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (on === 'none' || !on.guardians.some((g) => isAddressEqual(g, guardian))) return notOffered(c)
     const home = await homeNow(c, row)
     if (!home) return unreadable(c)
+    // Changed since they were named, whatever the operator makes of it.
+    if (!sameOwnerSet(alone, home.home)) return ownersDiffer(c)
     const r = await operatorPost(c, row, 'guardian-recovery/alone/start', JSON.stringify({ ...alone, guardian, proof, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain, signature: body.signature, passkeys: home.passkeys }))
     if (r instanceof Response) return unknown(c)
     if (r.status !== 200) return refusedBy(r, RECOVERY_ALONE_REFUSALS) ? pass(r) : unknown(c)

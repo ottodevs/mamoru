@@ -118,6 +118,8 @@ export const recoveryCopy = {
 
   ownersTitle: (network: string, one: boolean) => `${network} will have ${one ? 'this signer' : 'these signers'}`,
   ownersWhy: (of: number, sign: number) => `The same as your account has on Base, read from Base itself.${of < 2 ? '' : sign > 1 ? ` ${sign} of them sign together.` : ' Any one of them signs alone.'} After the wait, only ${of < 2 ? 'this one signs' : 'these sign'} there.`,
+  /** Before the Safe's whole address: what the file signs for. */
+  ownersOf: (network: string) => `Your account on ${network}`,
   yourPasskey: 'Your new passkey',
   ownersGo: (network: string) => `Recover ${network}`,
 
@@ -214,7 +216,7 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'RECOVERY_ONE_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. If it did, this page shows it in a few minutes.' }
   if (code === 'RECOVERY_HOME_FIRST') return { at: 'passkey', text: 'Your account on Base is not recovered yet, so nothing was sent. Try again when it is.' }
   if (code === 'RECOVERY_NOT_BEHIND') return { at: 'passkey', text: 'This account has the new owners already, or a recovery of it runs. Nothing was sent.' }
-  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', text: 'Mamoru named other signers than your account has now, so the request was not signed. If they were changed just now, try again in half an hour. If it happens again, contact support.' }
+  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', text: 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour. If it happens again, contact support.' }
   if (code === 'RECOVERY_TOO_MANY_OWNERS') return { at: 'passkey', text: 'Your account has more than 10 signers on Base, and one network alone can be given 10 at most, so nothing was sent. Remove some of them on Base first.' }
   // Never the message of an error: it may carry what it was given, the password included.
   return { at: 'passkey', text: say('The recovery could not be started. Try again.', 'This try failed. Try again.') }

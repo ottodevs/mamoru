@@ -52,7 +52,7 @@ describe('what went wrong', () => {
   })
   test('the signers that Mamoru names are others: nothing was signed, and when to try again after a change', () => {
     const { at, text } = recoveryProblem(coded('RECOVERY_OWNERS_DIFFER'), false)
-    expect([at, text]).toEqual(['passkey', 'Mamoru named other signers than your account has now, so the request was not signed. If they were changed just now, try again in half an hour. If it happens again, contact support.'])
+    expect([at, text]).toEqual(['passkey', 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour. If it happens again, contact support.'])
   })
   test('with a passkey made, it says that one is kept, never that none was made', () => {
     expect(recoveryProblem(coded('wrong-password'), true).text).toEndWith(recoveryCopy.kept)

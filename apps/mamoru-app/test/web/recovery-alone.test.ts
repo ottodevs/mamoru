@@ -106,6 +106,7 @@ describe('one Safe recovered alone, browser (#613)', () => {
     said = alone
     for (const [bad, want] of [
       [new RecoveryRequestError('RECOVERY_HOME_FIRST', 'no'), 'RECOVERY_HOME_FIRST'],
+      [new RecoveryRequestError('RECOVERY_OWNERS_DIFFER', 'no'), 'RECOVERY_OWNERS_DIFFER'],
       [new RecoveryRequestError('RECOVERY_UNAVAILABLE', 'no'), 'RECOVERY_UNKNOWN'],
       [{ attempt: 7, progress }, 'RECOVERY_UNKNOWN'],
     ] as const) {

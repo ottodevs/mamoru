@@ -108,6 +108,8 @@ test('a network left behind is recovered alone: a wrong password stays, and Back
   // Nothing on this device made that passkey, so it is an address.
   await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveText(/^0x\w{40}$/)
   await expect(page.getByTestId('recover-owners')).toContainText('only this one signs there')
+  // Whose: the whole address of what the file signs for.
+  await expect(page.getByTestId('recover-owners-safe')).toHaveText(/^Your account on Monad 0x[0-9a-fA-F]{40}$/)
   await expect(page.getByTestId('recover-owners-go')).toHaveText('Recover Monad')
   await expect(page.getByTestId('recover-back')).toHaveCount(0)
   await page.getByTestId('recover-owners-stop').click()

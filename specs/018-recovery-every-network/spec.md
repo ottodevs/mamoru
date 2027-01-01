@@ -154,9 +154,10 @@ which can then do everything the first passkey did.
 - **RC-20** The file is opened once to sign. Before that it is opened when it is chosen, only to tell whether the
   password is right: nothing is signed then, and the key leaves memory at once. In the opening that signs, it signs,
   first, a short proof of the account; then, once the list of Safes is back, the request text and one module request
-  per Safe, all for the same new owner. The key leaves memory after that. The new passkey is made before the password opens the file (none is made in RC-37). It signs only for the
-  Safes where it is a guardian at that moment: a signature for one that does not have it yet would become good the day
-  it is set up there, and the list of RC-14 would not refuse it.
+  per Safe, all for the same new owner. The key leaves memory after that. The new passkey is made before the password
+  opens the file (none is made in RC-37). It signs only for the Safes where it is a guardian at that moment: a
+  signature for one that does not have it yet would become good the day it is set up there, and the list of RC-14
+  would not refuse it.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
@@ -246,7 +247,13 @@ which can then do everything the first passkey did.
   owners. No passkey is made: the new owners and threshold are those the home shows at a finalized block. The browser
   reads them from the chain itself, not from the Worker, and shows them. The operator accepts only that one Safe of the
   account, only if it does not show the home's set yet, and only for the home's set. It is done when that Safe shows
-  it.
+  it. The Worker compares the operator's owners and threshold with its own read of the home, before the file signs and
+  again before the signed request leaves.
+  Accepted: the browser cannot tell whose a Safe on Monad is. A Worker that lies could name the Safe of another account
+  that has the same file, and the file would sign for it. This rests on one file being of one account: each file is
+  made with its own random key (`secp256k1.utils.randomPrivateKey()` in `createRecoveryFile`,
+  `apps/mamoru-app/src/web/lib/recovery-file.ts`), and a set-up always makes a new file. The whole address of the Safe
+  is on the screen before the file signs.
 - **RC-38** Owners that are not the ones asked for (`taken`): the nonce is read before the owners, so a cancel followed
   by an owner change is not mistaken for it. If an approving signer of the account is among them the lock is released;
   otherwise the account shows as held by others and an alert goes out.
