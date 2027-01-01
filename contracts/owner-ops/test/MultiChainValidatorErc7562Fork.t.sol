@@ -92,11 +92,14 @@ contract MultiChainValidatorErc7562ForkTest is AccountFixture {
         for (uint256 i; i < 3; i++) {
             _on(i);
             a.ops[i].signature = abi.encodePacked(_proof(a, i), sigs);
+            bytes32 h = ENTRY_POINT.getUserOpHash(a.ops[i]);
+            bytes32 epoch = validator.epochOf(account);
             if (!_tracing()) return;
             vm.prank(address(ENTRY_POINT));
-            uint256 r = IAccountValidate(account).validateUserOp(a.ops[i], a.leaf[i], 0);
+            uint256 r = IAccountValidate(account).validateUserOp(a.ops[i], h, 0);
             Vm.DebugStep[] memory steps = vm.stopAndReturnDebugTraceRecording();
             assertEq(uint160(r), 0, "validates");
+            assertNotEq(validator.epochOf(account), epoch, "the epoch's write is in the trace");
             assertGt(steps.length, 1000, "a real trace");
             assertEq(_violations(steps), 0, string.concat(what, ", ", names[i]));
             console2.log(string.concat(what, ", ", names[i], ": opcodes"), steps.length);
@@ -113,6 +116,16 @@ contract MultiChainValidatorErc7562ForkTest is AccountFixture {
 
     function test_walletOwner() public {
         _check("a wallet", 2);
+    }
+
+    /// STO-021 allows the epoch's slot because the account exists. While an operation creates its account, STO-022 asks for
+    /// a staked factory, and Safe's is not: a public bundler refuses that operation, as it already would for the storage
+    /// SmartSession writes in the same setup. It goes through `handleOps`, which applies no such rule.
+    function test_theSafeFactoryIsNotStaked() public {
+        for (uint256 i; i < 3; i++) {
+            _on(i);
+            assertFalse(ENTRY_POINT.getDepositInfo(PROXY_FACTORY).staked, names[i]);
+        }
     }
 
     /// The checker itself: a clock read and another account's slot are both caught.

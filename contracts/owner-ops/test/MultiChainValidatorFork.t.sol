@@ -14,6 +14,10 @@ import {
 import {PackedUserOperation} from "../src/Safe7579MultiChainValidator.sol";
 import {ISafe, IProxyFactory, IModuleRegistry, AttestationRequest} from "./OwnerCheckFork.t.sol";
 
+interface IRegistryReads {
+    function findTrustedAttesters(address smartAccount) external view returns (address[] memory);
+}
+
 /**
  * otto/mamoru#598, spec 017: one approval, three chains, through the deployed Safe7579 and EntryPoint v0.7.
  *
@@ -23,33 +27,8 @@ import {ISafe, IProxyFactory, IModuleRegistry, AttestationRequest} from "./Owner
  * RPCs: BASE_FORK_RPC_URL, MONAD_FORK_RPC_URL, ETHEREUM_FORK_RPC_URL (public archive endpoints by default).
  */
 contract MultiChainValidatorForkTest is AccountFixture {
-    string constant BAD_SIGNATURE = "AA24 signature error";
-
     function setUp() public {
         _setUpForks();
-    }
-
-    /// The main passkey's answer to one prompt.
-    function _byMain(Approval memory a) internal view returns (bytes memory) {
-        return _contractSig(SHARED_SIGNER, _assertion(mainKey, _digest(a)));
-    }
-
-    function _sig(Approval memory a, uint256 i, bytes memory sigs) internal pure returns (bytes memory) {
-        return abi.encodePacked(_proof(a, i), sigs);
-    }
-
-    /// Sends the approval's operation on every chain; each must run.
-    function _everywhere(Approval memory a, bytes memory sigs, string memory what) internal {
-        for (uint256 i; i < 3; i++) {
-            _on(i);
-            (bool ok, uint256 gasUsed) = _send(a.ops[i], _sig(a, i, sigs));
-            assertTrue(ok, string.concat(what, ": ", names[i]));
-            if (bytes(what).length != 0) console2.log(string.concat(what, ", ", names[i], ":"), gasUsed);
-        }
-    }
-
-    function _isOwner(address who) internal view returns (bool) {
-        return ISafeOwners(address(safe)).isOwner(who);
     }
 
     // ------------------------------------------------------------ one approval, every chain
@@ -123,6 +102,35 @@ contract MultiChainValidatorForkTest is AccountFixture {
         _everywhere(a, both, "add a signer, threshold 2");
     }
 
+    /// Threshold 2 with two passkeys: two contract signatures, one after the other in the order of their slots. Any other
+    /// place for the second one is refused, and so are the two swapped.
+    function test_thresholdTwo_twoPasskeys() public {
+        Approval memory a = _approval(
+            address(safe), _single(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (newSigner, 2)))
+        );
+        _everywhere(a, _byMain(a), "");
+        a = _approval(address(safe), _single(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (wallet, 2))));
+        bool mainFirst = SHARED_SIGNER < newSigner;
+        (address lo, address hi) = mainFirst ? (SHARED_SIGNER, newSigner) : (newSigner, SHARED_SIGNER);
+        bytes memory one = _assertion(mainFirst ? mainKey : newKey, _digest(a));
+        bytes memory two = _assertion(mainFirst ? newKey : mainKey, _digest(a));
+        uint256 second = 130 + 32 + one.length;
+        bytes memory good = abi.encodePacked(_slot(lo, 130), _slot(hi, second), one.length, one, two.length, two);
+        bytes memory gap =
+            abi.encodePacked(_slot(lo, 130), _slot(hi, second + 32), one.length, one, two.length + 32, two.length, two);
+        bytes memory swapped =
+            abi.encodePacked(_slot(lo, 130 + 32 + two.length), _slot(hi, 130), two.length, two, one.length, one);
+        bytes memory longer = abi.encodePacked(good, uint8(0));
+        _safeTakesItAndWeDoNot(a, gap);
+        _safeTakesItAndWeDoNot(a, swapped);
+        _safeTakesItAndWeDoNot(a, longer);
+        _everywhere(a, good, "add a signer, two passkeys");
+    }
+
+    function _slot(address owner, uint256 at) internal pure returns (bytes memory) {
+        return abi.encodePacked(bytes32(uint256(uint160(owner))), at, uint8(0));
+    }
+
     /// Different work on each chain under one approval: here a chain that only raises its nonce.
     function test_oneApproval_differentOperations() public {
         Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
@@ -165,7 +173,15 @@ contract MultiChainValidatorForkTest is AccountFixture {
             op.signature = sig;
             PackedUserOperation[] memory ops = new PackedUserOperation[](1);
             ops[0] = op;
-            vm.expectRevert();
+            // SmartSession reverts on an unknown permission; Safe7579 answers ExecutionFailed().
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    IEntryPoint.FailedOpWithRevert.selector,
+                    0,
+                    "AA23 reverted",
+                    abi.encodeWithSignature("ExecutionFailed()")
+                )
+            );
             vm.prank(relayer, relayer);
             ENTRY_POINT.handleOps(ops, payable(relayer));
         }
@@ -272,6 +288,23 @@ contract MultiChainValidatorForkTest is AccountFixture {
             _refused(a.ops[i], _sig(a, i, sigs), "AA22 expired or not due");
             vm.warp(a.validUntil + 1);
             _refused(a.ops[i], _sig(a, i, sigs), "AA22 expired or not due");
+        }
+    }
+
+    /// Both ends are inside (the EntryPoint compares with < and >), and a window of exactly a day is allowed.
+    function test_theEdgesOfTheWindow() public {
+        Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
+        a.validUntil = a.validAfter + 1 days;
+        bytes memory sigs = _byMain(a);
+        for (uint256 i; i < 3; i++) {
+            for (uint256 end; end < 2; end++) {
+                _on(i);
+                uint256 before = vm.snapshotState();
+                vm.warp(end == 0 ? a.validAfter : a.validUntil);
+                (bool ok,) = _send(a.ops[i], _sig(a, i, sigs));
+                assertTrue(ok, names[i]);
+                vm.revertToState(before);
+            }
         }
     }
 
@@ -390,30 +423,79 @@ contract MultiChainValidatorForkTest is AccountFixture {
             passkey.length,
             passkey
         );
-        bytes memory preimage = validator.approvalPreimage(a.root, a.validAfter, a.validUntil);
-        for (uint256 i; i < 3; i++) {
-            _on(i);
-            safe.checkSignatures(keccak256(preimage), preimage, nested);
-            _refused(a.ops[i], _sig(a, i, nested), BAD_SIGNATURE);
-        }
+        _safeTakesItAndWeDoNot(a, nested);
     }
 
-    /// Called directly, outside the EntryPoint: the operation's account and the caller must be the same Safe, so one
-    /// Safe's owners never speak for another. And a refusal is a value, never a revert.
+    /// Called directly, outside the EntryPoint, by two accounts of the same owner that still have the epoch every account
+    /// starts with: the operation's account and the caller must be the same Safe. And a refusal is a value, never a revert.
     function test_refuses_aCallerThatIsNotTheAccount() public {
-        Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
-        bytes memory sigs = _byMain(a);
         address[] memory owners = new address[](1);
         owners[0] = SHARED_SIGNER;
         for (uint256 i; i < 3; i++) {
             _on(i);
-            address twin = _deployAccount(owners, 1, 1);
-            a.ops[i].signature = _sig(a, i, sigs);
-            vm.prank(address(safe));
-            uint256 r = validator.validateUserOp(a.ops[i], a.leaf[i]);
-            assertEq(r, (uint256(a.validAfter) << 208) | (uint256(a.validUntil) << 160));
+            address account = _deployAccount(owners, 1, 1);
+            address twin = _deployAccount(owners, 1, 9);
+            assertEq(validator.epochOf(account), validator.epochOf(twin));
+            Tree memory t;
+            t.ops = new PackedUserOperation[](1);
+            t.leaves = new bytes32[](1);
+            t.ops[0] = _op(account, _addOwner(account, newSigner));
+            t.leaves[0] = _leaf(t.ops[0]);
+            (t.validAfter, t.validUntil) = (uint48(CLOCK), uint48(CLOCK + 1 hours));
+            _signTree(t);
+            t.ops[0].signature = _treeSig(t, 0);
+            bytes32 h = ENTRY_POINT.getUserOpHash(t.ops[0]);
             vm.prank(twin);
-            assertEq(validator.validateUserOp(a.ops[i], a.leaf[i]), 1);
+            assertEq(validator.validateUserOp(t.ops[0], h), 1);
+            vm.prank(account);
+            uint256 r = validator.validateUserOp(t.ops[0], h);
+            assertEq(r, (uint256(t.validAfter) << 208) | (uint256(t.validUntil) << 160));
+        }
+    }
+
+    /// Safe7579 routes by the nonce, so this never happens through it: an operation with another validator's nonce, signed
+    /// by the owner, is refused by the contract itself.
+    function test_refuses_anotherValidatorsNonce() public {
+        Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
+        for (uint256 i; i < 3; i++) {
+            a.ops[i].nonce = uint256(uint160(SMART_SESSION)) << 96;
+        }
+        _tree(a);
+        bytes memory sigs = _byMain(a);
+        for (uint256 i; i < 3; i++) {
+            _on(i);
+            a.ops[i].signature = _sig(a, i, sigs);
+            bytes32 h = ENTRY_POINT.getUserOpHash(a.ops[i]);
+            vm.prank(address(safe));
+            assertEq(validator.validateUserOp(a.ops[i], h), 1);
+        }
+    }
+
+    /// A wallet's eth_sign (v 31 or 32) over the digest: the Safe takes it, an approval does not.
+    function test_refuses_ethSign() public {
+        Approval memory a = _approval(address(safe), _addOwner(address(safe), wallet));
+        _everywhere(a, _byMain(a), "");
+        a = _approval(address(safe), _addOwner(address(safe), newSigner));
+        bytes memory sig =
+            _ecdsa(walletKey, keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", _digest(a))));
+        sig[64] = bytes1(uint8(sig[64]) + 4);
+        _safeTakesItAndWeDoNot(a, sig);
+    }
+
+    /// The Safe reads the owner of a contract signature from the low 160 bits and ignores the rest. Here the rest is zero.
+    function test_refuses_bitsAboveTheOwner() public {
+        Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
+        bytes memory sigs = _byMain(a);
+        sigs[0] = 0x01;
+        _safeTakesItAndWeDoNot(a, sigs);
+    }
+
+    function _safeTakesItAndWeDoNot(Approval memory a, bytes memory sigs) internal {
+        bytes memory preimage = validator.approvalPreimage(a.root, a.validAfter, a.validUntil);
+        for (uint256 i; i < 3; i++) {
+            _on(i);
+            safe.checkSignatures(keccak256(preimage), preimage, sigs);
+            _refused(a.ops[i], _sig(a, i, sigs), BAD_SIGNATURE);
         }
     }
 
@@ -442,22 +524,6 @@ contract MultiChainValidatorForkTest is AccountFixture {
         for (uint256 i; i < 3; i++) {
             _on(i);
             _refused(pending.ops[i], _sig(pending, i, pendingSigs), "AA25 invalid account nonce");
-        }
-    }
-
-    /// The account voids every pending approval on one chain from an ordinary owner transaction.
-    function test_incrementNonceVoidsAPendingApproval() public {
-        Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
-        bytes memory sigs = _byMain(a);
-        for (uint256 i; i < 3; i++) {
-            _on(i);
-            _ownerTx(
-                address(safe),
-                address(ENTRY_POINT),
-                abi.encodeCall(IEntryPoint.incrementNonce, (uint192(uint256(uint160(address(validator))) << 32))),
-                0
-            );
-            _refused(a.ops[i], _sig(a, i, sigs), "AA25 invalid account nonce");
         }
     }
 
@@ -508,18 +574,24 @@ contract MultiChainValidatorForkTest is AccountFixture {
             PackedUserOperation[] memory ops = new PackedUserOperation[](1);
             ops[0] = a.ops[i];
             ops[0].signature = _sig(a, i, sigs);
-            uint256[4] memory gasGiven = [uint256(150_000), 300_000, 500_000, 800_000];
-            for (uint256 k; k < 4; k++) {
+            uint256 refused;
+            uint256 before = vm.snapshotState();
+            for (uint256 gasGiven = 60_000; gasGiven <= 900_000; gasGiven += 10_000) {
                 vm.prank(relayer, relayer);
-                (bool sent,) = address(ENTRY_POINT).call{gas: gasGiven[k]}(
+                (bool sent,) = address(ENTRY_POINT).call{gas: gasGiven}(
                     abi.encodeCall(IEntryPoint.handleOps, (ops, payable(relayer)))
                 );
-                assertTrue(!sent || _isOwner(newSigner), "never sent and not done");
+                assertEq(sent, _isOwner(newSigner), "sent if and only if done");
+                if (!sent) {
+                    refused++;
+                    assertEq(ENTRY_POINT.getNonce(address(safe), uint192(ops[0].nonce >> 64)), ops[0].nonce);
+                }
+                vm.revertToState(before);
+                before = vm.snapshotState();
             }
-            if (!_isOwner(newSigner)) {
-                (bool ok,) = _send(a.ops[i], _sig(a, i, sigs));
-                assertTrue(ok, names[i]);
-            }
+            assertTrue(refused > 10 && refused < 84, "the sweep crosses the limit");
+            (bool ok,) = _send(a.ops[i], _sig(a, i, sigs));
+            assertTrue(ok, names[i]);
         }
     }
 
@@ -539,17 +611,53 @@ contract MultiChainValidatorForkTest is AccountFixture {
 
     // ------------------------------------------------------------ getting the validator into an account
 
-    /// An existing account: installed by one owner transaction (the fixture), and the registry is on again after it.
-    function test_install_leavesTheRegistryOn() public {
+    /// An existing account: one owner transaction, and the account's registry, attesters and threshold are the ones it had.
+    function test_install_keepsTheRegistryAsItWas() public {
+        address[] memory owners = new address[](1);
+        owners[0] = SHARED_SIGNER;
         for (uint256 i; i < 3; i++) {
             _on(i);
-            assertTrue(ISafe7579(address(safe)).isModuleInstalled(1, address(validator), ""));
-            assertTrue(ISafe7579(address(safe)).isModuleInstalled(1, SMART_SESSION, ""));
-            assertTrue(validator.isInitialized(address(safe)));
-            vm.prank(address(safe));
-            vm.expectRevert(IModuleRegistry.InsufficientAttestations.selector);
-            ISafe7579(address(safe)).installModule(1, address(policy), "");
+            address s = _deployAccount(owners, 1, 6);
+            // Every slot the registry reads to decide for this account: its attesters and their threshold.
+            vm.record();
+            IModuleRegistry(REGISTRY).checkForAccount(s, SMART_SESSION, 1);
+            (bytes32[] memory slots,) = vm.accesses(REGISTRY);
+            bytes32[] memory was = new bytes32[](slots.length);
+            for (uint256 k; k < slots.length; k++) {
+                was[k] = vm.load(REGISTRY, slots[k]);
+            }
+            address[] memory attesters = IRegistryReads(REGISTRY).findTrustedAttesters(s);
+            assertEq(attesters, _rhinestone());
+            assertEq(_registryOf(s), REGISTRY);
+
+            _installByOwner(s);
+
+            assertTrue(ISafe7579(s).isModuleInstalled(1, address(validator), ""));
+            assertTrue(ISafe7579(s).isModuleInstalled(1, SMART_SESSION, ""));
+            assertTrue(validator.isInitialized(s));
+            assertEq(_registryOf(s), REGISTRY);
+            assertEq(IRegistryReads(REGISTRY).findTrustedAttesters(s), attesters);
+            for (uint256 k; k < slots.length; k++) {
+                assertEq(vm.load(REGISTRY, slots[k]), was[k], names[i]);
+            }
+            _refusesAnUnknownModule(s);
         }
+    }
+
+    /// Safe7579 keeps each account's registry in a mapping without a getter: found by its value, then read by its slot.
+    function _registryOf(address account) internal view returns (address) {
+        for (uint256 slot; slot < 32; slot++) {
+            if (address(uint160(uint256(vm.load(SAFE7579, keccak256(abi.encode(address(safe), slot)))))) == REGISTRY) {
+                return address(uint160(uint256(vm.load(SAFE7579, keccak256(abi.encode(account, slot))))));
+            }
+        }
+        revert("registry slot");
+    }
+
+    function _refusesAnUnknownModule(address account) internal {
+        vm.prank(account);
+        vm.expectRevert(IModuleRegistry.InsufficientAttestations.selector);
+        ISafe7579(account).installModule(1, address(policy), "");
     }
 
     /// The other way in, the one the engine's policies use today: register the module, trust the Safe itself, self-attest,
@@ -608,7 +716,10 @@ contract MultiChainValidatorForkTest is AccountFixture {
         bytes memory init = _initializer(owners, 1, LAUNCHPAD, launch);
         for (uint256 i; i < 3; i++) {
             _on(i);
-            vm.expectRevert();
+            // The reason, which the Safe and its factory drop on the way out.
+            vm.expectRevert(IModuleRegistry.InsufficientAttestations.selector);
+            IModuleRegistry(REGISTRY).checkForAccount(address(safe), address(validator), 1);
+            vm.expectRevert(bytes(""));
             IProxyFactory(PROXY_FACTORY).createProxyWithNonce(SAFE_L2, init, 3);
         }
     }
@@ -634,6 +745,10 @@ contract MultiChainValidatorForkTest is AccountFixture {
             assertTrue(ok, names[i]);
             assertTrue(ISafeOwners(s).isOwner(newSigner), names[i]);
             assertTrue(ISmartSession(SMART_SESSION).isPermissionEnabled(pid, s), names[i]);
+            // The setup turned the registry on again after the two modules went in.
+            assertEq(_registryOf(s), REGISTRY);
+            assertEq(IRegistryReads(REGISTRY).findTrustedAttesters(s), _rhinestone());
+            _refusesAnUnknownModule(s);
             console2.log(
                 string.concat(i == 0 ? "add a signer, " : "create the account and add a signer, ", names[i], ":"),
                 gasUsed

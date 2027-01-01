@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 pragma solidity 0.8.28;
 
-import {Test, Vm} from "forge-std/Test.sol";
+import {Test, Vm, console2} from "forge-std/Test.sol";
 import {Safe7579MultiChainValidator, PackedUserOperation} from "../src/Safe7579MultiChainValidator.sol";
 import {ISafe, IProxyFactory, ISharedSigner, ISignerFactory, WebAuthnSigner} from "./OwnerCheckFork.t.sol";
+
+struct DepositInfo {
+    uint256 deposit;
+    bool staked;
+    uint112 stake;
+    uint32 unstakeDelaySec;
+    uint48 withdrawTime;
+}
 
 interface IEntryPoint {
     error FailedOp(uint256 opIndex, string reason);
@@ -14,6 +22,7 @@ interface IEntryPoint {
     function getUserOpHash(PackedUserOperation calldata op) external view returns (bytes32);
     function incrementNonce(uint192 key) external;
     function balanceOf(address account) external view returns (uint256);
+    function getDepositInfo(address account) external view returns (DepositInfo memory);
 }
 
 interface ISafeOwners {
@@ -111,15 +120,19 @@ contract YesPolicy {
 
 /**
  * The setup step of a NEW account that has both validators from its first block: the shape of MamoruRemoteInit (spec 010)
- * with the multichain validator beside SmartSession. No ERC-7484 registry, so nothing outside the canonical stack can
- * make the Safe undeployable. Delegatecalled by Safe.setup. Test code.
+ * with the multichain validator beside SmartSession. The modules go in with no ERC-7484 registry, so nothing outside the
+ * canonical stack can make the Safe undeployable, and the registry is on again before the setup ends. Delegatecalled by
+ * Safe.setup. Test code.
  */
 contract TwoValidatorsInit {
-    function init(ModuleInit[] calldata validators) external {
+    function init(ModuleInit[] calldata validators, address registry, address[] calldata attesters, uint8 threshold)
+        external
+    {
         ISafe(address(this)).enableModule(0x7579EE8307284F293B1927136486880611F20002);
         ModuleInit[] memory none = new ModuleInit[](0);
         ISafe7579Init(address(this))
             .initializeAccount(validators, none, none, none, RegistryInit(address(0), new address[](0), 0));
+        ISafe7579(address(this)).setRegistry(registry, attesters, threshold);
     }
 }
 
@@ -298,7 +311,12 @@ abstract contract AccountFixture is Test {
         validators[1] = ModuleInit(address(validator), "");
         address[] memory owners = new address[](1);
         owners[0] = SHARED_SIGNER;
-        return _initializer(owners, 1, address(twoInit), abi.encodeCall(TwoValidatorsInit.init, (validators)));
+        return _initializer(
+            owners,
+            1,
+            address(twoInit),
+            abi.encodeCall(TwoValidatorsInit.init, (validators, REGISTRY, _rhinestone(), 1))
+        );
     }
 
     function _rhinestone() internal pure returns (address[] memory a) {
@@ -306,14 +324,24 @@ abstract contract AccountFixture is Test {
         a[0] = RHINESTONE;
     }
 
-    /// An existing account gets the validator in one owner transaction: registry off, install, registry back on. The
-    /// registry is off for the length of this batch only, so the install asks no third party and leaves no attestation.
+    /// An existing account gets the validator in one owner transaction: registry off, install, registry back on, and every
+    /// approval signed before this moment void. The registry is off for the length of this batch only, so the install asks
+    /// no third party and leaves no attestation.
     function _installCalls(address s) internal view returns (bytes memory) {
+        return abi.encodePacked(_bareInstallCalls(s), _revokeAllCall());
+    }
+
+    /// The same without `revokeAll`: what an install must not be.
+    function _bareInstallCalls(address s) internal view returns (bytes memory) {
         return abi.encodePacked(
             _ms(0, s, abi.encodeCall(ISafe7579.setRegistry, (address(0), new address[](0), 0))),
             _ms(0, s, abi.encodeCall(ISafe7579.installModule, (1, address(validator), ""))),
             _ms(0, s, abi.encodeCall(ISafe7579.setRegistry, (REGISTRY, _rhinestone(), 1)))
         );
+    }
+
+    function _revokeAllCall() internal view returns (bytes memory) {
+        return _ms(0, address(validator), abi.encodeCall(Safe7579MultiChainValidator.revokeAll, ()));
     }
 
     function _installByOwner(address s) internal {
@@ -397,10 +425,15 @@ abstract contract AccountFixture is Test {
         _tree(a);
     }
 
+    /// The leaf of an operation, for the epoch its account has now on this fork.
+    function _leaf(PackedUserOperation memory op) internal view returns (bytes32) {
+        return validator.operationLeaf(ENTRY_POINT.getUserOpHash(op), validator.epochOf(op.sender));
+    }
+
     function _tree(Approval memory a) internal {
         for (uint256 i; i < 3; i++) {
             _on(i);
-            a.leaf[i] = ENTRY_POINT.getUserOpHash(a.ops[i]);
+            a.leaf[i] = _leaf(a.ops[i]);
         }
         a.root = _hash(_hash(a.leaf[0], a.leaf[1]), a.leaf[2]);
         (a.validAfter, a.validUntil) = (uint48(CLOCK - 60), uint48(CLOCK + 1 hours));
@@ -449,6 +482,78 @@ abstract contract AccountFixture is Test {
         vm.prank(relayer, relayer);
         ENTRY_POINT.handleOps(ops, payable(relayer));
     }
+
+    // ------------------------------------------------------------ approvals of `safe`
+
+    string constant BAD_SIGNATURE = "AA24 signature error";
+
+    /// The main passkey's answer to one prompt.
+    function _byMain(Approval memory a) internal view returns (bytes memory) {
+        return _contractSig(SHARED_SIGNER, _assertion(mainKey, _digest(a)));
+    }
+
+    function _sig(Approval memory a, uint256 i, bytes memory sigs) internal pure returns (bytes memory) {
+        return abi.encodePacked(_proof(a, i), sigs);
+    }
+
+    /// Sends the approval's operation on every chain; each must run.
+    function _everywhere(Approval memory a, bytes memory sigs, string memory what) internal {
+        for (uint256 i; i < 3; i++) {
+            _on(i);
+            (bool ok, uint256 gasUsed) = _send(a.ops[i], _sig(a, i, sigs));
+            assertTrue(ok, string.concat(what, ": ", names[i]));
+            if (bytes(what).length != 0) console2.log(string.concat(what, ", ", names[i], ":"), gasUsed);
+        }
+    }
+
+    function _isOwner(address who) internal view returns (bool) {
+        return ISafeOwners(address(safe)).isOwner(who);
+    }
+
+    // ------------------------------------------------------------ trees of any shape, on one chain
+
+    struct Tree {
+        PackedUserOperation[] ops;
+        bytes32[] leaves;
+        uint48 validAfter;
+        uint48 validUntil;
+        bytes sigs;
+    }
+
+    /// One prompt of the main passkey over every leaf of the tree.
+    function _signTree(Tree memory t) internal view {
+        t.sigs = _contractSig(
+            SHARED_SIGNER, _assertion(mainKey, validator.approvalHash(_rootOf(t.leaves), t.validAfter, t.validUntil))
+        );
+    }
+
+    /// The signature of the operation at `index`.
+    function _treeSig(Tree memory t, uint256 index) internal pure returns (bytes memory) {
+        (uint8 depth, bytes memory proof) = _pathOf(t.leaves, index);
+        return abi.encodePacked(depth, t.validAfter, t.validUntil, proof, t.sigs);
+    }
+
+    /// The next level: pairs hashed, a last one without a pair carried up.
+    function _up(bytes32[] memory level) internal pure returns (bytes32[] memory next) {
+        next = new bytes32[]((level.length + 1) / 2);
+        for (uint256 i; i < next.length; i++) {
+            next[i] = 2 * i + 1 < level.length ? _hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
+        }
+    }
+
+    function _rootOf(bytes32[] memory level) internal pure returns (bytes32) {
+        while (level.length > 1) level = _up(level);
+        return level[0];
+    }
+
+    function _pathOf(bytes32[] memory level, uint256 index) internal pure returns (uint8 depth, bytes memory proof) {
+        while (level.length > 1) {
+            if (index ^ 1 < level.length) (depth, proof) = (depth + 1, abi.encodePacked(proof, level[index ^ 1]));
+            (level, index) = (_up(level), index / 2);
+        }
+    }
+
+    // ------------------------------------------------------------ the session beside them
 
     function _sessionOp(address s) internal view returns (PackedUserOperation memory op, bytes memory sig) {
         op = _op(s, _single(address(counter), abi.encodeCall(Counter.ping, ())));
