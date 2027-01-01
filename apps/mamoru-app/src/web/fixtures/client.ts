@@ -593,7 +593,7 @@ if (wtop === 'flight' || wtop === 'done') {
 
 // ?lost=landed|failed|never|unchecked (dev only, otto/mamoru#680): the answer to what the owner approved never comes, and for 6 s it is
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
-// through; `never`: it was not sent. `unchecked`: nobody can say. &slowly: that the answer never comes is known after a minute.
+// through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute.
 // ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left; &slowsend=<ms>: that takes so long.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
@@ -608,6 +608,8 @@ function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): O
 }
 /** When each approval of this page left; the ones of a page before it count from when this one was loaded. */
 const leftAt = new Map<string, number>()
+/** What `&then=sent|failed` makes of each. */
+const thenOf = new Map<string, () => OpView>()
 const loadedAt = Date.now()
 let movedBy = ''
 function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = liveState.ops): Promise<OpView> {
@@ -623,10 +625,18 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   }
   if (!lostAs) return delay(taken())
   if (lostAs === 'landed' || lostAs === 'failed') setTimeout(() => (lostAs === 'failed' ? didNot(kind, id, amount) : taken()), LATER_MS)
+  const then = answerAs?.get('then')
+  if (then === 'sent' || then === 'failed') thenOf.set(id, () => (then === 'failed' ? didNot(kind, id, amount) : taken()))
   return unanswered()
 }
 /** What the Worker says of an approval of this account. */
 function cameOf(k: string, id: string): Promise<unknown> {
+  const then = lostAs === 'unchecked' && Date.now() - (leftAt.get(id) ?? loadedAt) >= 200_000 ? answerAs?.get('then') : null
+  if (then && thenOf.has(id)) {
+    thenOf.get(id)!()
+    thenOf.delete(id)
+  }
+  if (then === 'never' || then === 'in-hand') return delay({ state: then })
   const op = (isMonad(k) ? monadState.ops : [...liveState.ops, ...(strategies?.ops() ?? [])]).find((o) => o.prepareId === id)
   if (op) return delay({ state: 'sent', prepareId: id, op: { ...op } })
   if (movedBy === id) return delay({ state: 'sent', prepareId: id, move: { kind: 'bridge-out', state: liveState.bridge.route!.state } })

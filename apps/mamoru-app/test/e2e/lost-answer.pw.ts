@@ -131,6 +131,46 @@ test('nobody can say: it says what to do, offers nothing, and holds nothing up',
   await expect(button(page)).toBeEnabled()
 })
 
+/** The one before it could not be checked, and a moment later somebody can say what came of it. */
+async function another(page: Page, then: string) {
+  await lose(page, `/?dashboard=v7&lost=unchecked${then}`)
+  await close(page)
+  await page.clock.fastForward(60_000)
+  await page.clock.fastForward(125_000)
+  await expect(note(page)).toContainText('Mamoru could not check your withdrawal.')
+  await page.clock.fastForward(18_000)
+  await button(page).click()
+  await page.getByPlaceholder('0.00').fill('10')
+  await page.getByPlaceholder('0x… or name.eth').fill(TO)
+}
+const submit = (page: Page) => page.locator('form button[type=submit]')
+for (const [then, line] of [['sent', 'Your earlier withdrawal of 10.00 USDC was sent.'], ['failed', 'Withdrawal needs another approval'], ['in-hand', 'Mamoru is checking your withdrawal.']] as const)
+  test(`nobody could say, and now they can (${then}): another one is told it, and is not prepared`, async ({ page }) => {
+    await another(page, `&then=${then}`)
+    const told = page.getByRole('dialog').getByText(line)
+    await expect(async () => {
+      if (!(await told.isVisible())) await submit(page).click({ timeout: 1_000 })
+      await expect(told).toBeVisible({ timeout: 2_000 })
+    }).toPass()
+    await expect(page.getByTestId('review')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(button(page)).toBeEnabled({ enabled: then !== 'in-hand' })
+    await expect(note(page)).toHaveCount(then === 'in-hand' ? 1 : 0)
+    await expect(page.locator('body')).not.toContainText(/could not check/)
+    expect(await prompts(page)).toBe(1)
+  })
+
+for (const then of ['', '&then=never'])
+  test(`${then ? 'it never was sent' : 'still nobody can say'}: another one is prepared, and approved`, async ({ page }) => {
+    await another(page, then)
+    await expect(async () => {
+      if (!(await page.getByTestId('review').isVisible())) await submit(page).click({ timeout: 1_000 })
+      await expect(page.getByTestId('review')).toBeVisible({ timeout: 2_000 })
+    }).toPass()
+    await page.getByTestId('review').getByRole('button', { name: 'Withdraw with passkey' }).click()
+    await expect.poll(() => prompts(page)).toBe(2)
+  })
+
 test('approved in two tabs: the second closes its prompt, sends nothing, and says where it is', async ({ page, context }) => {
   // The first one stays at its passkey.
   await passkey(page)

@@ -3,7 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
+import { approveOnce, beforeNext, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
 import { opLine } from './ops.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
@@ -98,13 +98,16 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
   const prepareEthereum = useCallback(async (): Promise<EthereumSiblingToSign | null> => {
     if (!accountKey) return null
     try {
-      return await api.ethereumSiblingPrepare(accountKey)
+      const said = await beforeNext(api, qc, accountKey, 'sibling')
+      if (!said) return await api.ethereumSiblingPrepare(accountKey)
+      setNote(said)
+      return null
     } catch (e) {
       const why = ethereumNote(e)
       if (why) setNote(why)
       return null
     }
-  }, [accountKey, api])
+  }, [accountKey, api, qc])
 
   const prepare = useCallback(async () => {
     if (!accountKey) return null
@@ -117,10 +120,15 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     setNote(null)
     setLostId(null)
     setFailed(null)
-    lostSends.dropOver(accountKey, 'activate')
+    lostSends.dropNever(accountKey, 'activate')
     setBusy('preparing')
     setParts(null)
     try {
+      const said = await beforeNext(api, qc, accountKey, 'activate')
+      if (said) {
+        setError(said)
+        return null
+      }
       const [base, eth] = await Promise.all([api.activatePrepare(accountKey), withEthereum ? prepareEthereum() : Promise.resolve(null)])
       const next: PreparedPart[] = [{ part: 'base', tx: base, signed: false }, ...(eth ? [{ part: 'ethereum' as const, tx: eth, signed: false }] : [])]
       setParts(next)
@@ -131,7 +139,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     } finally {
       setBusy(null)
     }
-  }, [accountKey, api, prepareEthereum, withEthereum])
+  }, [accountKey, api, prepareEthereum, qc, withEthereum])
 
   const refresh = useCallback(() => {
     if (!accountKey) return
@@ -154,10 +162,12 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     setError(null)
     setLostId(null)
     setFailed(null)
-    lostSends.dropOver(accountKey, cur.part === 'base' ? 'activate' : 'sibling')
+    lostSends.dropNever(accountKey, cur.part === 'base' ? 'activate' : 'sibling')
     if (Date.parse(cur.tx.expiresAt) < Date.now()) {
       setBusy('preparing')
       try {
+        const said = cur.part === 'base' ? await beforeNext(api, qc, accountKey, 'activate') : null
+        if (said) return setError(said)
         const tx = cur.part === 'base' ? await api.activatePrepare(accountKey) : await prepareEthereum()
         if (!tx) {
           // The Ethereum part is no longer needed or not available: Base is already done, so the approval is done.

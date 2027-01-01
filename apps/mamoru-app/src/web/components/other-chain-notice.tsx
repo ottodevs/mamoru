@@ -5,7 +5,7 @@ import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
-import { approveOnce, lostCopy, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
+import { approveOnce, beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
@@ -137,7 +137,9 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('preparing')
     try {
-      setPrepared(await api.bridgeOutPrepare(accountKey))
+      const said = await beforeNext(api, qc, accountKey, 'bridge')
+      if (said) setError(lostSends.checking(accountKey, 'bridge') ? null : said)
+      else setPrepared(await api.bridgeOutPrepare(accountKey))
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -231,7 +233,9 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('preparing')
     try {
-      setPrepared(await api.ethConvertPrepare(accountKey))
+      const said = await beforeNext(api, qc, accountKey, 'convert')
+      if (said) setError(lostSends.checking(accountKey, 'convert') ? null : said)
+      else setPrepared(await api.ethConvertPrepare(accountKey))
     } catch (e) {
       setError(errorText(e))
     } finally {

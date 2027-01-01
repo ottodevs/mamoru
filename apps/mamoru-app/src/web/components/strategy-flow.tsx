@@ -7,7 +7,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { askNow, isOver, lostLine, lostSends, useLostSends, useSaidHere, type LostSend } from '../lib/lost-answer.ts'
+import { askNow, beforeNext, isOver, lostLine, lostSends, useLostSends, useSaidHere, type LostSend } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { usePasskeyReporter } from '../lib/passkey-problem.ts'
@@ -70,13 +70,13 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   // otto/mamoru#680: the answer to a transaction was lost, in this page or in one before it. Nothing is signed while it is looked for,
   // and the stage says what came of it. One that did not arrive is of no matter to a choice that takes no transaction.
   const found = useLostSends(accountKey).find((l) => l.kind === 'strategy' && l.state !== 'asked')
-  const lost = found && isOver(found) && !move ? undefined : found
+  const lost = found && isOver(found) && (!move || found.closed) ? undefined : found
   useSaidHere([lost?.id])
   const last = useRef<LostSend | undefined>(undefined)
   useEffect(() => {
     const was = last.current
     last.current = found
-    if (!was || isOver(was) || found) return
+    if (!was || found) return
     const op = qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops.find((o) => o.prepareId === was.id)
     if (!op) return
     if (op.state === 'failed') return pendingApproval.set(accountKey, { state: 'refused', message: copy.review.failed })
@@ -92,7 +92,11 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const checkKey = keyOf(review)
   const check = useQuery({
     queryKey: checkKey,
-    queryFn: () => askToSign(api, accountKey, review!, move),
+    queryFn: async () => {
+      const said = move ? await beforeNext(api, qc, accountKey, 'strategy') : null
+      if (said) throw new Error(said)
+      return askToSign(api, accountKey, review!, move)
+    },
     enabled: review !== null && signing === null && pending === null && !lost && !reading && runs,
     staleTime: Infinity,
     // Going from one strategy to the other and back asks once: a transaction being prepared holds the account's engine.
@@ -132,7 +136,11 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
 
   const retry = async () => {
     if (pending?.state === 'refused') return pendingApproval.set(accountKey, null)
-    if (lost && isOver(lost)) return lostSends.drop(lost.id)
+    if (lost && isOver(lost)) {
+      lostSends.close(lost.id)
+      // What was asked for before it was looked for is not the answer to this one.
+      return check.isError ? void check.refetch() : undefined
+    }
     if (lost) {
       // It is asked about all the time: now as well.
       askNow()

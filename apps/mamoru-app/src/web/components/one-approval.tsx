@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { lostCopy, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
+import { beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { approveSibling, nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
@@ -133,7 +133,9 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('preparing')
     try {
-      setPrepared(await api.ethereumSiblingPrepare(accountKey))
+      const said = await beforeNext(api, qc, accountKey, 'sibling')
+      if (said) setError(lostSends.checking(accountKey, 'sibling') ? null : said)
+      else setPrepared(await api.ethereumSiblingPrepare(accountKey))
     } catch (e) {
       setError(errorText(e))
     } finally {

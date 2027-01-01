@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { FIXTURE_ACCOUNT_KEY } from '../../src/web/fixtures/empty-account.ts'
 
 // otto/mamoru#617 (spec 019 T5b): the strategies on an account, from the notice on Portfolio to Positions and History, with
 // a scripted passkey. Runs against the fixture dev server with the live gate (nothing is signed or sent):
@@ -256,6 +257,28 @@ test('the first 70 / 30 with no answer: it is looked for, and nothing is approve
   await expect(approve(page)).toHaveCount(0)
   expect((await calls(page)).filter((c) => c.startsWith('move'))).toEqual([])
 })
+
+for (const [query, says] of [['strategies=silent', 'Mamoru is checking your new strategy.'], ['strategies=silent&lost=never', null]] as const)
+  test(`an earlier 70 / 30 that could not be checked: it is asked about before another one (${says ? 'it is being worked on' : 'it never was sent'})`, async ({ page }) => {
+    await scripted(page)
+    await page.addInitScript((account) => {
+      const id = `${(Date.now() - 600_000).toString(16).padStart(12, '0')}${'5a7e'.repeat(8)}`
+      localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: account, kind: 'strategy', at: Date.now() - 600_000, state: 'unchecked', overAt: Date.now() }))
+    }, FIXTURE_ACCOUNT_KEY)
+    await page.goto(`/?${query}`)
+    await tab(page, 'Positions')
+    await page.getByTestId('strategy-change').click()
+    await pick(page, 'mix')
+    await expect(stage(page).getByRole('alert')).toHaveText('Mamoru could not check your new strategy. Look at History before you approve it again.')
+    await expect(approve(page)).toHaveCount(0)
+    await page.waitForTimeout(6_000)
+    await page.getByTestId('strategies-recheck').click()
+    if (says) {
+      await expect(stage(page).getByRole('alert')).toHaveText(says)
+      await expect(approve(page)).toHaveCount(0)
+    } else await expect(approve(page)).toBeEnabled()
+    expect(await prompts(page)).toHaveLength(0)
+  })
 
 test('closed while it is sent: it goes on, nothing else can be approved meanwhile, and the owner is told', async ({ page }) => {
   await open(page, 'slow')

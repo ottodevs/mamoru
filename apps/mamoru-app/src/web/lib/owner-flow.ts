@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
+import { approveOnce, beforeNext, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
 import { opLine } from './ops.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
@@ -162,12 +162,18 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
       setBusy('preparing')
       setLostId(null)
       setFailed(null)
-      lostSends.dropOver(accountKey, SENT_AS[kind])
+      lostSends.dropNever(accountKey, SENT_AS[kind])
       // otto/mamoru#155: clear whatever was prepared (and so whatever was ticked) before requesting a fresh
       // plan. Normally already null here (the form isn't shown while a Review is up), but this makes it true
       // unconditionally rather than assumed.
       setPrepared(null)
       try {
+        const said = await beforeNext(api, qc, accountKey, SENT_AS[kind])
+        if (!gate.current.current(id)) return null
+        if (said) {
+          setError(said)
+          return null
+        }
         let p: Prepared
         if (kind === 'transfer') {
           if (!body) throw new Error('Enter an address and an amount.')
@@ -186,7 +192,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         if (gate.current.current(id)) setBusy(null)
       }
     },
-    [accountKey, api, kind, waits],
+    [accountKey, api, kind, qc, waits],
   )
 
   /** `accept`: PriceDivergenceWarning.acceptDivergence, present only when the owner ticked the warning box. */
@@ -276,7 +282,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
     gate.current.cancel()
     prompt.close()
     // Read here: not said again on Home.
-    if (said.current && isOver(said.current)) lostSends.drop(said.current.id)
+    if (said.current && isOver(said.current)) lostSends.close(said.current.id)
     setLostId(null)
     setFailed(null)
     setPrepared(null)

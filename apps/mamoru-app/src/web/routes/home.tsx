@@ -2590,7 +2590,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
-    ...lostLines.map((l) => note(`lost:${l.id}`, <LostNote l={l} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.drop(l.id)} />, 'lost-note')),
+    ...lostLines.map((l) => note(`lost:${l.id}`, <LostNote l={l} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.close(l.id)} />, 'lost-note')),
     ...transfers.map((t) =>
       note(
         `t:${t.id}`,

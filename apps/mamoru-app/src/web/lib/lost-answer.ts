@@ -5,6 +5,7 @@ import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { onForeignLockChange } from './lock.ts'
 import { usd } from './money.ts'
+import { opLine } from './ops.ts'
 import { clockTime } from './time.ts'
 
 // otto/mamoru#680: one approval, from the tap to what came of it. Once its signature left, its own operation is an answer, and anything
@@ -35,6 +36,8 @@ export type LostSend = {
   overAt?: number
   /** Why it was refused, in the words of the answer: told with "not sent", and never before that is known. */
   why?: string
+  /** One that could not be checked, whose line was closed: it is said no more, and another one of its kind still asks about it first. */
+  closed?: boolean
 }
 const STATES: readonly unknown[] = ['asked', 'sent', 'lost', 'never', 'unchecked'] satisfies LostSend['state'][]
 /** Nobody waits for it any more: what is left is the line that says what came of looking. */
@@ -64,13 +67,27 @@ const NEVER: Record<LostSend['kind'], string> = {
   convert: 'Your ETH conversion was not sent.',
   sibling: 'Your approval on Ethereum was not sent.',
 }
+/** Told in place of preparing another one, so it says which one it means. */
+const SENT: Record<LostSend['kind'], string> = {
+  transfer: 'Your earlier withdrawal was sent.',
+  activate: 'Mamoru got your earlier approval to start.',
+  exit: 'Mamoru got your earlier approval to stop.',
+  renew: 'Your earlier renewal was sent.',
+  strategy: 'Your earlier change of strategy was sent.',
+  sale: 'Your earlier sale on Monad was sent.',
+  return: 'Your earlier move from Monad was sent.',
+  bridge: 'Your earlier move from Ethereum was sent.',
+  convert: 'Your earlier ETH conversion was sent.',
+  sibling: 'Your earlier approval on Ethereum was sent.',
+}
 export const lostCopy = {
   busy: 'Checking',
   checking: (kind: LostSend['kind']) => `Mamoru is checking ${WHAT[kind]}.`,
   never: (kind: LostSend['kind'], amount?: string) => (kind === 'transfer' && amount ? `Your withdrawal of ${usd(amount)} USDC was not sent.` : NEVER[kind]),
   unchecked: (kind: LostSend['kind']) => `Mamoru could not check ${WHAT[kind]}. Look at ${isMove(kind) ? 'your account' : 'History'} before you approve it again.`,
   /** The move that was asked about, when its notice already shows a newer one. */
-  failed: { bridge: 'Your move from Ethereum did not go through.', convert: 'Your ETH conversion did not go through.' },
+  failed: { bridge: 'Your move from Ethereum did not go through.', convert: 'Your ETH conversion did not go through.', sibling: 'Your approval on Ethereum did not go through.' },
+  sent: (kind: LostSend['kind'], amount?: string) => (kind === 'transfer' && amount ? `Your earlier withdrawal of ${usd(amount)} USDC was sent.` : SENT[kind]),
   elsewhere: 'Finish it in the other tab.',
   /** Its prompt was closed by the page, before anything left. */
   closed: 'That approval was closed. Approve it again.',
@@ -221,8 +238,10 @@ export const lostSends = {
   open: (accountKey: string, kind: LostSend['kind']): LostSend | undefined => kept().all.filter(alike({ accountKey, kind })).find((l) => l.state === 'sent' || l.state === 'lost'),
   checking: (accountKey: string, kind: LostSend['kind']): boolean => !!lostSends.open(accountKey, kind),
   drop: (id: string): void => remove((l) => l.id === id),
-  /** Another approval of this kind is asked for: what was said of the last one goes. */
-  dropOver: (accountKey: string, kind: LostSend['kind']): void => remove((l) => isOver(l) && alike({ accountKey, kind })(l)),
+  /** Its line was read. What nobody could say is still not known. */
+  close: (id: string): void => (byId(id)?.state === 'unchecked' ? change(id, { closed: true }) : lostSends.drop(id)),
+  /** Another approval of this kind is asked for: that the last one was not sent goes. What nobody could say stays until another one is approved. */
+  dropNever: (accountKey: string, kind: LostSend['kind']): void => remove((l) => l.state === 'never' && alike({ accountKey, kind })(l)),
   /** Signed out or locked: nobody is asked any more. What may still be on its way stays, without how much it was or what was said of it. */
   forget(): void {
     stop()
@@ -402,17 +421,47 @@ async function askLater(api: ApiClient, qc: QueryClient, id: string, clock: Cloc
   const mine = epoch
   for (let next = clock.now() + LATER_MS; ; ) {
     const l = byId(id)
-    if (l?.state !== 'unchecked' || clock.now() >= lineUntil(l)) return
+    if (mine !== epoch || !l || clock.now() >= lineUntil(l)) return
+    if (l.state === 'lost') {
+      // Another one of its kind asked about it, and it is being worked on.
+      if (!(await ask(api, qc, l, clock))) return
+      next = clock.now() + LATER_MS
+      continue
+    }
+    if (l.state !== 'unchecked') return
     await pause(next - clock.now(), clock)
-    if (mine !== epoch || byId(id)?.state !== 'unchecked') return
+    if (mine !== epoch || byId(id)?.state !== 'unchecked') continue
     // Whatever woke it, its turn is not before then.
     if (clock.now() < next) continue
     next = clock.now() + LATER_MS
     const said = await question(api, qc, l)
     if (said === 'out') return
-    if (said === 'never') return change(id, { state: 'never', overAt: clock.now() })
+    if (said === 'never') return byId(id)?.closed ? lostSends.drop(id) : change(id, { state: 'never', overAt: clock.now() })
     if (typeof said === 'object') return lostSends.drop(id)
   }
+}
+/**
+ * Before another one of its kind is prepared: one that could not be checked is asked about once, as whoever can prepare can answer too. What is
+ * said of it is told in place of preparing: that it was sent, or that it is being checked. Null: it never was sent, or still nobody can say,
+ * which was told already, and keeps nobody from their money.
+ */
+export async function beforeNext(api: ApiClient, qc: QueryClient, accountKey: string, kind: LostSend['kind']): Promise<string | null> {
+  begin()
+  for (const l of kept().all.filter((x) => x.state === 'unchecked').filter(alike({ accountKey, kind }))) {
+    const said = await question(api, qc, l)
+    if (said === 'never') lostSends.drop(l.id)
+    if (said === 'in-hand') {
+      change(l.id, { state: 'lost', overAt: undefined, closed: undefined })
+      askNow()
+      return lostCopy.checking(kind)
+    }
+    if (typeof said === 'object') {
+      lostSends.drop(l.id)
+      if ((said.found as Partial<OpView>).state === 'failed') return opLine(said.found as OpView)
+      return said.found === 'failed' && isMove(kind) ? lostCopy.failed[kind] : lostCopy.sent(kind, l.amountUsdc)
+    }
+  }
+  return null
 }
 
 /** One that another page left: once that page is gone it is asked about here, or dropped if nothing had left it. */
@@ -428,8 +477,7 @@ async function takeOver(api: ApiClient, qc: QueryClient, id: string, accountKey:
     if (gone && byId(id)?.state === l.state) {
       if (l.state === 'asked') return lostSends.drop(id)
       if (l.state === 'sent') change(id, { state: 'lost' })
-      await ask(api, qc, l, clock)
-      return askLater(api, qc, id, clock)
+      return (await ask(api, qc, l, clock)) ? askLater(api, qc, id, clock) : undefined
     }
     await pause(2_000, clock)
   }
@@ -509,8 +557,11 @@ export async function approveOnce<S, T>(d: {
   turns.set(name, turn)
   before?.shut(shutError())
   // The lock is here, so nobody has those any more.
-  void turn.held.then((ok) => (ok ? remove((l) => l.id !== id && l.state === 'asked' && alike(d.what)(l)) : shut(new Error(lostCopy.elsewhere))))
-  lostSends.dropOver(accountKey, kind)
+  void turn.held.then((ok) => {
+    if (ok === 'lock') remove((l) => l.id !== id && l.state === 'asked' && alike(d.what)(l))
+    else if (!ok) shut(new Error(lostCopy.elsewhere))
+  })
+  remove((l) => isOver(l) && alike(d.what)(l))
   here.add(id)
   put({ ...d.what, at: clock.now(), state: 'asked' })
   let keep = false
@@ -547,8 +598,8 @@ export async function approveOnce<S, T>(d: {
         lose()
         throw unknown()
       }
-      const why = refusal && !signedOut(e) ? { why: refusal.message } : {}
-      change(id, why)
+      const words = refusal && !signedOut(e) ? { why: refusal.message } : {}
+      change(id, words)
       asking.add(id)
       if (!refusal) lose()
       const search = ask(d.api, d.qc, l, clock)
@@ -559,7 +610,7 @@ export async function approveOnce<S, T>(d: {
       if (over) {
         const told = over === 'never' && !d.signal?.aborted ? refusal : undefined
         if (told) lostSends.drop(id)
-        throw new SearchOver(lostLine({ ...l, ...why, state: over }), told)
+        throw new SearchOver(lostLine({ ...l, ...words, state: over }), told)
       }
       if (came) return (came as { found: T }).found
       if (byId(id)?.state === 'sent') change(id, { state: 'lost' })
@@ -642,13 +693,13 @@ export function useLostHere(accountKey: string | undefined, id: string | null, o
 /** A move from Ethereum whose answer was lost, in this page or another: what its own notice says of it. `busy`: that notice is sending one, and says so. */
 export function useLostMove(accountKey: string, kind: MoveKind, busy: boolean): { checking: boolean; said: string | null; clear: () => void } {
   const l = useLostSends(accountKey).find((x) => x.kind === kind && x.state !== 'asked')
-  return { checking: busy ? !!l && !isOver(l) : lostSends.checking(accountKey, kind), said: l && isOver(l) ? lostLine(l) : null, clear: () => lostSends.dropOver(accountKey, kind) }
+  return { checking: busy ? !!l && !isOver(l) : lostSends.checking(accountKey, kind), said: l && isOver(l) ? lostLine(l) : null, clear: () => lostSends.dropNever(accountKey, kind) }
 }
 /** One that is over goes after a day, as the account it speaks of is the one of then. */
 const lineUntil = (l: LostSend): number => (isOver(l) ? (l.overAt ?? l.at) + DAY_MS : Infinity)
 /** Whether Home says it: what an account has open, or ended without, that no screen is saying. A move from Ethereum has a notice of its own. */
 export const onHome = (l: LostSend, said: readonly string[], now: number = Date.now()): boolean =>
-  (l.state === 'lost' || isOver(l)) && !isMove(l.kind) && !said.includes(l.id) && now < lineUntil(l)
+  (l.state === 'lost' || isOver(l)) && !l.closed && !isMove(l.kind) && !said.includes(l.id) && now < lineUntil(l)
 export function useLostLines(accountKeys: readonly (string | undefined)[]): readonly LostSend[] {
   const [a, b] = [useLostSends(accountKeys[0]), useLostSends(accountKeys[1])]
   const said = useSaid()

@@ -37,8 +37,13 @@ afterAll(() => {
   else delete (navigator as { locks?: unknown }).locks
 })
 let pages = 0
+const open: Lib[] = []
 /** Another page of the same browser: the module as it starts. */
-const page = async (): Promise<Lib> => (await import(`../../src/web/lib/lost-answer.ts?page=${++pages}`)) as Lib
+const page = async (): Promise<Lib> => {
+  const P = (await import(`../../src/web/lib/lost-answer.ts?page=${++pages}`)) as Lib
+  open.push(P)
+  return P
+}
 
 const MIN = 60_000
 const K = 'acct_5a7e'
@@ -77,8 +82,12 @@ function account(c: Clock, says: (asked: number) => unknown, ops: OpView[] = [])
 }
 type Over = Partial<Parameters<Lib['approveOnce']>[0]> & { more?: Partial<LostSend>; c: Clock; a: ReturnType<typeof account> }
 /** An approval of 50.00 USDC out, whose answer never comes unless `send` says otherwise. */
-const approve = (L: Lib, { c, a, more, ...over }: Over): Promise<unknown> =>
-  L.approveOnce<unknown, unknown>({ api: a.api, qc: a.qc, what: { id: ID, accountKey: K, kind: 'transfer', amountUsdc: '50000000', ...more }, sign: async () => 'signed', send: () => Promise.reject(lost()), clock: c, ...over })
+const approve = (L: Lib, { c, a, more, ...over }: Over): Promise<unknown> => {
+  const answer = L.approveOnce<unknown, unknown>({ api: a.api, qc: a.qc, what: { id: ID, accountKey: K, kind: 'transfer', amountUsdc: '50000000', ...more }, sign: async () => 'signed', send: () => Promise.reject(lost()), clock: c, ...over })
+  // One that a test leaves open is closed with its page.
+  answer.catch(() => undefined)
+  return answer
+}
 const caught = (p: Promise<unknown>) => p.then((v) => ({ answered: v }) as never, (e: unknown) => e as Error)
 const until = async (done: () => boolean) => {
   for (let i = 0; i < 5_000 && !done(); i++) await turn()
@@ -89,6 +98,8 @@ const waits = (asked: number[]) => asked.slice(1).map((t, i) => (t - asked[i]!) 
 
 let L: Lib
 beforeEach(async () => {
+  // The pages of the test before this one go on looking otherwise.
+  for (const P of open.splice(0)) P.lostSends.forget()
   store.clear()
   locked.clear()
   tab = 'first'
@@ -550,6 +561,109 @@ describe('its answer is lost', () => {
   })
 })
 
+describe('the next one of its kind, after one that could not be checked', () => {
+  const keep = (more: Partial<LostSend> = {}) => store.set(`mamoru:lost:${more.id ?? ID}`, JSON.stringify({ id: ID, accountKey: K, kind: 'transfer', amountUsdc: '50000000', at: Date.now() - 10 * MIN, state: 'unchecked', overAt: Date.now() - 5 * MIN, ...more }))
+  const CAME: [string, Partial<LostSend>, unknown, string][] = [
+    ['a withdrawal that was sent', {}, sent(), 'Your earlier withdrawal of 50.00 USDC was sent.'],
+    ['a start that was sent', { kind: 'activate', amountUsdc: undefined }, sent(op('own-3-activate', 'activate')), 'Mamoru got your earlier approval to start.'],
+    ['a stop that was sent', { kind: 'exit', amountUsdc: undefined }, sent(op('own-3-exit', 'exit')), 'Mamoru got your earlier approval to stop.'],
+    ['a withdrawal that did not go through', {}, sent(op('own-3-transfer', 'transfer', { state: 'failed', code: 'OWNER_TX_REVERTS' })), 'Withdrawal needs another approval'],
+    ['a move from Ethereum that was sent', { kind: 'bridge', amountUsdc: undefined }, { state: 'sent', prepareId: ID, move: { kind: 'bridge-out', state: 'deposited' } }, 'Your earlier move from Ethereum was sent.'],
+    ['a move from Ethereum that did not go through', { kind: 'bridge', amountUsdc: undefined }, { state: 'sent', prepareId: ID, move: { kind: 'bridge-out', state: 'failed' } }, 'Your move from Ethereum did not go through.'],
+  ]
+  for (const [what, more, says, line] of CAME)
+    test(`${what}: it is told, and nothing is kept of it`, async () => {
+      keep(more)
+      const a = account(clock(), () => says)
+      ;(a.api as { bridgeOutStatus: unknown }).bridgeOutStatus = async () => ({ enabled: true, route: null })
+      expect([await L.beforeNext(a.api, a.qc, K, more.kind ?? 'transfer'), a.ids, store.size]).toEqual([line, [ID], 0])
+      if (!L.isMove(more.kind ?? 'transfer')) expect(a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.map((o) => o.prepareId)).toEqual([ID])
+    })
+
+  test('it is being worked on: it is looked for again, and the next one waits until that is known', async () => {
+    for (const closed of [undefined, true]) {
+      keep({ closed })
+      let says: unknown = null
+      const a = account(clock(), () => says)
+      // The search goes on by itself, once a minute, and is asleep.
+      const c = { now: Date.now, wait: () => new Promise<void>(() => undefined) }
+      const P = await page()
+      P.goOnLooking(a.api, a.qc, [K], c)
+      await turn()
+      says = HAND
+      expect(await P.beforeNext(a.api, a.qc, K, 'transfer')).toBe('Mamoru is checking your withdrawal.')
+      expect([P.lostSends.checking(K, 'transfer'), P.lostSends.get(K).map((l) => P.onHome(l, []))]).toEqual([true, [true]])
+      await until(() => a.asked.length >= 2)
+      says = sent()
+      await turn()
+      P.askNow()
+      await until(() => store.size === 0)
+      expect(a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops).toHaveLength(1)
+    }
+  })
+
+  test('it never was sent, or still nobody can say: the next one goes on, after one question', async () => {
+    for (const [says, left_] of [[NEVER, 0], [null, 1], [no(502, 'APPROVAL_NOT_CHECKED'), 1], [no(503, 'OPERATOR_UNAVAILABLE'), 1], [new TypeError('down'), 1], [no(401, 'SIGNED_OUT'), 1]] as const) {
+      store.clear()
+      keep()
+      const a = account(clock(), () => says)
+      expect([await L.beforeNext(a.api, a.qc, K, 'transfer'), a.asked.length, kept().map((l) => l.state)]).toEqual([null, 1, left_ ? ['unchecked'] : []])
+    }
+    // Once the next one is approved, that one is what is asked about.
+    const a = account(clock(), () => HAND)
+    expect(await approve(L, { c: clock(), a, more: { id: idAt(2) }, sign: async () => expect(kept().map((l) => l.id)).toEqual([idAt(2)]), send: async () => 'op' })).toBe('op')
+  })
+
+  test('nobody is asked about another thing, another account, or one that is known', async () => {
+    keep({ kind: 'renew' })
+    keep({ id: idAt(2), accountKey: 'acct_b' })
+    keep({ id: idAt(3), state: 'never' })
+    const a = account(clock(), () => HAND)
+    expect([await L.beforeNext(a.api, a.qc, K, 'transfer'), a.asked.length, store.size]).toEqual([null, 0, 3])
+  })
+
+  test('its line was closed: it is said no more, and it is still asked about', async () => {
+    keep()
+    L.lostSends.close(ID)
+    expect([kept().map((l) => l.state), L.lostSends.get(K).some((l) => L.onHome(l, []))]).toEqual([['unchecked'], false])
+    const a = account(clock(), () => sent())
+    expect(await L.beforeNext(a.api, a.qc, K, 'transfer')).toBe('Your earlier withdrawal of 50.00 USDC was sent.')
+    // One that it is known of is gone.
+    keep({ state: 'never' })
+    L.lostSends.close(ID)
+    expect(store.size).toBe(0)
+    // That it never was sent is no news to whoever closed it.
+    keep({ closed: true })
+    const b = account(clock(), () => NEVER)
+    L.goOnLooking(b.api, b.qc, [K], clock())
+    await until(() => store.size === 0)
+  })
+
+  test('the session ended while it is looked for: nobody is asked again and again', async () => {
+    keep({ state: 'lost' })
+    lose('first')
+    const a = account(clock(), () => no(401, 'SIGNED_OUT'))
+    L.goOnLooking(a.api, a.qc, [K], clock())
+    for (let i = 0; i < 20; i++) await turn()
+    expect([a.asked.length, kept().map((l) => l.state)]).toEqual([1, ['lost']])
+  })
+
+  test('whatever prepares one of these asks first', async () => {
+    const src = new URL('../../src/web/', import.meta.url).pathname
+    const places: string[] = []
+    for await (const f of new Bun.Glob('{lib,components,routes}/**/*.{ts,tsx}').scan(src)) {
+      const text = await Bun.file(src + f).text()
+      for (const m of text.matchAll(/\b(api\.(?:transfer|activate|stop|renew|returnHome|monadSell|bridgeOut|ethConvert|ethereumSibling|strategyMove)Prepare|askToSign)\(/g)) {
+        // The one of the strategy is called from its screen, which asks.
+        if (f === 'lib/strategy-approve.ts') continue
+        places.push(f)
+        expect([f, m[1], text.slice(Math.max(0, m.index - 900), m.index).includes('await beforeNext(')]).toEqual([f, m[1], true])
+      }
+    }
+    expect([...new Set(places)].sort()).toEqual(['components/one-approval.tsx', 'components/other-chain-notice.tsx', 'components/strategy-flow.tsx', 'lib/leave-monad.ts', 'lib/one-approval.ts', 'lib/owner-flow.ts'])
+  })
+})
+
 describe('another tab', () => {
   test('is at the same thing: the prompt is closed, nothing is sent, and it says where', async () => {
     const c = clock()
@@ -578,7 +692,17 @@ describe('another tab', () => {
       store.set(`mamoru:lost:${ID}`, JSON.stringify({ id: ID, accountKey: K, kind: 'transfer', at: c.now(), state: 'asked' }))
       const P = await page()
       expect(P.lostSends.open(K, 'transfer')).toBeUndefined()
-      expect(await approve(P, { c, a: account(c, () => HAND), more: { id: idAt(2) }, send: async () => (expect(kept().map((l) => l.id)).toEqual([idAt(2)]), 'op') })).toBe('op')
+      if (!has_) {
+        // Without locks nobody can say that it is gone: it may have its prompt open, for as long as a prompt is.
+        expect((await caught(approve(P, { c, a: account(c, () => HAND), more: { id: idAt(2) } }))).message).toBe('That approval was closed. Approve it again.')
+        const t = c.now()
+        P.goOnLooking(account(c, () => HAND).api, new QueryClient(), [K], c)
+        await until(() => store.size === 0)
+        expect(c.now() - t).toBeLessThanOrEqual(2 * MIN + 2_000)
+      }
+      // Once the lock is here, with the prompt still open.
+      const alone = async () => (await turn(), expect(kept().map((l) => l.id)).toEqual([idAt(2)]), 'op')
+      expect(await approve(P, { c, a: account(c, () => HAND), more: { id: idAt(2) }, sign: alone, send: alone })).toBe('op')
       expect(store.size).toBe(0)
     }
   })
@@ -626,13 +750,23 @@ describe('another tab', () => {
     for (const [k, v] of there) store.set(k, v)
     expect((await other).message).toBe('Finish it in the other tab.')
     expect(await first).toBe(1)
+    // A tab that is refused its lock knows of nobody's: it sends nothing, and leaves what the one that has it asked for.
+    lose('first')
+    tab = 'first'
+    const third = approve(L, { ...over, sign: () => new Promise((yes) => setTimeout(() => yes('signed'), 20)) })
+    await turn()
+    has(storage, { ...locks, request: () => Promise.reject(new DOMException('no', 'InvalidStateError')) })
+    expect((await caught(approve(second, { ...over, more: { id: idAt(2) } }))).message).toBe('That approval was closed. Approve it again.')
+    expect(kept().map((l) => l.id)).toEqual([ID])
+    expect([await third, out]).toEqual([2, 2])
+    has(storage, locks)
     // The same when its passkey answered before the lock did.
     lose('first')
     locked.set(`mamoru:send:${K}:transfer`, { tab: 'first' })
     expect((await caught(approve(second, over))).message).toBe('Finish it in the other tab.')
     has(storage, { ...locks, request: async (...a: Parameters<typeof locks.request>) => (await turn(), locks.request(...a)) })
     expect((await caught(approve(second, over))).message).toBe('Finish it in the other tab.')
-    expect([out, store.size]).toEqual([1, 0])
+    expect([out, store.size]).toEqual([2, 0])
   })
 
   test('two approvals written at the same moment: neither goes over the other', async () => {

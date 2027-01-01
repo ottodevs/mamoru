@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys, useOps } from '../api/queries.ts'
-import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostSends, usePrompt, useSaidHere } from './lost-answer.ts'
+import { approveOnce, beforeNext, isOver, lostLine, lostSends, SearchOver, useLostSends, usePrompt, useSaidHere } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
@@ -116,6 +116,8 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
       asking.current.add(kind)
       setHeld((h) => ({ ...h, [kind]: { tx: h[kind]?.tx ?? null, error: null, preparing: true } }))
       try {
+        const before = await beforeNext(api, qc, keyOf(kind), SENT_AS[kind])
+        if (before) return setHeld((h) => ({ ...h, [kind]: { tx: null, error: lostSends.checking(keyOf(kind), SENT_AS[kind]) ? null : before, preparing: false } }))
         const tx = kind === 'monad-sell' ? await api.monadSellPrepare(monadKey) : kind === 'return-home' ? await api.returnHomePrepare(monadKey, home) : await api.renewPrepare(baseKey)
         setHeld((h) => ({ ...h, [kind]: { tx, error: null, preparing: false } }))
       } catch (e) {
@@ -124,7 +126,7 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
         asking.current.delete(kind)
       }
     },
-    [api, baseKey, home, monadKey],
+    [api, baseKey, home, keyOf, monadKey, qc],
   )
 
   const isDone = useCallback((s: LeaveStep) => stateOf(s) === 'done', [stateOf])
@@ -161,7 +163,7 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
       if (signing || cur?.preparing || sent[kind] || isChecking(kind)) return
       const accountKey = keyOf(kind)
       // Read by who taps: a step is also prepared by itself, which takes nothing away.
-      lostSends.dropOver(accountKey, SENT_AS[kind])
+      lostSends.dropNever(accountKey, SENT_AS[kind])
       if (!cur?.tx) return void prepare(kind)
       if (expired(cur.tx)) {
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))
