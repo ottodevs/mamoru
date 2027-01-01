@@ -129,6 +129,10 @@ describe('the money is out of every figure, once', () => {
     const done = [op({ block: 103 })]
     // 50 arrive, and then the 50 of the withdrawal leave.
     expect(shown([[was, []], [was, sent], [r(250, 102, 500), sent], [r(200, 103, 2_000), sent], [r(200, 104, 3_000), sent], [r(200, 104, 3_000), done]])).toEqual([200, 150, 200, 200, 200, 200].map(USDC))
+    // Read again with the withdrawal still there: it does not come back.
+    expect(shown([[was, sent], [r(250, 102, 500), sent], [r(250, 102, 900), sent]])).toEqual([150, 200, 200].map(USDC))
+    // What a position lost before it was signed is not taken for money that arrived.
+    expect(shown([[was, []], [r(180, 101, -3_000), []], [r(180, 102, 500), sent], [r(130, 103, 2_000), sent]])).toEqual([200, 180, 130, 130].map(USDC))
     // The same with one of another device beside it.
     const other = op({ opId: 'own-5-transfer', state: 'submitted', prepareId: 'p7', amountUsdc: '30000000', updatedAt: iso(T + 400) })
     expect(shown([[was, [other]], [was, [other, ...sent]], [r(250, 102, 500), [other, ...sent]], [r(200, 103, 2_000), [other, ...sent]]])).toEqual([200, 150, 200, 200].map(USDC))
@@ -141,6 +145,8 @@ describe('the money is out of every figure, once', () => {
     withSent([], [send({ id: 'p2', at: T + 3_000 })])
     const second = op({ opId: 'own-5-transfer', prepareId: 'p2', state: 'submitted', amountUsdc: '20000000', updatedAt: iso(T + 3_000) })
     const two = [second, op({ block: 103 })]
+    // The history is ahead of the reading, which has both still there.
+    expect(shown([[was, sent], [{ total: USDC(200), block: 102, at: T + 3_500 }, two], [{ total: USDC(150), block: 104, at: T + 4_000 }, two]])).toEqual([150, 130, 130].map(USDC))
     // 200; 50 left; 100 arrive; 20 leave.
     expect(shown([[was, sent], [{ total: USDC(250), block: 104, at: T + 3_500 }, two], [{ total: USDC(230), block: 105, at: T + 4_000 }, two]])).toEqual([150, 230, 230].map(USDC))
   })
