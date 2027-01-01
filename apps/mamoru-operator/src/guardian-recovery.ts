@@ -308,8 +308,11 @@ function onceOf(r: RecoveryRecord): SignedOnce {
 }
 
 /** What `rec` takes the place of: a request for the same nonce that may still be sent by whoever has it, and what that one had taken the place of. */
-export const insteadOf = (had: RecoveryRecord | undefined, rec: RecoveryRecord): SignedOnce[] =>
+export const insteadOf = (had: RecoveryRecord | undefined, rec: Pick<RecoveryRecord, 'recoveryNonce' | 'module'>): SignedOnce[] =>
   had?.kept && had.recoveryNonce === rec.recoveryNonce && isAddressEqual(getAddress(had.module ?? RECOVERY_MODULE), getAddress(rec.module ?? RECOVERY_MODULE)) ? [onceOf(had), ...(had.instead ?? [])] : []
+
+/** The owners that the Safe had when each one of its nonce was signed: they can have changed by hand in between, and back. */
+const ownersBefore = (rec: Pick<RecoveryRecord, 'ownersBefore' | 'instead'>): string[] => [rec, ...(rec.instead ?? [])].flatMap((r) => r.ownersBefore)
 
 /** Another one was signed for its nonce after it. Only the last one signed is ever sent, whatever a reorg did to the ones before. */
 export const replaced = (rec: Pick<RecoveryRecord, 'instead' | 'nth'>): boolean => !!rec.instead?.some((x) => (x.nth ?? 0) > (rec.nth ?? 0))
@@ -798,10 +801,13 @@ export class GuardianRecoveryRelay {
       const now = await held()
       return now.recoveryNonce === BigInt(rec.recoveryNonce) && !this.recovers(now, file) ? 'not-guardian' : null
     }
-    // Its own that waits is `asked`, so any request in the second part is another one: that one used the nonce, whatever the owners are.
-    if (asked || (hasOwners(r, to) && !(r.request && r.recoveryNonce === BigInt(rec.recoveryNonce) + 1n))) return 'landed'
-    // One that it took the place of: that is found by what follows it (`advance`), and is asked for then.
-    if (insteadIn(rec, r, Number(number))) return null
+    // Its own that waits is `asked`, so any request in the second part is another one: that one used the nonce, whatever the owners are. Of several, that the
+    // module says that it was finalized (`advance`), in a block that is final.
+    const has = hasOwners(r, to) && !(r.request && r.recoveryNonce === BigInt(rec.recoveryNonce) + 1n)
+    if (has && rec.instead?.length && rec.state !== 'recovered' && !isHomeState(rec.state)) return null
+    if (asked || has) return 'landed'
+    // One that it took the place of, or an end that was seen and is not final yet: what follows it (`advance`) goes on with that, and it is asked for then.
+    if (rec.seen || insteadIn(rec, r, Number(number))) return null
     // Of the ones that carried it one landed, or none did and something else used the nonce: not while a node still has one with no receipt.
     let waits = false
     for (const hash of ownCarriers(rec)) {
@@ -1044,7 +1050,9 @@ export class GuardianRecoveryRelay {
     if (got.kind !== 'safe') return { kind: 'unread', why: `the Safe at block ${block.number}: ${got.kind === 'none' ? 'no code' : got.error}` }
     const r = got
     const other = insteadIn(rec, r, Number(block.number))
-    if (other) return { kind: 'instead', ...other }
+    // One that waits there is one that landed. That the Safe has the owners of one is not: they can have come by hand, and another one have landed.
+    const several = !!rec.instead?.length
+    if (other && (r.request || !other.landed)) return { kind: 'instead', ...other }
     const plan = planRecovery(r, newOwnersOf(rec), block.timestamp)
     // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file signed,
     // and nothing moves it back: a block with it moved is one after this request, and only there do the owners say how it
@@ -1052,12 +1060,13 @@ export class GuardianRecoveryRelay {
     const how = this.endedAs(rec, { owners: r.owners, threshold: r.threshold, nonce: r.recoveryNonce, request: r.request })
     if (how === 'waits' && !isRequestFor(r.request, newOwnersOf(rec))) return { kind: 'foreign', newOwners: r.request!.newOwners, executeAfter: r.request!.executeAfter }
     const landed = how !== 'before'
-    if (how === 'done') return this.take(rec, { kind: 'seen', seen: this.seenAt('done', block, r.owners) })
-    if (plan.kind === 'none' || plan.kind === 'done') {
+    if (how === 'done' && !several) return this.take(rec, { kind: 'seen', seen: this.seenAt('done', block, r.owners) })
+    // It is over when its nonce is older than the last one used, whatever waits there now: that is another request, with an end of its own.
+    if (plan.kind === 'none' || plan.kind === 'done' || (landed && how !== 'waits')) {
       const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
-      const known = [...(rec.to?.owners ?? [rec.owner]), ...rec.ownersBefore].some(has)
+      const known = [...(rec.to?.owners ?? [rec.owner]), ...ownersBefore(rec)].some(has)
       if (landed && again) return { kind: 'unread', why: `nothing is settled before the nonce ${again.nonce} of our finalize ${again.txs.at(-1)} is spent: in block ${block.number} no request waits and the owners are ${r.owners.join(',')}`, ...(known ? {} : { others: r.owners }) }
-      if (how === 'cancelled' || (how === 'changed' && rec.denied)) return this.endedAt(rec, block, r.owners, (rec.to?.owners ?? [rec.owner]).some(has))
+      if (other || how === 'done' || how === 'cancelled' || (how === 'changed' && (rec.denied || rec.to))) return this.endedAt(rec, block, r.owners, !!other || (rec.to?.owners ?? [rec.owner]).some(has))
       if (how !== 'before' && how !== 'waits') return this.take(rec, { kind: 'seen', seen: this.seenAt(how, block, r.owners) })
       const at = Number(block.number)
       const others = known ? {} : { others: r.owners }
@@ -1127,32 +1136,42 @@ export class GuardianRecoveryRelay {
     return f.from ? (getAddress(f.from) as Address) : this.deps.relayer()
   }
 
-  /** How this recovery ended, by what a Safe held in one block. `before`: it had not landed there; `waits`: a request is there. When another one used its nonce, it never landed, also with its owners there. */
+  /** How this recovery ended, by what a Safe held in one block. `before`: it had not landed there; `waits`: a request is there, its own or the one that used its nonce, also with its owners there already. */
   private endedAs(rec: RecoveryRecord, r: { owners: readonly string[]; threshold: bigint; nonce: bigint; request: Extract<GuardianRead, { kind: 'safe' }>['request'] }): 'before' | 'waits' | 'done' | 'changed' | 'cancelled' | 'taken' {
     const has = (o: string) => r.owners.some((x) => isAddressEqual(getAddress(x), getAddress(o)))
     if (r.nonce <= BigInt(rec.recoveryNonce)) return 'before'
-    if (r.request && r.nonce === BigInt(rec.recoveryNonce) + 1n && !isRequestFor(r.request, newOwnersOf(rec))) return 'waits'
+    if (r.request && r.nonce === BigInt(rec.recoveryNonce) + 1n) return 'waits'
     // Of a Safe that gets several, how many of them sign is part of it: they can be the owners that it had.
     if (hasOwners({ owners: r.owners as Address[], threshold: rec.to ? r.threshold : 1n }, newOwnersOf(rec))) return 'done'
-    if (r.request) return 'waits'
     // One that was an owner before too says nothing of the end.
-    const came = (rec.to?.owners ?? [rec.owner]).filter((o) => !rec.to || !rec.ownersBefore.some((b) => isAddressEqual(getAddress(b), o as Address)))
-    return came.some(has) ? 'changed' : rec.ownersBefore.some(has) ? 'cancelled' : 'taken'
+    const before = ownersBefore(rec)
+    const came = (rec.to?.owners ?? [rec.owner]).filter((o) => !rec.to || !before.some((b) => isAddressEqual(getAddress(b), o as Address)))
+    return came.some(has) ? 'changed' : before.some(has) ? 'cancelled' : 'taken'
   }
 
   /**
    * How it ended by the module's own event, in the block of that event. The owners alone do not say it: they are those of now, not of the end. A cancel; and
    * where the new passkey is an owner, a finalize as well, whoever sent it, that left it alone there by this very request: whoever it added since, the recovery
-   * was done. No event is no end: a request leaves the module with one, so some node left it out, or the Safe spent the nonce itself (`invalidateNonce`).
+   * was done. Of several for one nonce, the one that a finalize was of is the one that landed. No event is no end: a request leaves the module with one, so some node left it out, or the Safe spent the nonce itself (`invalidateNonce`).
    */
   private async endedAt(rec: RecoveryRecord, block: Head, owners: Address[], among: boolean): Promise<RecoveryStep> {
     const of = { safe: getAddress(rec.safe) as Address, module: getAddress(rec.module ?? RECOVERY_MODULE) as Address, nonce: BigInt(rec.recoveryNonce) }
     const to = newOwnersOf(rec)
     const seen = ({ how, in: at }: RecoveryEnd): SeenAt => ({ ...this.seenAt(how === 'finalized' ? 'done' : 'cancelled', { number: BigInt(at.block), hash: at.hash as Hex }, how === 'finalized' ? (typeof to === 'string' ? [to] : to.owners) : owners), tx: at.tx })
-    const counts = (l: ModuleEvent) => l.eventName === 'RecoveryCanceled' || (among && l.eventName === 'RecoveryFinalized' && finalizedToPasskey([l], of.safe, to, of.nonce, of.module))
+    const leaves = (l: ModuleEvent, to: NewOwners) => l.eventName === 'RecoveryFinalized' && finalizedToPasskey([l], of.safe, to, of.nonce, of.module)
+    const others = rec.instead ?? []
+    const counts = (l: ModuleEvent) => l.eventName === 'RecoveryCanceled' || (among && [to, ...others.map((x) => x.to)].some((x) => leaves(l, x)))
+    /** The one that it was a finalize of, when that is another one. */
+    let landed: SignedOnce | undefined
+    const end = (events: readonly ModuleEvent[]): RecoveryEnd | null => {
+      const found = endOfNonce(events.filter(counts), of)
+      const its = events.filter((l) => found?.how === 'finalized' && l.transactionHash === found.in.tx)
+      landed = its.some((l) => leaves(l, to)) ? undefined : others.find((x) => its.some((l) => leaves(l, x.to)))
+      return found
+    }
     // A record of a version that kept no such block had not ended when it was asked for.
     const from = async () => (rec.openIn !== undefined ? this.events.margin(rec.openIn) : this.events.before(Date.parse(rec.requestedAt), { block: Number(block.number), time: Number(block.timestamp) }))
-    const said = await this.endByEvents(this.events, { ...of, of: `${of.nonce} ${rec.openIn}`, from, to: Number(block.number), denied: rec.denied?.ends }, (events) => endOfNonce(events.filter(counts), of))
+    const said = await this.endByEvents(this.events, { ...of, of: `${of.nonce} ${rec.openIn}`, from, to: Number(block.number), denied: rec.denied?.ends }, end)
     if ('why' in said) {
       if (said.no) return { kind: 'denied', seen: seen(said.no), why: said.why }
       if (said.early) return { kind: 'unread', why: said.why }
@@ -1160,6 +1179,7 @@ export class GuardianRecoveryRelay {
       return { kind: 'unsaid', owners, why: other ? `its event in block ${other.in.block} says that it was ${other.how}${among ? ' for other owners' : ''}` : said.why }
     }
     if (said.found.how === 'finalized') {
+      if (landed) return { kind: 'instead', of: landed, landed: { until: null, block: Number(block.number) } }
       const gone = await this.notOwner(rec, said.found.in.block)
       return gone === null ? { kind: 'seen', seen: seen(said.found) } : { kind: 'unread', why: `it was finalized in block ${said.found.in.block}, and ${gone}` }
     }

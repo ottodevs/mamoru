@@ -558,6 +558,21 @@ describe('one that was signed and never landed is closed (RC-28)', () => {
     }
   })
 
+  test('one on Monad that is asked for seldom by then: once it is closed its operator is asked at the next pass, and each minute until it is final there', async () => {
+    const { w } = await open('monad')
+    for (let i = 0; i < 90; i++) (after(60_000), await pass(w))
+    expect([lines(w)[2], confirming(w)]).toEqual(['open', []])
+    await ok(close(w, { chainId: 143 }))
+    after(60_000)
+    await pass(w)
+    expect([lines(w)[2], confirming(w)]).toEqual(['open', [143]])
+    w.monad.settle()
+    after(60_000)
+    await pass(w, ['monad'])
+    await pass(w, ['base'])
+    expect([lines(w)[2], confirming(w)]).toEqual(['cancelled', []])
+  })
+
   test('somebody sends the request while the owner approves: nothing of the close is done, and it is cancelled as any other', async () => {
     const { w } = await open('monad')
     const p = await w.baseOp.op.prepareCloseRecovery(ctx, { chainId: 143 })
@@ -570,6 +585,13 @@ describe('one that was signed and never landed is closed (RC-28)', () => {
     await goesFinal(w)
     await goesFinal(w)
     expect([lines(w)[2], locks(w)[2]]).toEqual(['cancelled', false])
+    // Before the owner could approve it: what it is refused for is there at the next look too, and it can be cancelled.
+    const { w: soon } = await open('monad')
+    soon.monad.mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: soon.monad.n.now + BigInt(WEEK) } })
+    expect(await said(soon.baseOp.op.prepareCloseRecovery(ctx, { chainId: 143 }))).toBe('409 RECOVERY_PENDING')
+    await pass(soon)
+    await pass(soon)
+    expect(lines(soon)[2]).toBe('waiting')
     // Between the last look and the block: the request does not run twice, and the cancel takes out the one that is there.
     const late = await open('eth')
     const q = await late.w.baseOp.op.prepareCloseRecovery(ctx, { chainId: 1 })

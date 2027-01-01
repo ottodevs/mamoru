@@ -3689,6 +3689,7 @@ export class Operator {
       return !sends && there.role === 'v4-remote' ? { ...a, offer: { chainId: BRIDGE_MONAD_CHAIN_ID, address: there.safe, spec: there.ctx.remote, owners: there.ctx.owners } } : a
     } finally {
       release()
+      if (stops) this.recoveryAttempts().askAgain(acc, BRIDGE_MONAD_CHAIN_ID)
     }
   }
 
@@ -5341,7 +5342,8 @@ export class Operator {
           if (kind === 'cancelled') this.recoveryAttempts().cancelled(rec)
           this.store.save()
           const until = `the account stays locked until block ${block} is final`
-          if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${shortAddress(rec.owner)} is the owner${step.txHash ? ` (tx ${shortAddress(step.txHash)})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
+          if (kind === 'done' && rec.held && !step.txHash) logErr(`[alert] recovery on ${tag} chain ${rec.chainId} was on hold (${rec.held === 'closed' ? 'closed' : 'its home has other owners since'}) and somebody else finalized it; ${until}:`, `its owners are ${owners.map(shortAddress).join(',')}`)
+          else if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${shortAddress(rec.owner)} is the owner${step.txHash ? ` (tx ${shortAddress(step.txHash)})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
           // `taken` was said by noteOthers, and the person sees it: nothing else moves until that block is final.
           else if (kind !== 'taken') console.log(`[guardian-recovery] ${tag} ${kind === 'cancelled' ? 'recovery cancelled on chain' : `no recovery waits and the owners are ${owners.map(shortAddress).join(',')}, the new passkey ${shortAddress(rec.owner)} among others`}: ${until}`)
           break

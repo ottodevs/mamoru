@@ -62,6 +62,17 @@ const readsOf = (w: World, net: Net, op: 'base' | 'monad' = 'base') => {
     return reads.mock.calls.length
   }
 }
+/** In which of the minutes from now the operator of the home asks the one of Monad. */
+const askedIn = async (w: World, minutes: number) => {
+  const at: number[] = []
+  for (let i = 1; i <= minutes; i++) {
+    after(60_000)
+    w.line.asked.length = 0
+    await pass(w, ['base'])
+    if (w.line.asked.length) at.push(i)
+  }
+  return at
+}
 const byK3 = { owners: [K3], request: null }
 const locks = (w: World) => (['home', 'eth', 'monad'] as const).map((s) => locked(w, s))
 
@@ -145,8 +156,9 @@ describe('how one Safe stands, in a block that is final (RC-30)', () => {
     expect(await at(by(0n, theirs))).toEqual({ at: 'recovered', pending: true })
     expect(await at(by(1n, theirs))).toEqual({ at: 'recovered', pending: true })
     expect(await at(by(2n, theirs))).toEqual({ at: 'recovered', pending: true })
-    // Its own request gives it the owners that it has.
-    expect(await at(by(1n, mine.request))).toEqual({ at: 'recovered' })
+    // Its own request gives it the owners that it has, or that it had: until it is over it is the one that is followed.
+    expect(await at(by(1n, mine.request))).toEqual({ at: 'due' })
+    expect(await at(by(1n, { ...mine.request, executeAfter: 1n << 40n }))).toEqual({ at: 'waits', executeAfter: 1n << 40n })
     expect(await at(by(2n, mine.request))).toEqual({ at: 'recovered', pending: true })
     const none = () => ({ request: null })
     expect(await at(by(1n, theirs), undefined, undefined, none)).toEqual({ at: 'recovered', pending: true })
@@ -238,7 +250,127 @@ describe('who finalizes, and when (RC-30)', () => {
     expect([w.slots(), w.sent()]).toEqual([['done', 'done', 'waiting'], [2, 1, 1]])
   })
 
+  test('one that got the new passkey by hand while its own request waits is followed to the end of that one, on each network, and nobody waits for each other', async () => {
+    for (const at of ['base', 'eth', 'monad'] as const)
+      for (const end of ['finalized', 'cancelled', 'finalized over others'] as const) {
+        const { w } = await waiting()
+        const i = ['base', 'eth', 'monad'].indexOf(at)
+        w[at].mine({ owners: [K3] })
+        for (let n = 0; n < 3; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+        expect([at, end, w.slots(), w.sent(), progress(w).state, locks(w)]).toEqual([at, end, ['waiting', 'waiting', 'waiting'], [1, 1, 1], 'waiting', [true, true, true]])
+        if (end === 'cancelled') w[at].cancel()
+        if (end === 'finalized over others') w[at].mine({ owners: [other.address as Address] })
+        waitIsOver(w)
+        for (let n = 0; n < 6; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+        expect([at, end, w.slots(), progress(w).state, locks(w)]).toEqual([at, end, ['bound', 'bound', 'bound'], 'bound', [false, false, false]])
+        expect([w[at].n.owners, w[at].n.request, w.sent()[i]]).toEqual([[K3], null, end === 'cancelled' ? 1 : 2])
+      }
+  })
+
+  test('one that got the new passkey by hand before its request landed does not hold the account: that request is let go, and followed for as long as it can land', async () => {
+    for (const at of ['eth', 'monad'] as const)
+      for (const left of [true, false]) {
+        const { w } = await waiting({}, (x) => void (x[at].n.sends = left ? 'lost' : 'refused'))
+        const i = at === 'eth' ? 1 : 2
+        const says = () => [progress(w).state, lines(w)[i], locks(w)]
+        const free = [false, false, false]
+        w[at].mine({ owners: [K3] })
+        waitIsOver(w)
+        for (let n = 0; n < 4; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+        // One that never left is not sent any more, and is forgotten. What left can still land, by whoever has it.
+        expect([at, left, w.slots()[0], ...says()]).toEqual([at, left, 'bound', 'bound', left ? 'open' : 'done', left ? free.with(i, true) : free])
+        if (!left) continue
+        // Its operator is asked for it less and less often.
+        if (at === 'monad') expect(await askedIn(w, 30)).toEqual([1, 4, 11, 25])
+        const sent = w.sent()[i]
+        w[at].n.sends = 'mined'
+        w[at].mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: w[at].n.now + 100n } })
+        for (let n = 0; n < 2; n++) (after(READY_AGAIN_MS), await goesFinal(w))
+        expect([at, ...says()]).toEqual([at, 'bound', 'waiting', free.with(i, true)])
+        // Its wait over, it is an owner who ends it, and nobody here.
+        later(w, WEEK)
+        for (let n = 0; n < 2; n++) (after(READY_AGAIN_MS), await goesFinal(w))
+        expect([at, ...says(), w.sent()[i]]).toEqual([at, 'bound', 'waiting', free.with(i, true), sent])
+        w[at].cancel()
+        for (let n = 0; n < 2; n++) (after(READY_AGAIN_MS), await goesFinal(w))
+        expect([at, ...says(), await askedIn(w, 3)]).toEqual([at, 'bound', 'done', free, []])
+      }
+  })
+
+  test('only one that had the owners by hand is asked of once the account ended, and that is known by the last time that its end was looked for', async () => {
+    const byHand = (w: World) => [...w.baseOp.acc.recoveryAttempt!.own, ...w.baseOp.acc.recoveryAttempt!.peers].map((t) => t.byHand)
+    // Somebody else finalizes on Monad, and its operator sees nothing of it.
+    const { w } = await waiting()
+    waitIsOver(w)
+    w.monad.finalize()
+    for (let n = 0; n < 4; n++) (after(NOT_THERE_AGAIN_MS), w.base.settle(), w.eth.settle(), w.monad.settle(), await pass(w, ['base']))
+    expect([w.slots()[0], w.baseOp.acc.recoveryAttempt!.peers[0]!.stands?.state, byHand(w), await askedIn(w, 3)]).toEqual(['bound', 'waiting', [undefined, undefined, undefined], []])
+    // Nor is one that was finished let go of.
+    const its = w.baseOp.acc.recoveryElsewhere![1]!.guardianRecovery
+    expect([its?.state, its?.over]).toEqual(['bound', undefined])
+
+    // All of it was read and the account did not end yet: that the home has it still was not known. By then that Safe has others, and its nonce is spent.
+    const { w: v } = await waiting({}, (x) => void (x.monad.n.sends = 'lost'))
+    v.monad.mine({ owners: [K3] })
+    waitIsOver(v)
+    const home = (v.baseOp.op as unknown as { guardianRecoveryRelay(): { notOwner(...a: unknown[]): Promise<string | null> } }).guardianRecoveryRelay()
+    const [all, real] = [attempts(v, 'base') as unknown as { account(...a: unknown[]): Promise<{ state: string } | null> }, home.notOwner.bind(home)]
+    const ended = all.account.bind(all)
+    let whole = false
+    const spies = [
+      spyOn(all, 'account').mockImplementation(async (...a) => {
+        const said = await ended(...a)
+        whole ||= said?.state === 'bound'
+        return said
+      }),
+      spyOn(home, 'notOwner').mockImplementation(async (...a) => (whole ? 'not read' : real(...a))),
+    ]
+    for (let n = 0; n < 4; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(v))
+    expect([whole, progress(v).state, byHand(v)]).toEqual([true, 'home_ready', [undefined, undefined, true]])
+    for (const s of spies) s.mockRestore()
+    v.monad.mine({ owners: [other.address as Address], nonce: 1n })
+    for (let n = 0; n < 4; n++) (after(READY_AGAIN_MS), await goesFinal(v))
+    expect([v.slots()[0], byHand(v), progress(v).state, lines(v)[2], await askedIn(v, 3)]).toEqual(['split', [undefined, undefined, undefined], 'split', 'left-behind', []])
+  })
+
+  test('the attempt ended before one of them left, and its Safe has the owners by hand when somebody finalizes the home: that one is done, with no request of it here', async () => {
+    const { w } = await waiting({}, (x) => void (x.eth.n.sends = 'refused'))
+    w.monad.cancel()
+    for (let n = 0; n < 2; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+    expect([w.baseOp.acc.recoveryAttempt!.ended !== undefined, w.slots()[1], lines(w)]).toEqual([true, undefined, ['waiting', 'left-behind', 'cancelled']] as never)
+    w.eth.mine({ owners: [K3] })
+    waitIsOver(w)
+    w.base.finalize()
+    for (let n = 0; n < 4; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+    expect([progress(w).state, lines(w), locks(w)]).toEqual(['split', ['done', 'done', 'cancelled'], [false, false, false]])
+  })
+
+  test('Monad is finalized when the home has the new passkey, also while a request waits there, its own or another one', async () => {
+    for (const newOwners of [[K3], [other.address as Address]]) {
+      const { w } = await waiting()
+      waitIsOver(w)
+      expect(w.base.n.nonce).toBe(1n)
+      w.base.mine({ owners: [K3], request: { newOwners, executeAfter: w.base.n.now + 1_000_000n } })
+      w.base.settle()
+      await pass(w, ['monad'])
+      expect([w.sent()[2], w.slots()[2]]).toEqual([2, 'done'])
+    }
+  })
+
   test('one that got the new passkey by hand while another request waits there holds the home, and then the end of the account, until nothing waits', async () => {
+    /** In which of the minutes from now the operator of the home reads Monad. */
+    const readAt = async (w: World, minutes: number) => {
+      const reads = spyOn(w.monad.client, 'getBlock')
+      const at: number[] = []
+      for (let i = 1; i <= minutes; i++) {
+        after(60_000)
+        reads.mockClear()
+        await pass(w, ['base'])
+        if (reads.mock.calls.length) at.push(i)
+      }
+      reads.mockRestore()
+      return at
+    }
     const byHand = (w: World) => {
       w.monad.mine({ owners: [K3], nonce: w.monad.n.nonce + 1n, request: { newOwners: [other.address as Address], executeAfter: w.monad.n.now + 1_000_000n } })
       w.monad.settle()
@@ -248,6 +380,8 @@ describe('who finalizes, and when (RC-30)', () => {
     byHand(w)
     for (let i = 0; i < 3; i++) (after(NOT_THERE_AGAIN_MS), await pass(w, ['base']))
     expect([w.slots()[0], w.sent()[0]]).toEqual(['waiting', 1])
+    // It can be there for days: Monad is read each five minutes for it, and not at each pass.
+    expect(await readAt(w, 11)).toEqual([5, 10])
     w.monad.cancel()
     w.monad.settle()
     after(NOT_THERE_AGAIN_MS)
@@ -260,6 +394,7 @@ describe('who finalizes, and when (RC-30)', () => {
     byHand(v)
     for (let i = 0; i < 3; i++) (after(NOT_THERE_AGAIN_MS), v.base.settle(), v.eth.settle(), await pass(v, ['base']))
     expect([v.slots().slice(0, 2), locked(v, 'home')]).toEqual([['home_ready', 'recovered'], true])
+    expect(await readAt(v, 11)).toEqual([5, 10])
     v.monad.cancel()
     for (let i = 0; i < 3; i++) (after(NOT_THERE_AGAIN_MS), await goesFinal(v))
     expect([v.slots()[0], locked(v, 'home')]).toEqual(['bound', false])
@@ -794,6 +929,7 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
       if (later === 'after') for (let i = 0; i < 3; i++) await goesFinal(w)
       w.monad.mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: w.monad.n.now + BigInt(WEEK) } })
       await pass(w)
+      after(READY_AGAIN_MS)
       await pass(w, ['base'])
       // Once nothing is kept of it, its operator says that it has nothing, and is not asked again: the watch is who sees that one.
       expect([later, lines(w)[1], w.baseOp.acc.recoveryAttempt!.peers[0]!.stands!.kept]).toEqual([later, later === 'after' ? 'left-behind' : 'waiting', undefined])

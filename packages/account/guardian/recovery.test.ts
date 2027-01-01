@@ -130,6 +130,9 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
     expect(planRecovery(read({ request: { ...request, newThreshold: 2n, newOwners: [owner.address, stranger.address] } }), owner.address, 2_000n).kind).toBe('foreign')
     expect(planRecovery(read(), owner.address, 2_000n)).toEqual({ kind: 'none' })
     expect(planRecovery(read({ owners: [owner.address] }), owner.address, 2_000n)).toEqual({ kind: 'done' })
+    // Those owners came by hand and its request waits still: it is not over. One for others is not of this recovery.
+    expect([999n, 1_000n].map((now) => planRecovery(read({ owners: [owner.address], request }), owner.address, now).kind)).toEqual(['wait', 'finalize'])
+    expect(planRecovery(read({ owners: [owner.address], request: { ...request, newOwners: [stranger.address] } }), owner.address, 2_000n)).toEqual({ kind: 'done' })
     expect(isRequestFor(null, owner.address)).toBe(false)
     expect(recoveredHoldsRule(read({ owners: [owner.address] }), owner.address, file.address)).toBe(true)
     expect(recoveredHoldsRule(read({ owners: [owner.address], guardians: [] }), owner.address, file.address)).toBe(false)
