@@ -282,13 +282,13 @@ test('no signature is asked for on it', async ({ page }) => {
   await expect(page.locator('dialog[open]')).toHaveCount(1)
 })
 
-/** An approval of the last visit that was on its way then. */
-const renewalOnItsWay = (page: Page) =>
-  page.evaluate((k) => {
-    const v = JSON.parse(localStorage.getItem(k)!)
-    v.ops.data.ops.push({ opId: 'own-91-renew', kind: 'renew', state: 'submitted', updatedAt: new Date(Date.now() - 20 * 3_600_000).toISOString() })
-    localStorage.setItem(k, JSON.stringify(v))
-  }, KEPT)
+/** An approval of the last visit, some minutes ago, that was on its way then. */
+const renewalOnItsWay = (page: Page, ago = 5) =>
+  page.evaluate(([k, min]) => {
+    const v = JSON.parse(localStorage.getItem(k as string)!)
+    v.ops.data.ops.push({ opId: 'own-91-renew', kind: 'renew', state: 'submitted', updatedAt: new Date(Date.now() - (min as number) * 60_000).toISOString() })
+    localStorage.setItem(k as string, JSON.stringify(v))
+  }, [KEPT, ago])
 
 for (const [how, why] of [['late=ops:4000', 'the history is in'], ['down=ops', 'the history cannot be read']] as const)
   test(`a renewal that was on its way in the last visit does not hide the next one (${why})`, async ({ page }) => {
@@ -313,6 +313,15 @@ test('nor for longer than a few seconds where the history never comes', async ({
   await expect(page.getByTestId('renew')).toHaveCount(0)
   await expect(page.getByTestId('renew')).toBeVisible({ timeout: 6_000 })
   await expect(page.locator('dialog[open]')).toHaveCount(1)
+})
+
+test('and one of long before holds nothing back', async ({ page }) => {
+  await visit(page, '/?renewdue&kept')
+  await renewalOnItsWay(page, 20 * 60)
+  await page.evaluate(() => sessionStorage.clear())
+  await page.goto('/?renewdue&kept&late=funding:800,ops:600000')
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 1_500 })
 })
 
 test('a copy that the page breaks on: it opens without it, in the same visit', async ({ page }) => {
