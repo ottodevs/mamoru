@@ -108,6 +108,7 @@ import { endedStands, neverLeft, recoveryStands, withOthers, type EndedRecovery,
 import { RecoveryAttempts, type AttemptDecision, type StoppedOn } from './recovery-attempt.ts'
 import type { NetReader } from './recovery-ready.ts'
 import type { WatchNodes } from './recovery-watch-nodes.ts'
+import type { PageSafe } from './page-nodes.ts'
 import { askWitnesses, GUARDIANS_NOW_MAX_AGE_S, guardiansNow, namesSetting, opinions, within, witnessProblem, WITNESSES_NEEDED, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
@@ -4831,6 +4832,15 @@ export class Operator {
 
   // ---- otto/mamoru#613 (spec 018 RC-20 to RC-28): a recovery of every Safe of the account (recovery-attempt.ts) ---------
 
+  /** RC-22: by this operator's records, the home first, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35). */
+  private recoverySafes(acc: AccountState): { own: PageSafe[]; elsewhere: (PageSafe & { ctx: AccountContext | null })[] } {
+    const safe = getAddress(acc.ctx.address) as Address
+    return {
+      own: [{ chainId: this.cfg.chainId as SafeChainId, safe }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe }] : [])],
+      elsewhere: this.monadSafes(acc).flatMap(({ role, safe, ctx }) => (role === 'remote' ? [{ chainId: BRIDGE_MONAD_CHAIN_ID as SafeChainId, safe, ctx }] : [])),
+    }
+  }
+
   private recoveryAttempts(): RecoveryAttempts {
     const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
     return (this.attemptsHeld ??= new RecoveryAttempts({
@@ -4848,11 +4858,7 @@ export class Operator {
       },
       relay: (chainId) => this.recoveryRelayOf(chainId),
       peer: peer?.recoverySafe && peer.recoveryStage && peer.recoveryAlone && peer.recoveryDecide && peer.recoveryStands ? (peer as RemotePeer) : null,
-      // RC-22: by this operator's records, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35).
-      safes: (acc) => ({
-        own: [{ chainId: this.cfg.chainId as SafeChainId, safe: getAddress(acc.ctx.address) as Address }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe: getAddress(acc.ctx.address) as Address }] : [])],
-        elsewhere: this.monadSafes(acc).flatMap(({ role, safe, ctx }) => (role === 'remote' ? [{ chainId: BRIDGE_MONAD_CHAIN_ID as SafeChainId, safe, ctx }] : [])),
-      }),
+      safes: (acc) => this.recoverySafes(acc),
       reader: (chainId) => this.recoveryReader(chainId),
       scrub: (text) => this.trustedText(text),
       hold: (accountKey) => this.recoveryRetryHold(accountKey),
@@ -5720,6 +5726,17 @@ export class Operator {
       alone: false,
       nodes,
     })
+  }
+
+  /** otto/mamoru#642: a Safe of an account that can recover now, one for each network that the page would ask about in a recovery. */
+  pageSafes(): PageSafe[] {
+    const one = new Map<SafeChainId, PageSafe>()
+    for (const acc of Object.values(this.store.state.accounts)) {
+      if (!this.inScope(acc, 'guardian_recovery')) continue
+      const { own, elsewhere } = this.recoverySafes(acc)
+      for (const { chainId, safe } of this.everySafe ? [...own, ...elsewhere] : own.slice(0, 1)) if (!one.has(chainId)) one.set(chainId, { chainId, safe })
+    }
+    return [...one.values()]
   }
 
   /** One pass over the Safes on Ethereum (`tickRecoveryWatch`). Nothing where they are not watched from here. */

@@ -6,20 +6,17 @@ import { base, mainnet, monad } from 'viem/chains'
 import type { Address } from '@mamoru/domain'
 import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { PAGE_NODES } from '@mamoru/account/guardian/page-nodes'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH } from '@mamoru/account/passkey-owner'
 import { recoversAlone, type ModuleOfSafe, type RecoveryLeftOut, type RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
 import { BUILT_TEAM_SAFES, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
 import { address, registryFor, safeAbi } from '@mamoru/registry'
 
-const NODES: Record<SafeChainId, { chain: typeof base | typeof mainnet | typeof monad; urls: readonly [string, string, string] }> = {
-  8453: { chain: base, urls: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com', 'https://gateway.tenderly.co/public/base'] },
-  1: { chain: mainnet, urls: ['https://ethereum-rpc.publicnode.com', 'https://cloudflare-eth.com', 'https://gateway.tenderly.co/public/mainnet'] },
-  143: { chain: monad, urls: ['https://rpc.monad.xyz', 'https://monad-mainnet.drpc.org', 'https://gateway.tenderly.co/public/monad'] },
-}
+const CHAINS = { 8453: base, 1: mainnet, 143: monad } satisfies Record<SafeChainId, unknown>
 
 export type Node = Pick<PublicClient, 'getBlock' | 'getCode' | 'multicall' | 'readContract'>
 /** Asked again once: a person waits, and the file can be tried again. */
-export const nodesOf = (chainId: SafeChainId): Node[] => NODES[chainId].urls.map((u) => createPublicClient({ chain: NODES[chainId].chain, transport: http(u, { timeout: 10_000, retryCount: 1 }) }) as unknown as PublicClient)
+export const nodesOf = (chainId: SafeChainId): Node[] => PAGE_NODES[chainId].map((u) => createPublicClient({ chain: CHAINS[chainId], transport: http(u, { timeout: 10_000, retryCount: 1 }) }) as unknown as PublicClient)
 
 /** How long the nodes of a network have to say one thing: a person waits, and one that never answers would be waited for without end. */
 export const SAY_MS = 20_000
