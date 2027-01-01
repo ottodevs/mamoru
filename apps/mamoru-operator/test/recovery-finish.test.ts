@@ -267,6 +267,49 @@ describe('who finalizes, and when (RC-30)', () => {
       }
   })
 
+  test('an owner cancels one and puts the new passkey there by hand before anybody looks: that Safe is not behind, the account is whole, and nobody is said to have finalized it', async () => {
+    for (const at of ['base', 'eth', 'monad'] as const) {
+      const { w } = await waiting()
+      const i = ['base', 'eth', 'monad'].indexOf(at)
+      w[at].cancel()
+      w[at].mine({ owners: [K3] })
+      const said = [...(await pass(w)), ...(await pass(w))].filter((l) => l.includes('recovery finalized on'))
+      expect([at, said]).toEqual([at, [expect.stringContaining('(by no finalize of ours)')]])
+      waitIsOver(w)
+      for (let n = 0; n < 6; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+      expect([at, w.slots(), progress(w).state, lines(w), locks(w)]).toEqual([at, ['bound', 'bound', 'bound'], 'bound', ['done', 'done', 'done'], [false, false, false]])
+      expect([w[at].n.owners, w.sent()[i]]).toEqual([[K3], 1])
+    }
+  })
+
+  test('one that got the new passkey by hand lands after the account ended, and a reorg takes what finalized it: that it waits again is heard, and it is asked of until it is done by a final block', async () => {
+    for (const again of [false, true]) {
+      const { w } = await waiting({}, (x) => void (x.monad.n.sends = 'lost'))
+      w.monad.mine({ owners: [K3] })
+      waitIsOver(w)
+      for (let n = 0; n < 4; n++) (after(NOT_THERE_AGAIN_MS), await goesFinal(w))
+      w.monad.mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: w.monad.n.now + 100n } })
+      for (let n = 0; n < 2; n++) (after(READY_AGAIN_MS), await goesFinal(w))
+      later(w, WEEK)
+      const under = w.monad.n.head
+      w.monad.finalize()
+      await pass(w, ['monad', 'base'])
+      const says = () => [progress(w).state, lines(w)[2], w.baseOp.acc.recoveryAttempt!.peers[0]!.stands!.final]
+      expect([again, ...says()]).toEqual([again, 'bound', 'done', undefined])
+      if (again) {
+        w.baseOp.acc = w.baseOp.state.accounts[w.baseOp.acc.accountKey] = JSON.parse(JSON.stringify(w.baseOp.acc))
+        delete (w.baseOp.op as unknown as { attemptsHeld?: unknown }).attemptsHeld
+      }
+      w.monad.reorg(under)
+      w.monad.settle()
+      for (let n = 0; n < 2; n++) await pass(w, ['monad', 'base'])
+      expect([again, ...says()]).toEqual([again, 'bound', 'waiting', undefined])
+      w.monad.finalize()
+      for (let n = 0; n < 2; n++) await goesFinal(w)
+      expect([again, ...says(), await askedIn(w, 3)]).toEqual([again, 'bound', 'done', true, []])
+    }
+  })
+
   test('one that got the new passkey by hand before its request landed does not hold the account: that request is let go, and followed for as long as it can land', async () => {
     for (const at of ['eth', 'monad'] as const)
       for (const left of [true, false]) {
@@ -1061,13 +1104,17 @@ describe('the ones that stay behind (RC-27, RC-31, RC-32)', () => {
     expect(await asked()).toEqual(['recovery-decide'])
     w.line.lost.clear()
     expect(await asked()).toEqual(['recovery-decide', 'recovery-stands'])
-    w.baseOp.acc.recoveryAttempt!.ended = 'an owner cancelled'
-    for (const [state, more] of [['waiting', ['recovery-stands']], ['done', []], ['cancelled', []], ['taken', []], ['left-behind', []]] as const) {
-      peer.stands = { ...peer.stands!, state }
-      expect([state, await asked()]).toEqual([state, [...more]] as never)
-    }
-    // Not ended, one that is done can still be undone by a reorg.
-    delete w.baseOp.acc.recoveryAttempt!.ended
+    // One that is done can still be undone by a reorg, until that is final, whatever became of the attempt.
+    const { final: _, ...stands } = peer.stands!
+    const a = w.baseOp.acc.recoveryAttempt!
+    for (const over of [{ ended: 'an owner cancelled' }, { decision: 'drop' as const }])
+      for (const [state, final, more] of [['waiting', false, ['recovery-stands']], ['done', false, ['recovery-stands']], ['done', true, []], ['cancelled', false, []], ['taken', false, []], ['left-behind', false, []]] as const) {
+        Object.assign(a, { ended: undefined, decision: 'send' }, over)
+        peer.stands = { ...stands, state, ...(final && { final }) }
+        expect([over, state, final, await asked()]).toEqual([over, state, final, [...more]] as never)
+      }
+    a.decision = 'send'
+    delete a.ended
     peer.stands = { ...peer.stands!, state: 'done' }
     expect(await asked()).toEqual(['recovery-stands'])
   })

@@ -39,9 +39,11 @@ So there are two ways out. A signer that the network has now cancels it: always 
    - its end is before the time of that block.
 
    If one is not so, it is another request, or it is over. Stop and tell ops.
-5. **Who will sign when it is finished?** Compare the signers of the request with those of the account on Base. From the moment it is finished until the next recovery ends, 7 days or more, the ones of the request sign there. At least one was taken out of Base. Ask the person why, for each:
+5. **Who will sign when it is finished?** Compare the signers of the request with those of the account on Base. From the moment it is finished until the next recovery ends, 7 days or more, the ones of the request sign there, and as many of them as it says are enough. Either one or more of them were taken out of Base, or none was and Base asks for more signatures now than the request (`getThreshold` of the account on Base). Ask the person why. For each one that was taken out:
    - **They still have it, or nobody does** (an old phone, a lost key): go on.
    - **Somebody else may have it**: do not finish it, and tell ops now. Whoever has that signer can finish it too, and take what is there. If the signers that the person has are enough by themselves (the number in the request), the way is to have them ready, finish it, and at once take everything out of that network with them. Ops decides that with the person, and it is not done without them.
+
+   With none taken out, all of them are signers of the account still, and fewer of them are enough there. If the number went up because one of them may be somebody else's, it is the second case. If not, go on.
 
 ## Finishing it
 
@@ -63,7 +65,7 @@ From any wallet with a little of the coin of that network, of ops or of the pers
 
 3. Read `getRecoveryRequest` and `getOwners` again with `--block finalized`: a few seconds on Monad, about 15 minutes on Ethereum. The request is empty, `(0, 0, 0, [])`, and the owners are those of the request.
 
-The operator sees it by itself and says so: `[alert] recovery on … was on hold (its home has other owners since) and somebody else finalized it`. That alert is expected here.
+The operator sees it by itself and says so: `[alert] recovery on … was on hold (its home has other owners since) and is done, by no finalize of ours`. That alert is expected here.
 
 ## After it
 

@@ -1251,12 +1251,14 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     let calls = 0
     peer.recoveryStands = async (...a) => (calls++, { ...((await recoveryStands.apply(peer, a)) as object), state: 'left-behind', kept: true })
     for (let i = 0; i < 4; i++) (later(w, MIN), await pass(w, ['base']))
-    for (calls = 1; calls; ) (later(w, MIN), (calls = 0), await pass(w, ['base']))
+    // Seldom, and so there is a pass that asks nobody.
+    const asked: number[] = []
+    for (let i = 0; i < 10; i++) (later(w, MIN), (calls = 0), await pass(w, ['base']), asked.push(calls))
+    expect([asked.includes(0), asked.some((n) => n > 0)]).toEqual([true, true])
     const { acc } = w.baseOp
     const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { wants(a: typeof acc): boolean } }).recoveryAttempts()
     expect([!!acc.recoveryAttempt!.ended, [acc, acc.recoveryElsewhere?.[1]].map((at) => at?.guardianRecovery?.kept), attempts.wants(acc)]).toEqual([true, [undefined, undefined], true])
-    // It is in every pass from there on, with nobody asked until its time comes, and another start does not wait for it.
-    expect(calls).toBe(0)
+    // It is in every pass from there on, and another start does not wait for it.
     // What waits on a module is another thing: it keeps any start out, until it is cancelled.
     for (const net of ['base', 'monad'] as const) w[net].cancel(`0x${'c1'.repeat(32)}`, 1n)
     await goesFinal(w)

@@ -1939,13 +1939,13 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
 
   test('one that was cancelled, and that one provider shows again after a reorganisation (#642): told, unless two say that it does not wait; one that is over for good is not, nor another request', async () => {
     const cancelled: Said = { request: undefined, events: [event('RecoveryCanceled', 77, { wallet: SAFE2 })], final: 60n }
-    const on = async (others: [Said, Said], own: Said = {}, final = 60n): Promise<unknown[]> => {
-      const w = among([real, real, real])
+    const on = async (others: [Said, Said, Said?], own: Said = {}, final = 60n): Promise<unknown[]> => {
+      const w = among([real, real, real, ...(others[2] ? [real] : [])])
       await w.pass()
-      for (const i of [0, 1, 2]) w.says(i, { ...cancelled, final })
+      for (const i of w.there.keys()) w.says(i, { ...cancelled, final })
       for (const m of [5, 6]) await w.pass(at(m))
       expect([w.entry().status, w.entry().final ?? false]).toEqual(['cancelled', final > 60n])
-      for (const [k, i] of [0, 2].entries()) w.says(i, others[k]!)
+      for (const [k, i] of [0, 2, ...(others[2] ? [3] : [])].entries()) w.says(i, others[k]!)
       w.says(1, { ...real, fork: 'b', events: [], ...own })
       const told = [await w.pass(at(10)), await w.pass(at(15)), await w.pass(at(20))].flat()
       return [told.filter((l) => l.includes('waits again') || l.includes('new owners') || l.includes('for good')).length, w.view().requests.map((r) => r.status)]
@@ -1960,8 +1960,22 @@ describe('Operator.tickRecoveryWatchEthereum (#652)', () => {
     // Two that do not have its end nor that block, for they are behind, and have nothing that waits.
     const behind: Said = { request: undefined, events: [], final: 60n, head: block(70), ownBlocks: true }
     expect(await on([behind, behind])).toEqual(stays)
+    // The log says what decided, and not that those two had no answer: of that block they had none.
+    const w = among([real, real, real])
+    await w.pass()
+    for (const i of [0, 1, 2]) w.says(i, cancelled)
+    for (const m of [5, 6]) await w.pass(at(m))
+    for (const [i, says] of [behind, { ...real, fork: 'b', events: [] }, behind].entries()) w.says(i, says)
+    const log: string[] = []
+    for (const m of [10, 15, 20]) log.push(...(await logged(() => w.home.op.tickRecoveryWatchEthereum(() => at(m)))))
+    expect([log.filter((l) => l.includes('one provider says so, and two others say that it does not')).length > 0, log.filter((l) => l.includes('no answer') || l.includes('whether a recovery waits on'))]).toEqual([true, []])
     // With another nonce, or for others, it is another request: for two to say.
     for (const own of [{ moduleNonce: 2n }, { request: { executeAfter: DUE + 90n, newOwners: [NEW] } }] as Said[]) expect([own, await on([silent, silent], own)]).toEqual([own, stays])
+    // Two that are behind, and still have the block where it waited.
+    const old: Said = { ...real, events: [], head: block(70), now: at(4) }
+    expect(await on([old, silent], { ...old, fork: 'a' })).toEqual(stays)
+    expect(await on([silent, silent], { ...old, fork: 'a' })).toEqual(stays)
+    expect(await on([behind, behind, { ...old, ownBlocks: true }])).toEqual(stays)
     const later: Said = { down: true, head: block(90) }
     expect(await on([later, later], { fork: 'a', head: block(90) }, 80n)).toEqual(stays)
   })

@@ -53,7 +53,7 @@ describe('which Safes a recovery is about (RC-22)', () => {
   test('one that its operator knows with another home is left out with its reason, and the rest is recovered; with a home that is not known, or none said, it was not read', async () => {
     const w = world()
     const home = spyOn(w.monadOp.op as unknown as { designCHome(c: unknown): Address | null }, 'designCHome').mockReturnValue(other.address)
-    const out = { chainId: 143, safe: REMOTE, reason: 'another-home', hasMoney: true, moneyUnread: true }
+    const out = { chainId: 143, safe: REMOTE, reason: 'another-home', hasMoney: true }
     const said = await listed(w)
     expect([said.leftOut, recoveryTargetsOf(said, HOME)] as unknown[]).toEqual([[out], said])
     // And when it is a target all the same, that operator takes no request for it: the list and the start ask, and then what it is given is looked at.
@@ -76,16 +76,16 @@ describe('which Safes a recovery is about (RC-22)', () => {
     w.eth.n.guardians = []
     w.monad.n.factory = false
     w.monad.n.money = 1n
-    expect((await list(w)).leftOut).toEqual([{ chainId: 1, safe: HOME, reason: 'no-file', hasMoney: false }, { chainId: 143, safe: REMOTE, reason: 'no-passkey-signer', hasMoney: true }])
+    expect((await list(w)).leftOut).toEqual([{ chainId: 1, safe: HOME, reason: 'no-file', hasMoney: false }, { chainId: 143, safe: REMOTE, reason: 'no-passkey-signer', hasMoney: true, moneyRead: true }])
     w.eth.n.code = false
     expect((await list(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: false })
     // Nobody could say that it has none.
     w.eth.n.noBalance = true
-    expect((await listed(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: true, moneyUnread: true })
+    expect((await listed(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: true })
     // Another asset was read, and there is some of it.
     const real = w.eth.client.readContract.bind(w.eth.client)
     spyOn(w.eth.client, 'readContract').mockImplementation((async (a: { functionName: string }) => (a.functionName === 'balanceOf' ? 5n : real(a as never))) as never)
-    expect((await listed(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: true })
+    expect((await listed(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: true, moneyRead: true })
     // A V4 remote follows the owners of its home: it is not one of them, nor one left out (RC-35).
     const v4 = world({ monad: false })
     v4.baseOp.acc.oneAuth = { remote: { address: REMOTE } } as never
@@ -193,7 +193,7 @@ describe('which Safes a recovery is about (RC-22)', () => {
       // That one asks for a recovery there, and for another after it.
       w[net].n.request = { newOwners: [K3], executeAfter: 9n }
       w[net].n.money = 1n
-      expect([net, await leaves()]).toEqual([net, [{ ...out, hasMoney: true }]])
+      expect([net, await leaves()]).toEqual([net, [{ ...out, hasMoney: true, moneyRead: true }]])
       const said = await start(w, await asks(await list(w)))
       expect([net, said.progress.leftOut]).toEqual([net, [{ chainId: out.chainId, safe: out.safe }]] as never)
       await pass(w)
@@ -2054,9 +2054,9 @@ describe('ops', () => {
     const others = { ...target, reason: 'other-guardians' }
     const unread = { ...target, reason: 'unread' }
     const covers = { kind: 'target', chainId: 143, safe: REMOTE, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }
-    const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, moneyUnread: true }, { ...target, hasMoney: true, moneyUnread: 'yes' }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
+    const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, moneyRead: true }, { ...target, hasMoney: true, moneyRead: 'yes' }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
     for (const bad of bads) await expect(says(bad).recoverySafe(monadCtx, FILE, HOME)).rejects.toThrow('did not say')
-    for (const good of [target, { ...target, hasMoney: true, moneyUnread: true }, others, unread, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE, HOME)).toEqual(good as never)
+    for (const good of [target, { ...target, hasMoney: true, moneyRead: true }, others, unread, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE, HOME)).toEqual(good as never)
     // What it says of its request is shown to the person, and its date is compared with the others'.
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])

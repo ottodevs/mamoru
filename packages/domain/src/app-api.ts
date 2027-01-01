@@ -146,7 +146,7 @@ export const RECOVERY_START_REFUSALS: readonly string[] = [
 ]
 
 /** The same for POST /api/recovery/alone/start: the home is not recovered yet or has other owners since, or that Safe is not one that was left behind. */
-export const RECOVERY_ALONE_REFUSALS: readonly string[] = [...RECOVERY_START_REFUSALS, 'RECOVERY_HOME_FIRST', 'RECOVERY_NOT_BEHIND', 'RECOVERY_OWNERS_DIFFER']
+export const RECOVERY_ALONE_REFUSALS: readonly string[] = [...RECOVERY_START_REFUSALS, 'RECOVERY_HOME_FIRST', 'RECOVERY_NOT_BEHIND', 'RECOVERY_OTHER_HOME', 'RECOVERY_OWNERS_DIFFER']
 
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
 export type PasskeyFlagsView = { backupEligible: boolean; backedUp: boolean; transports: string[] }

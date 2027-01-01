@@ -10,7 +10,7 @@ import { carriers, hasLeft, insteadOf, takesPlace, GuardianRecoveryRelay, type R
 import type { OperatorConfig } from '../src/operator.ts'
 import type { AccountState } from '../src/state.ts'
 import { HOME_AGAIN_MOST_MS, ID_KEPT_MS, KEPT_RETRY_MOST_MS, KEPT_RETRY_MS, LOST_AGAIN_MS, NOT_THERE_AGAIN_MS, READY_AGAIN_MS, RECOVERY_DECISION_PATH, SIGNED_MOST, type RecoveryAttempts } from '../src/recovery-attempt.ts'
-import { CONFIRMING_MS } from '../src/recovery-progress.ts'
+import { CONFIRMING_MS, type EndedRecovery } from '../src/recovery-progress.ts'
 import { contractsAt, homeOwners } from '../src/recovery-ready.ts'
 import { RECOVERY_EVENTS } from '../src/recovery-watch.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
@@ -734,7 +734,7 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
         expect([why, recOf(w, at).held]).toEqual([why, why === 'closed' ? 'closed' : why ? 'home-changed' : undefined])
         w[at].mine({ request: null, owners: TWO.owners, needs: 1n })
         const said = [...(await pass(w)), ...(await pass(w))]
-        const [held, plain] = [said.filter((l) => l.includes('and somebody else finalized it')), said.filter((l) => l.includes('recovery finalized on'))]
+        const [held, plain] = [said.filter((l) => l.includes('and is done, by no finalize of ours')), said.filter((l) => l.includes('recovery finalized on'))]
         expect([why, held.length, plain.length]).toEqual(why ? [why, 1, 0] : [why, 0, 1])
         if (why) expect([held[0]!.includes(`was on hold (${why}) and`), held[0]!.endsWith(`: its owners are ${TWO.owners.map(shortAddress).join(',')}`)]).toEqual([true, true])
       }
@@ -831,6 +831,11 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     expect(asks.some((n) => n > 0) && asks.includes(0)).toBe(true)
     while (await askedOf(w)) after(KEPT_RETRY_MS)
     expect([w.baseOp.acc.guardianRecovery?.kept, attemptsOf(w.baseOp.op).wants(w.baseOp.acc)]).toEqual([undefined, true])
+    // While it does not answer it is asked as seldom: the times are those of one that says that it is open.
+    let calls = 0
+    monadsPeer(w).recoveryStands = async () => (calls++, Promise.reject(new Error('down')))
+    for (let i = 0; i < 40; i++) (after(KEPT_RETRY_MS), await pass(w, ['base']))
+    expect([calls > 0, calls < 6]).toEqual([true, true])
   })
 
   test('its operator says that it is over by a final block of the states that only one of those gives, and of no other', async () => {
@@ -848,13 +853,15 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     delete acc.guardianRecovery
     for (const state of ['bound', 'split'] as const) expect([state, ((acc.guardianRecoveryDone = { ...rec, state }), says())]).toEqual([state, ['done', true]])
     delete acc.guardianRecoveryDone
-    for (const [how, state] of [['cancelled', 'cancelled'], ['changed', 'taken']] as const) expect([how, ((acc.guardianRecoveryEnded = { ...rec, chainId: 143, how }), says())]).toEqual([how, [state, false]])
+    // Each way of ending that the type has: one more does not compile.
+    const ends: Record<EndedRecovery['how'], string> = { cancelled: 'cancelled', changed: 'taken' }
+    for (const [how, state] of Object.entries(ends) as [EndedRecovery['how'], string][]) expect([how, ((acc.guardianRecoveryEnded = { ...rec, chainId: 143, how }), says())]).toEqual([how, [state, false]] as never)
   })
 
   test('one that its operator knows with another home is not recovered alone, and nothing is signed for it', async () => {
     const { w } = await split('monad')
     spyOn(w.monadOp.op as unknown as { designCHome(c: unknown): Address | null }, 'designCHome').mockReturnValue(other.address as Address)
-    expect(await code(asked(w, 'monad'))).toBe('409 RECOVERY_TARGET_REFUSED')
+    expect(await code(asked(w, 'monad'))).toBe('409 RECOVERY_OTHER_HOME')
   })
 
   test('two were signed for its nonce and its operator holds nothing of them any more: what the chain shows is all there is', async () => {

@@ -646,12 +646,12 @@ export class GuardianRecoveryRelay {
   }
 
   /** Whether the Safe holds the network's own coin, a token, a vault's share or a position that Mamoru knows. One that is not read may, when no other says so. */
-  private async money(safe: Address): Promise<Pick<RecoveryLeftOut, 'hasMoney' | 'moneyUnread'>> {
+  private async money(safe: Address): Promise<Pick<RecoveryLeftOut, 'hasMoney' | 'moneyRead'>> {
     const { client, registry } = this.deps
     const holds = registry.entries.filter((e) => e.kind === 'token' || e.kind === 'vault' || e.name === 'NonfungiblePositionManager')
     const all = await Promise.allSettled([client.getBalance({ address: safe }), ...holds.map((e) => client.readContract({ address: e.address, abi: erc20Abi, functionName: 'balanceOf', args: [safe] }))])
-    if (all.some((r) => r.status === 'fulfilled' && r.value > 0n)) return { hasMoney: true }
-    return all.some((r) => r.status === 'rejected') ? { hasMoney: true, moneyUnread: true } : { hasMoney: false }
+    if (all.some((r) => r.status === 'fulfilled' && r.value > 0n)) return { hasMoney: true, moneyRead: true }
+    return { hasMoney: all.some((r) => r.status === 'rejected') }
   }
 
   /**

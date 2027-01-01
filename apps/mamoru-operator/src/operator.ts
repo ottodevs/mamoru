@@ -5342,8 +5342,8 @@ export class Operator {
           if (kind === 'cancelled') this.recoveryAttempts().cancelled(rec)
           this.store.save()
           const until = `the account stays locked until block ${block} is final`
-          if (kind === 'done' && rec.held && !step.txHash) logErr(`[alert] recovery on ${tag} chain ${rec.chainId} was on hold (${rec.held === 'closed' ? 'closed' : 'its home has other owners since'}) and somebody else finalized it; ${until}:`, `its owners are ${owners.map(shortAddress).join(',')}`)
-          else if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${shortAddress(rec.owner)} is the owner${step.txHash ? ` (tx ${shortAddress(step.txHash)})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
+          if (kind === 'done' && rec.held && !step.txHash) logErr(`[alert] recovery on ${tag} chain ${rec.chainId} was on hold (${rec.held === 'closed' ? 'closed' : 'its home has other owners since'}) and is done, by no finalize of ours; ${until}:`, `its owners are ${owners.map(shortAddress).join(',')}`)
+          else if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${shortAddress(rec.owner)} is the owner${step.txHash ? ` (tx ${shortAddress(step.txHash)})` : step.seen.tx ? ' (finalized by someone else)' : ' (by no finalize of ours)'}; ${until}, and the new passkey does not sign in before`)
           // `taken` was said by noteOthers, and the person sees it: nothing else moves until that block is final.
           else if (kind !== 'taken') console.log(`[guardian-recovery] ${tag} ${kind === 'cancelled' ? 'recovery cancelled on chain' : `no recovery waits and the owners are ${owners.map(shortAddress).join(',')}, the new passkey ${shortAddress(rec.owner)} among others`}: ${until}`)
           break
@@ -6058,6 +6058,9 @@ export class Operator {
     const nodes = net.nodes
     if (!nodes || read.kind !== 'safe' || !newToWatch(known, read)) return { read, byTwo: false }
     if (net.soleNode() || !block) return { read, byTwo: true }
+    const back = known.find((e) => backAgain(e, read))
+    // Of a block from before its end: two that are behind would say the same.
+    if (back && !afterEnd(back, block.time)) return { read: { kind: 'unread', error: 'a provider that is behind still shows a recovery that ended' }, byTwo: false }
     const [relay, safe, module, word] = [net.relay(), getAddress(acc.ctx.address) as Address, read.module, requestWord(read)]
     const about = `${acc.accountKey} ${module}`
     let why = ''
@@ -6068,8 +6071,9 @@ export class Operator {
           const there = await relay.read(safe, block.hash as Hex, module, client)
           if (there.kind !== 'unread') return there
           // It does not have that block. What it has now says that a request waits, and never that none does.
-          const late = await relay.read(safe, undefined, module, client)
-          if (late.kind === 'safe' && late.request) return late
+          const now = await client.getBlock()
+          const late = now.hash ? await relay.read(safe, now.hash, module, client) : there
+          if (late.kind === 'safe' && late.request && !known.some((e) => backAgain(e, late) && !afterEnd(e, Number(now.timestamp)))) return late
           throw new Error(there.error)
         },
         { ms: WATCH_ASK_MS, scrub: (text) => this.trustedText(text) },
@@ -6082,11 +6086,16 @@ export class Operator {
         this.tellOnce(net, `${about} believed`, `a provider says that a recovery waits on ${tag} chain ${net.chainId()} module ${shortAddress(module)}, and others with ${nodes.votes(yes)} votes say another thing: they are believed`, now)
         return { read: yes[0]!.answer, byTwo: true }
       }
-      const back = known.find((e) => backAgain(e, read, block.time))
-      if (back && !(await this.goneStill(net, nodes, back, block))) return { read, byTwo: false }
+      if (back) {
+        if (!(await this.goneStill(net, nodes, back, block))) return { read, byTwo: false }
+        // Not what each of them said the first time: that did not decide, and one that lacks that block had no answer then.
+        logErr(`[recovery-watch] ${tag}: that a recovery waits again on ${shortAddress(module)}:`, 'one provider says so, and two others say that it does not')
+      }
       // Who says what, for whoever looks: in lines of their own, for a long one is cut. Those with no name have one vote together.
-      for (const s of said) if (!s.answer) logErr(`[recovery-watch] ${tag}: ${s.operator}:`, s.why)
-      logErr(`[recovery-watch] ${tag}: whether a recovery waits on ${shortAddress(module)}:`, said.map((s) => `${s.operator}${nodes.named(s.operator) ? '' : ' (no name)'} ${!s.answer ? 'no answer' : requestWord(s.answer) === word ? 'yes' : 'no'}`).join(', '))
+      if (!back) {
+        for (const s of said) if (!s.answer) logErr(`[recovery-watch] ${tag}: ${s.operator}:`, s.why)
+        logErr(`[recovery-watch] ${tag}: whether a recovery waits on ${shortAddress(module)}:`, said.map((s) => `${s.operator}${nodes.named(s.operator) ? '' : ' (no name)'} ${!s.answer ? 'no answer' : requestWord(s.answer) === word ? 'yes' : 'no'}`).join(', '))
+      }
     } catch (e) {
       why = `: ${e instanceof Error ? e.message.split('\n')[0]! : String(e)}`
     }

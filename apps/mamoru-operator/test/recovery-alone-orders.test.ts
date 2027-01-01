@@ -127,7 +127,7 @@ const lineOf = (s: string) => new RegExp(`^${s.replace(/^\[([a-z-]+)\]/, '\\[$1\
 const SAID = [
   '[alert] recovery by the recovery file seen on chain for WHO CHAIN: new owner ',
   '[alert] recovery finalized on WHO CHAIN: the new passkey ',
-  '[alert] recovery on WHO CHAIN was on hold (.+) and somebody else finalized it; the account stays locked until ',
+  '[alert] recovery on WHO CHAIN was on hold (.+) and is done, by no finalize of ours; the account stays locked until ',
   '[alert] recovery of WHO CHAIN alone: (a request from before it landed first and is followed|the one that landed is not there any more, and the last one signed goes on)',
   '[alert] recovery of WHO CHAIN: final block \\d+ shows the owners it was to have, ',
   `[alert] recovery of WHO NET alone is not finalized: ${WHY}`,

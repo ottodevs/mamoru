@@ -17,7 +17,7 @@ const DAYS = 14
 /** One with nothing that Mamoru reads, and one with money. */
 const LEFT_OUT: LeftOutSafe[] = [
   { chainId: 1, network: 'Ethereum', safe: FIXTURE_ADDRESS as Address, reason: 'other-guardians', hasMoney: false },
-  { chainId: 143, network: 'Monad', safe: FIXTURE_ADDRESS as Address, reason: 'no-passkey-signer', hasMoney: true },
+  { chainId: 143, network: 'Monad', safe: FIXTURE_ADDRESS as Address, reason: 'no-passkey-signer', hasMoney: true, moneyRead: true },
 ]
 const failed = (code: string, message = code) => Object.assign(new Error(message), { code })
 

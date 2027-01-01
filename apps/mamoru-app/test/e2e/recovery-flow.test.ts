@@ -62,9 +62,9 @@ describe('what went wrong', () => {
     expect(recoveryProblem(differ, true, true)).toEqual({ at: 'passkey', help: true, text: `Mamoru and a network do not say the same of your account. ${rest} ${recoveryCopy.stillOut}` })
   })
   test('the way to support is there for each text that names it, and for no other', () => {
-    const codes = ['RECOVERY_NETWORKS_DIFFER', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_OWNERS_DIFFER', 'BUILD_MISMATCH', 'CHAIN_UNREADABLE', 'RECOVERY_LEFT_OUT', 'RECOVERY_ALREADY_OWNER', 'wrong-password', 'x']
+    const codes = ['RECOVERY_NETWORKS_DIFFER', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_OTHER_HOME', 'RECOVERY_OWNERS_DIFFER', 'BUILD_MISMATCH', 'CHAIN_UNREADABLE', 'RECOVERY_LEFT_OUT', 'RECOVERY_ALREADY_OWNER', 'wrong-password', 'x']
     for (const out of [false, true]) for (const code of codes) expect([code, out, recoveryProblem(coded(code), false, out).help === true]).toEqual([code, out, /contact support/i.test(recoveryProblem(coded(code), false, out).text)])
-    expect(codes.filter((code) => recoveryProblem(coded(code), false).help)).toEqual(codes.slice(0, 3))
+    expect(codes.filter((code) => recoveryProblem(coded(code), false).help)).toEqual(codes.slice(0, 4))
   })
   test('with a passkey made, it says that one is kept, never that none was made', () => {
     expect(recoveryProblem(coded('wrong-password'), true).text).toEndWith(recoveryCopy.kept)
@@ -72,7 +72,7 @@ describe('what went wrong', () => {
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
   })
   test('the message of an error is never shown: it may carry what it was given', () => {
-    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_NETWORKS_DIFFER']) {
+    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_OTHER_HOME', 'RECOVERY_NETWORKS_DIFFER']) {
       const { text } = recoveryProblem(coded(code, 'hunter2'), false)
       expect(text).not.toContain('hunter2')
       expect(text).not.toBe('The recovery could not be started. Try again.')
@@ -80,7 +80,7 @@ describe('what went wrong', () => {
     for (const e of [new Error('bad password hunter2'), coded('EIO', 'hunter2'), coded('RECOVERY_DECRYPT_FAILED', 'hunter2'), coded('PASSKEY_ODD', 'hunter2'), 'hunter2', null]) expect(recoveryProblem(e, false).text).toBe('The recovery could not be started. Try again.')
   })
   test('with an earlier request that can still arrive, no failure says that nothing was sent, and each says to keep the passkey', () => {
-    const codes = ['wrong-password', 'not-a-keystore', 'RECOVERY_NOT_OFFERED', 'RECOVERY_NOT_GUARDIAN', 'RECOVERY_LEFT_OUT', 'PASSKEY_CANCELLED', 'PASSKEY_UNSUPPORTED', 'PASSKEY_FAILED', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'OPERATOR_UNAVAILABLE', 'RECOVERY_EXPIRED', 'RECOVERY_CHALLENGE_EXPIRED', 'BUILD_MISMATCH', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNBOUND', 'RECOVERY_BUSY', 'CHAIN_UNREADABLE', 'RECOVERY_READ_UNAVAILABLE', 'ANYTHING_ELSE']
+    const codes = ['wrong-password', 'not-a-keystore', 'RECOVERY_NOT_OFFERED', 'RECOVERY_NOT_GUARDIAN', 'RECOVERY_LEFT_OUT', 'PASSKEY_CANCELLED', 'PASSKEY_UNSUPPORTED', 'PASSKEY_FAILED', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'OPERATOR_UNAVAILABLE', 'RECOVERY_EXPIRED', 'RECOVERY_CHALLENGE_EXPIRED', 'BUILD_MISMATCH', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_OTHER_HOME', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNBOUND', 'RECOVERY_BUSY', 'CHAIN_UNREADABLE', 'RECOVERY_READ_UNAVAILABLE', 'ANYTHING_ELSE']
     for (const code of codes) {
       const [first, retry] = [recoveryProblem(coded(code), true), recoveryProblem(coded(code), true, true)]
       expect([code, first.text.includes(recoveryCopy.stillOut), retry.at]).toEqual([code, false, first.at])
@@ -245,7 +245,9 @@ describe('the wait', () => {
     expect([mayHoldMoney(other), whyBehind(other)]).toEqual([true, 'It belongs with another account on Base.'])
   })
   test('the money on what stays behind: known where it was read, and "may" where it was not, or where the account is set up and reads as empty', () => {
-    const at = (network: string, reason: LeftOutWhy, hasMoney: boolean, unread = false) => ({ chainId: 1, network, safe: SAFE, reason, hasMoney, ...(unread && { moneyUnread: true as const }) })
+    const at = (network: string, reason: LeftOutWhy, hasMoney: boolean, unread = false) => ({ chainId: 1, network, safe: SAFE, reason, hasMoney, ...(hasMoney && !unread && { moneyRead: true as const }) })
+    // Of an operator of before, that says `hasMoney` also when it could not read it.
+    expect(moneyBehind([{ chainId: 1, network: 'Monad', safe: SAFE, reason: 'no-file', hasMoney: true }])).toBe('You may have money on Monad. This recovery does not reach it.')
     // Nobody checked that one, and Mamoru read nothing there.
     expect(moneyBehind([{ ...at('Nowhere', 'not-deployed', false), unread: true }])).toBe('You may have money on Nowhere. This recovery does not reach it.')
     // Nor what it read, when nobody could check what was said of that Safe.

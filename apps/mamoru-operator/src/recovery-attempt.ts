@@ -38,7 +38,8 @@ const WORDS: readonly AttemptWord[] = ['send', 'drop', 'end', 'free']
 
 /**
  * `module`, `recoveryNonce`: what the file signed for it. `at`: how it ended there, by a final block that this operator read of that network, with two
- * others: it is so for good, whatever the owners change after it. `byHand`: the account ended with the owners that somebody gave it there, and its
+ * others: it is so for good, whatever the owners change after it. `recovered` is that its nonce is spent and that Safe has the owners that were asked for:
+ * of one alone for its nonce nobody asks whether its finalize gave them, or an owner who cancelled it and put them there by hand. `byHand`: the account ended with the owners that somebody gave it there, and its
  * request had not landed: it goes no further from here, and is followed for as long as it can.
  */
 export type AttemptTarget = { chainId: SafeChainId; safe: string; waitSeconds: number; module: string; recoveryNonce: string; at?: 'recovered' | 'gone'; byHand?: true }
@@ -301,7 +302,7 @@ export class RecoveryAttempts {
     const all = [home, ...rest.map(may)]
     return {
       targets: all.flatMap((s) => (s.kind === 'target' ? [{ chainId: s.chainId, safe: s.safe, module: s.module, waitSeconds: s.waitSeconds, recoveryNonce: s.recoveryNonce }] : [])),
-      leftOut: all.flatMap((s) => (s.kind === 'left-out' ? [{ chainId: s.chainId, safe: s.safe, reason: s.reason, hasMoney: s.hasMoney, ...(s.moneyUnread && { moneyUnread: true as const }) }] : [])),
+      leftOut: all.flatMap((s) => (s.kind === 'left-out' ? [{ chainId: s.chainId, safe: s.safe, reason: s.reason, hasMoney: s.hasMoney, ...(s.moneyRead && { moneyRead: true as const }) }] : [])),
     }
   }
 
@@ -1125,6 +1126,7 @@ export class RecoveryAttempts {
     const s = await this.standing(acc, at, guardian)
     if (s.kind === 'unread' || (s.kind === 'left-out' && s.reason === 'unread')) return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${net} could not be read just now: nothing was sent, try again in a minute`)
     if (s.kind === 'left-out' && s.reason === 'other-guardians') return refuse(409, ...cannotStart('guardians', net))
+    if (s.kind === 'left-out' && s.reason === 'another-home') return refuse(409, 'RECOVERY_OTHER_HOME', `your account on ${net} belongs with another account on Base: nothing was sent`)
     if (s.kind === 'left-out') return refuse(409, s.reason === 'no-file' ? 'RECOVERY_NOT_GUARDIAN' : 'RECOVERY_TARGET_REFUSED', s.reason === 'no-file' ? `this recovery file is not on your account on ${net}: only its owners can change it` : `your account on ${net} cannot be recovered now`)
     if (s.kind === 'refused') return refuse(409, ...cannotStart(s.why, net))
     const { kind: _kind, ...target } = s
@@ -1277,7 +1279,7 @@ export class RecoveryAttempts {
     const at = { chainId: this.deps.chainId, safe: getAddress(acc.ctx.address) as Address }
     const home = this.deps.home(acc)
     if (!home) return { kind: 'unread', ...at }
-    if (!isAddressEqual(home, account)) return { kind: 'left-out', ...at, reason: 'another-home', hasMoney: true, moneyUnread: true }
+    if (!isAddressEqual(home, account)) return { kind: 'left-out', ...at, reason: 'another-home', hasMoney: true }
     return this.deps.relay(at.chainId)!.standing(at.safe, guardian)
   }
 
@@ -1435,12 +1437,14 @@ export class RecoveryAttempts {
   /**
    * The Safes whose operator can still say something new of them, also once the attempt ended or was dropped: whoever has the file can send what it
    * signed until that can land no more, and what waits there can be cancelled. Once the account is bound or split, only of one that has its owners by hand.
+   * One that is done is its last word only by a final block: until then a reorganisation can take that away, and it waits again.
    */
   private asks(acc: AccountState, a: RecoveryAttempt): AttemptPeer[] {
     if (!a.decision) return []
     const free = this.word(acc, a) === 'free'
-    const last: readonly PeerStands['state'][] = free || a.ended || a.decision === 'drop' ? [...OVER, 'done'] : OVER
-    return a.peers.filter((p) => p.told && (!free || p.byHand) && (!p.stands || !!p.stands.kept || !last.includes(p.stands.state)))
+    const ends = free || !!a.ended || a.decision === 'drop'
+    const isLast = (s: PeerStands) => OVER.includes(s.state) || (ends && s.state === 'done' && !!s.final)
+    return a.peers.filter((p) => p.told && (!free || p.byHand) && (!p.stands || !!p.stands.kept || !isLast(p.stands)))
   }
 
   /**
@@ -1523,11 +1527,10 @@ export class RecoveryAttempts {
       if (!ctx) continue
       const said = await this.deps.peer!.recoveryStands(ctx, id).catch((e: unknown) => (logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${netOf(p.chainId)} did not say how its request is:`, firstLine(e)), undefined))
       if (acc.recoveryAttempt !== a) return
-      // Nothing of it any more: ops released it there.
-      if (said === undefined) continue
-      p.stands = said ?? ('id' in p ? null : { chainId: p.chainId, safe: p.safe, state: 'left-behind', executeAfter: null, waitSeconds: p.waitSeconds })
+      // Null is nothing of it any more: ops released it there. With no answer it is as it was, and one that is asked seldom is still asked seldom.
+      if (said !== undefined) p.stands = said ?? ('id' in p ? null : { chainId: p.chainId, safe: p.safe, state: 'left-behind', executeAfter: null, waitSeconds: p.waitSeconds })
       const last = `${id} asked ${p.chainId}`
-      if (said?.kept || said?.state === 'open') this.notBefore.set(last, this.now() + this.longer(last) - KEPT_RETRY_MS)
+      if (p.stands?.kept || p.stands?.state === 'open') this.notBefore.set(last, this.now() + this.longer(last) - KEPT_RETRY_MS)
       else (this.notBefore.delete(last), this.unread.delete(last))
     }
     if (known() !== had) this.deps.save(acc)
