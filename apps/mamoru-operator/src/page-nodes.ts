@@ -19,9 +19,11 @@ export const PAGE_NODES_FIRST_MS = 2 * 60_000
 const ANSWER_MS = 10_000
 /** A node whose newest block is older than this does not show what was changed a moment ago. Ethereum has one each 12 seconds. */
 export const PAGE_NODE_OLD_MS = 10 * 60_000
+/** For all of them: each request has its own end, and one that did not take it would leave nobody watching from then on. */
+export const PAGE_NODES_PASS_MS = 60_000
 /** How far the clock of this machine can be behind the one of a network. */
 export const PAGE_NODE_AHEAD_MS = 60_000
-/** Of one answer, which has less than 12 KB: this process moves money, and what a node sends is read no further. */
+/** Of one answer, which has less than 12 KB: this process moves money, and what a node sends is read no further. Not packed either, for a few KB can be many MB once they are open. */
 export const PAGE_NODE_MOST_BYTES = 64 * 1024
 
 /** Of a node or of a network: in which of the last three passes it was bad, why the last time, and what ops was told of it and is still so. */
@@ -33,6 +35,7 @@ export class PageNodes {
   /** By the address of the node, or by the network. */
   private readonly seen = new Map<string, Seen>()
   private running: Promise<void> | null = null
+  private passes = 0
 
   constructor(
     /** The page that asks: a node that does not let it read the answer is of no use. */
@@ -50,14 +53,24 @@ export class PageNodes {
     setInterval(() => void this.read(), PAGE_NODES_READ_MS).unref?.()
   }
 
-  /** One pass, and never two at once. It never fails. */
+  /** One pass, and never two at once. It never fails, and it always ends. */
   read(): Promise<void> {
-    return (this.running ??= this.pass()
-      .catch((e) => logErr('[page-nodes] a pass did not end:', this.scrub(e instanceof Error ? e.message : String(e))))
-      .finally(() => void (this.running = null)))
+    return (this.running ??= this.once())
   }
 
-  private async pass(): Promise<void> {
+  private async once(): Promise<void> {
+    let late: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([this.pass(++this.passes), new Promise((_, no) => (late = setTimeout(() => no(new Error(`it took more than ${PAGE_NODES_PASS_MS / 1000} s`)), PAGE_NODES_PASS_MS)))])
+    } catch (e) {
+      logErr('[page-nodes] a pass did not end:', this.scrub(e instanceof Error ? e.message : String(e)))
+    } finally {
+      clearTimeout(late)
+      this.running = null
+    }
+  }
+
+  private async pass(n: number): Promise<void> {
     const on = this.networks()
     for (const chainId of [8453, 1, 143] as const) {
       if (on.includes(chainId)) continue
@@ -65,22 +78,26 @@ export class PageNodes {
       if (of.some((key) => this.seen.get(key)?.told)) this.alert(`recovery page, ${SAFE_NETWORKS[chainId]}: nobody can recover there now, so its nodes are not asked any more`)
       for (const key of of) this.seen.delete(key)
     }
-    await Promise.all(on.map((chainId) => this.network(chainId)))
+    await Promise.all(on.map((chainId) => this.network(chainId, n)))
   }
 
-  private async network(chainId: SafeChainId): Promise<void> {
+  private async network(chainId: SafeChainId, n: number): Promise<void> {
     const urls = PAGE_NODES[chainId]
-    const why = await Promise.all(urls.map((url) => this.ask(url, chainId)))
+    const said = await Promise.all(urls.map((url) => this.ask(url, chainId)))
+    const why = said.filter((w) => w !== undefined)
+    // Nobody can recover there since it was asked, so the next pass ends it; or that one runs already.
+    if (why.length < urls.length || !this.networks().includes(chainId) || n !== this.passes) return
     const hosts = urls.map((url) => new URL(url).host)
     const bad = hosts.filter((_, i) => why[i] !== null)
     const well = urls.length - bad.length
-    // What a person would see is of the network: two nodes that fail by turns leave one, and neither has to be down for long. A line of the log is cut at 160 characters.
+    // What a person would see is of the network: two nodes that fail by turns leave one, and neither has to be down for long. So only its line speaks of
+    // a start. A line of the log is cut at 160 characters.
     const net = this.turn(String(chainId), well < 2 ? 'less than two' : null)
     if (net === 'bad') this.alert(`recovery page: no recovery starts on ${SAFE_NETWORKS[chainId]}, ${well} of 3 nodes are well: not ${bad.join(', ')}`)
     if (net === 'well') this.alert(`recovery page: recoveries start on ${SAFE_NETWORKS[chainId]} again, ${well} of 3 nodes are well`)
     for (const [i, url] of urls.entries()) {
       const turn = this.turn(url, why[i]!)
-      if (turn) this.alert(`recovery page, ${SAFE_NETWORKS[chainId]}: ${hosts[i]} ${turn === 'well' ? 'is well again' : why[i]}: ${well} of 3 are well${well < 2 ? ', no recovery starts there' : ''}`)
+      if (turn) this.alert(`recovery page, ${SAFE_NETWORKS[chainId]}: ${hosts[i]} ${turn === 'well' ? 'is well again' : why[i]}: ${well} of 3 are well`)
     }
   }
 
@@ -97,13 +114,20 @@ export class PageNodes {
     return open ? 'bad' : close ? 'well' : null
   }
 
-  /** Why it is of no use to the page, or null. As a browser does: it asks first whether our page may, and then it asks. Nothing of what a node writes goes in the log. */
-  private async ask(url: string, chainId: SafeChainId): Promise<string | null> {
+  /**
+   * Why it is of no use to the page, or null. As a browser does: it asks first whether our page may, and then it asks. Nothing of what a node writes
+   * goes in the log. Undefined: it was not asked, for nobody can recover there any more.
+   */
+  private async ask(url: string, chainId: SafeChainId): Promise<string | null | undefined> {
     const late = AbortSignal.timeout(ANSWER_MS)
     const over = new AbortController()
     // To no other address than the one of the list, and what is not read of an answer is dropped at the end.
-    const send = (method: 'OPTIONS' | 'POST', headers: Record<string, string>, body?: string) =>
-      fetch(url, { method, redirect: 'error', signal: AbortSignal.any([late, over.signal]), headers: { origin: this.origin, ...headers }, ...(body ? { body } : {}) })
+    const send = async (method: 'OPTIONS' | 'POST', headers: Record<string, string>, body?: string) => {
+      const r = await fetch(url, { method, redirect: 'error', decompress: false, signal: AbortSignal.any([late, over.signal]), headers: { origin: this.origin, 'accept-encoding': 'identity', ...headers }, ...(body ? { body } : {}) })
+      // Of what is before the node, and one thing: which of them comes can change each time.
+      if ([502, 503, 504].includes(r.status)) throw new NoUse('answers 502, 503 or 504')
+      return r
+    }
     const lets = (r: Response) => [this.origin, '*'].includes(r.headers.get('access-control-allow-origin') ?? '')
     const post = async (method: 'eth_call' | 'eth_getCode', params: unknown[]): Promise<Hex> => {
       const r = await send('POST', { 'content-type': 'application/json' }, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }))
@@ -119,6 +143,7 @@ export class PageNodes {
       const may = await send('OPTIONS', { 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' })
       const headers = (may.headers.get('access-control-allow-headers') ?? '').toLowerCase().split(',').map((h) => h.trim())
       if (!may.ok || !lets(may) || !(headers.includes('content-type') || headers.includes('*'))) return `does not let our page ask (${may.status})`
+      if (!this.networks().includes(chainId)) return undefined
       const multicall = address('Multicall3', registryFor(chainId)!)
       const calls = callsOf(chainId)
       const time = { target: multicall, callData: encodeFunctionData({ abi: multicall3Abi, functionName: 'getCurrentBlockTimestamp' }) }

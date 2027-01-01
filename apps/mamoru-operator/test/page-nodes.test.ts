@@ -7,7 +7,7 @@ import { recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardi
 import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { PAGE_NODES } from '@mamoru/account/guardian/page-nodes'
 import { stopServers, world } from './recovery-operators.ts'
-import { PAGE_NODE_AHEAD_MS, PAGE_NODE_MOST_BYTES, PAGE_NODE_OLD_MS, PAGE_NODES_FIRST_MS, PAGE_NODES_READ_MS, PageNodes, pageNodesFor } from '../src/page-nodes.ts'
+import { PAGE_NODE_AHEAD_MS, PAGE_NODE_MOST_BYTES, PAGE_NODE_OLD_MS, PAGE_NODES_FIRST_MS, PAGE_NODES_PASS_MS, PAGE_NODES_READ_MS, PageNodes, pageNodesFor } from '../src/page-nodes.ts'
 
 const ORIGIN = 'https://beta.example'
 const A = getAddress(pad('0x5a7e02', { dir: 'right', size: 20 })) as Address
@@ -15,47 +15,54 @@ const NOW = 1_800_000_000_000
 const HOSTS = { 8453: ['mainnet.base.org', 'base-rpc.publicnode.com', 'gateway.tenderly.co'], 143: ['rpc2.monad.xyz', 'monad-mainnet.drpc.org', 'gateway.tenderly.co'] } as const
 
 /** What a node does: a fault, or the chain as it has it. `refuses`: it does not run that function. `real`: that server answers in its place. */
-type Does = { fault?: 'down' | 'html' | 'error' | 'closed' | 'no-header' | 'silent' | 500 | 429; old?: number; says?: Record<string, unknown>; refuses?: string; code?: Hex | null; short?: boolean; cors?: string; allows?: string; real?: URL }
-type Asked = { url: string; method: string; headers: Headers; redirect?: string; rpc?: string; params?: unknown[]; of?: [Address, string, readonly unknown[], boolean][] }
+type Does = { fault?: 'down' | 'html' | 'error' | 'closed' | 'no-header' | 'silent' | 500 | 502 | 503 | 504 | 429; before?: number; old?: number; says?: Record<string, unknown>; refuses?: string; code?: Hex | null; short?: boolean; cors?: string; allows?: string; real?: URL }
+type Asked = { url: string; method: string; headers: Headers; redirect?: string; decompress?: boolean; rpc?: string; params?: unknown[]; of?: [Address, string, readonly unknown[], boolean][] }
 const realFetch = globalThis.fetch
 const fetched = spyOn(globalThis, 'fetch')
 afterEach(() => void fetched.mockReset())
 afterAll(() => (fetched.mockRestore(), stopServers()))
 
-const abiOf = (functionName: string): Abi => [...safeAbi, ...socialRecoveryModuleAbi, ...multicall3Abi, ...parseAbi(['function getChainId() view returns (uint256)'])].filter((x) => 'name' in x && x.name === functionName) as Abi
-/** The nodes, by their address, and what is asked of each. One that is not named is well. */
-function nodes(does: Record<string, Does> = {}) {
+const ALL = [...safeAbi, ...socialRecoveryModuleAbi, ...multicall3Abi, ...parseAbi(['function getChainId() view returns (uint256)'])] as Abi
+/** What a node with that chain answers to one body, and what it was asked; null: an error. */
+function answered(url: string, d: Does, body: string): { result: Hex | null } & Pick<Asked, 'rpc' | 'params' | 'of'> {
+  const { method, params } = JSON.parse(body) as { method: string; params: [{ to: Address; data: Hex }, string] }
+  const asked = { rpc: method, params }
+  if (method === 'eth_getCode') return { ...asked, result: d.code === null ? null : (d.code ?? '0x60') }
+  const calls = (decodeFunctionData({ abi: multicall3Abi, data: params[0].data }).args as unknown as [{ target: Address; callData: Hex; allowFailure: boolean }[]])[0]
+  const chainId = Number(Object.entries(PAGE_NODES).find(([, urls]) => (urls as readonly string[]).includes(url))![0])
+  const of = calls.map(({ target, callData, allowFailure }): NonNullable<Asked['of']>[number] => {
+    const { functionName, args } = decodeFunctionData({ abi: ALL, data: callData })
+    return [target, functionName, args ?? [], allowFailure]
+  })
+  if (of.some(([, name, , fails]) => name === d.refuses && !fails)) return { ...asked, of, result: null }
+  const result = (d.short ? of.slice(0, -1) : of).map(([, functionName]) => {
+    const value = { getCurrentBlockTimestamp: BigInt(Math.floor((NOW - (d.old ?? 0)) / 1000)), getChainId: BigInt(chainId), getThreshold: 1n, isModuleEnabled: false, getGuardians: [], threshold: 0n, isGuardian: false, nonce: 0n, ...d.says }[functionName]
+    const abi = ALL.filter((x) => 'name' in x && x.name === functionName) as Abi
+    return functionName === d.refuses ? { success: false, returnData: '0x' as const } : { success: true, returnData: encodeFunctionResult({ abi, functionName, result: value }) }
+  })
+  return { ...asked, of, result: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result }) }
+}
+
+/** The nodes, by their address, and what is asked of each. One that is not named is well. `during`: what happens while one is asked. */
+function nodes(does: Record<string, Does> = {}, during: (call: Asked) => void | Promise<void> = () => {}) {
   const asked: Asked[] = []
-  fetched.mockImplementation((async (input: string, init: RequestInit) => {
+  fetched.mockImplementation((async (input: string, init: RequestInit & { decompress?: boolean }) => {
     const url = String(input)
     const d = does[url] ?? {}
-    const call: Asked = { url, method: init.method!, headers: new Headers(init.headers), redirect: init.redirect }
+    const call: Asked = { url, method: init.method!, headers: new Headers(init.headers), redirect: init.redirect, decompress: init.decompress }
     asked.push(call)
+    await during(call)
     if (d.real) return realFetch(d.real, init)
     if (d.fault === 'down') throw new TypeError('fetch failed: http://key:secret@node')
     if (d.fault === 'silent') return new Promise((_, no) => init.signal!.addEventListener('abort', () => no(init.signal!.reason)))
     const cors = { 'access-control-allow-origin': d.cors ?? '*' }
-    if (init.method === 'OPTIONS') return new Response(null, { status: d.fault === 'closed' ? 403 : 204, headers: { ...cors, 'access-control-allow-headers': d.allows ?? 'Accept, Content-Type' } })
+    if (init.method === 'OPTIONS') return new Response(null, { status: d.before ?? (d.fault === 'closed' ? 403 : 204), headers: { ...cors, 'access-control-allow-headers': d.allows ?? 'Accept, Content-Type' } })
     if (typeof d.fault === 'number') return new Response('a text of the node', { status: d.fault, headers: cors })
     if (d.fault === 'html') return new Response('<html>a text of the node', { headers: cors })
-    const error = () => Response.json({ error: { code: -32000, message: 'a text of the node' } }, { headers: cors })
-    if (d.fault === 'error') return error()
-    const { method, params } = JSON.parse(String(init.body)) as { method: string; params: [{ to: Address; data: Hex }, string] }
-    Object.assign(call, { rpc: method, params })
-    if (method === 'eth_getCode') return d.code === null ? error() : Response.json({ result: d.code ?? '0x60' }, { headers: cors })
-    const calls = (decodeFunctionData({ abi: multicall3Abi, data: params[0].data }).args as unknown as [{ target: Address; callData: Hex; allowFailure: boolean }[]])[0]
-    const all = [...safeAbi, ...socialRecoveryModuleAbi, ...multicall3Abi, ...parseAbi(['function getChainId() view returns (uint256)'])] as Abi
-    const chainId = Number(Object.entries(PAGE_NODES).find(([, urls]) => (urls as readonly string[]).includes(url))![0])
-    call.of = calls.map(({ target, callData, allowFailure }) => {
-      const { functionName, args } = decodeFunctionData({ abi: all, data: callData })
-      return [target, functionName, args ?? [], allowFailure]
-    })
-    if (call.of.some(([, name, , fails]) => name === d.refuses && !fails)) return error()
-    const result = (d.short ? call.of.slice(0, -1) : call.of).map(([, functionName]) => {
-      const value = { getCurrentBlockTimestamp: BigInt(Math.floor((NOW - (d.old ?? 0)) / 1000)), getChainId: BigInt(chainId), getThreshold: 1n, isModuleEnabled: false, getGuardians: [], threshold: 0n, isGuardian: false, nonce: 0n, ...d.says }[functionName]
-      return functionName === d.refuses ? { success: false, returnData: '0x' as const } : { success: true, returnData: encodeFunctionResult({ abi: abiOf(functionName), functionName, result: value }) }
-    })
-    return Response.json({ result: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result }) }, { headers: d.fault === 'no-header' ? {} : cors })
+    const { result, ...was } = answered(url, d, String(init.body))
+    Object.assign(call, was)
+    if (!result || d.fault === 'error') return Response.json({ error: { code: -32000, message: 'a text of the node' } }, { headers: cors })
+    return Response.json({ result }, { headers: d.fault === 'no-header' ? {} : cors })
   }) as never)
   return asked
 }
@@ -89,7 +96,7 @@ describe('the public nodes that the page asks (#642)', () => {
         expect([(its[1]!.params![0] as { to: Address }).to, its[1]!.params![1], its[2]!.params]).toEqual([multicall, 'latest', [multicall, 'latest']])
       }
     }
-    expect(asked.length).toBe(18)
+    expect([asked.length, new Set(asked.map((a) => `${a.headers.get('accept-encoding')} ${a.decompress} ${a.redirect}`))]).toEqual([18, new Set(['identity false error'])])
   })
 
   test('about Safe\'s own contract and no Safe of a person, all that the page asks of one on each module, and none of it may fail', async () => {
@@ -114,6 +121,8 @@ describe('the public nodes that the page asks (#642)', () => {
       [{ fault: 'error' }, 'answers with an error'],
       [{ fault: 500 }, 'answers 500'],
       [{ fault: 429 }, 'answers 429'],
+      [{ fault: 503 }, 'answers 502, 503 or 504'],
+      [{ before: 502 }, 'answers 502, 503 or 504'],
       [{ fault: 'closed' }, 'does not let our page ask (403)'],
       [{ cors: 'https://other.example' }, 'does not let our page ask (204)'],
       [{ allows: 'accept' }, 'does not let our page ask (204)'],
@@ -149,7 +158,7 @@ describe('the public nodes that the page asks (#642)', () => {
   test('the three of them wrong in the same way are three that are wrong', async () => {
     for (const does of [{ refuses: 'isGuardian' }, { refuses: 'getGuardians' }, { says: { getGuardians: [A], threshold: 1n } }] as Does[]) {
       const all = { [one]: does, [two]: does, [three]: does }
-      expect((await told(watch(), [all, all]))[1]!.map((t) => /: no recovery starts on Base, 0 of 3|: 0 of 3 are well, no recovery starts there$/.test(t))).toEqual([true, true, true, true])
+      expect((await told(watch(), [all, all]))[1]!.map((t) => /: no recovery starts on Base, 0 of 3|: 0 of 3 are well$/.test(t))).toEqual([true, true, true, true])
     }
   })
 
@@ -181,7 +190,7 @@ describe('the public nodes that the page asks (#642)', () => {
     // The first is down all the time, and the other two by turns: each pass has one that is well.
     const [b, c] = [{ [one]: down, [two]: down }, { [one]: down, [three]: down }]
     const [x, y, z] = HOSTS[8453]
-    const of = (text: string, well: number) => `recovery page, Base: ${text}: ${well} of 3 are well${well < 2 ? ', no recovery starts there' : ''}`
+    const of = (text: string, well: number) => `recovery page, Base: ${text}: ${well} of 3 are well`
     expect(await told(watch(), [b, c, b, c, { [one]: down }, b, { [one]: down }, { [one]: down }, {}])).toEqual([
       [],
       [`recovery page: no recovery starts on Base, 1 of 3 nodes are well: not ${x}, ${z}`, of(`${x} ${DOWN}`, 1)],
@@ -201,6 +210,8 @@ describe('the public nodes that the page asks (#642)', () => {
   test('another reason is told when it lasts, and not each time that it changes', async () => {
     const [d, e] = [{ [one]: down }, { [one]: { fault: 500 } }] as Record<string, Does>[]
     const line = (why: string) => [`recovery page, Base: ${HOSTS[8453][0]} ${why}: 2 of 3 are well`]
+    // What is before a node says now one and now another.
+    expect(await told(watch(), [502, 503, 504, 504, 502].map((fault) => ({ [one]: { fault } as Does })))).toEqual([[], line('answers 502, 503 or 504'), [], [], []])
     expect(await told(watch(), [d!, d!, e!, e!, e!, d!, e!, d!, d!])).toEqual([[], line(DOWN), [], line('answers 500'), [], [], [], [], line(DOWN)])
   })
 
@@ -227,6 +238,25 @@ describe('the public nodes that the page asks (#642)', () => {
     await w.pass()
     on = []
     expect(await w.pass()).toEqual([])
+    // Turned off while its nodes are asked whether the page may: nothing more goes out. And while they answer: that counts for nothing.
+    const at = async (last: number) => {
+      on = [8453]
+      const w = watch(() => on)
+      await told(w, [{ [one]: down }])
+      const asked = nodes({ [one]: { before: 403 } }, () => void (asked.length === last && (on = [])))
+      const first = await w.pass()
+      const posts = asked.filter((a) => a.method === 'POST').length
+      on = [8453]
+      return [first, posts, await told(w, [{}])]
+    }
+    expect([await at(3), await at(7)]).toEqual([[[], 0, [[]]], [[], 4, [[]]]])
+    // Off for an instant, so that one of the three was not asked: two are not a pass.
+    let off = false
+    const blink = watch(() => (off ? ((off = false), []) : [8453]))
+    for (let i = 0; i < 2; i++) {
+      const asked = nodes({}, () => void (asked.length === 1 && (off = true)))
+      expect([await blink.pass(), asked.filter((a) => a.method === 'POST').length]).toEqual([[], 4])
+    }
     // What was known of the network itself too: with its alert open when that ended, it is told again.
     on = [8453]
     const all = watch(() => on)
@@ -256,6 +286,27 @@ describe('the public nodes that the page asks (#642)', () => {
     expect(asked.length).toBe(18)
   })
 
+  test('one that does not end is over after a minute, with a line, and what it finds later counts for nothing', async () => {
+    const error = spyOn(console, 'error').mockImplementation(() => {})
+    const limits: number[] = []
+    const real = globalThis.setTimeout
+    const w = watch()
+    // A node whose request takes no end, also when it is told to.
+    let answers = () => {}
+    nodes({ [one]: down }, ({ url }) => (url === one ? new Promise<void>((r) => (answers = r)) : undefined))
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms: number) => (limits.push(ms), real(f, ms === PAGE_NODES_PASS_MS ? 20 : ms))) as never)
+    expect(await Promise.race([w.pass(), Bun.sleep(3000).then(() => 'still there')])).toEqual([])
+    timer.mockRestore()
+    const lines = error.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('[page-nodes]'))
+    error.mockRestore()
+    expect([lines, limits.includes(60_000)]).toEqual([['[page-nodes] a pass did not end: it took more than 60 s'], true])
+    nodes()
+    expect(await w.pass()).toEqual([])
+    answers()
+    await Bun.sleep(20)
+    expect(await told(w, [{ [one]: down }])).toEqual([[]])
+  })
+
   test('what is told is whole in the log, also the longest, and has nothing that a node wrote', async () => {
     const error = spyOn(console, 'error').mockImplementation(() => {})
     const all = [1, 8453, 143] as const
@@ -271,7 +322,7 @@ describe('the public nodes that the page asks (#642)', () => {
     const lines = error.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('[alert] recovery page'))
     error.mockRestore()
     expect(lines.length).toBe(3 * (3 + 9))
-    for (const l of lines) expect(l).toMatch(/^\[alert\] recovery page(: no recovery starts on \w+, 0 of 3 nodes are well: not \S+, \S+, \S+(\.co|\.org|\.com)|: recoveries start on \w+ again, 3 of 3 nodes are well|, \w+: \S+ (is well again: 3 of 3 are well|(is wrong about network, Safe, guardians, nonce, code|does not answer, or with something else): 0 of 3 are well, no recovery starts there))$/)
+    for (const l of lines) expect(l).toMatch(/^\[alert\] recovery page(: no recovery starts on \w+, 0 of 3 nodes are well: not \S+, \S+, \S+(\.co|\.org|\.com)|: recoveries start on \w+ again, 3 of 3 nodes are well|, \w+: \S+ (is well again: 3 of 3 are well|(is wrong about network, Safe, guardians, nonce, code|does not answer, or with something else): 0 of 3 are well))$/)
     expect(lines.join(' ')).not.toMatch(/text of the node|secret|redacted/i)
   })
 
@@ -298,7 +349,7 @@ describe('a node that is not honest (#642)', () => {
   /** A server that answers in the place of one node. `sent`: how much of an answer without end, and whether the reader left. */
   let path: string[] = []
   let sent = { bytes: 0, left: false }
-  let way: 'sends the question away' | 'sends the call away' | 'no end' | 'refuses without end' = 'no end'
+  let way: 'sends the question away' | 'sends the call away' | 'no end' | 'refuses without end' | 'packs when it may' | 'packs always' = 'no end'
   const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' }
   const endless = () =>
     new ReadableStream({
@@ -313,12 +364,18 @@ describe('a node that is not honest (#642)', () => {
     })
   const server = Bun.serve({
     port: 0,
-    fetch(req) {
+    async fetch(req) {
       const at = new URL(req.url).pathname
       path.push(`${req.method} ${at}`)
       const away = new Response(null, { status: 307, headers: { ...cors, location: '/other' } })
       if (at === '/other') return new Response(null, { status: 204, headers: cors })
       if (req.method === 'OPTIONS') return way === 'sends the question away' ? away : way === 'refuses without end' ? new Response(endless(), { status: 403, headers: cors }) : new Response(null, { status: 204, headers: cors })
+      if (way.startsWith('packs')) {
+        const text = JSON.stringify({ result: answered(one, {}, await req.text()).result })
+        if (way === 'packs when it may' && !/gzip/.test(req.headers.get('accept-encoding') ?? '')) return new Response(text, { headers: cors })
+        const body = Bun.gzipSync(text)
+        return new Response(body, { headers: { ...cors, 'content-encoding': 'gzip', 'content-length': String(body.length) } })
+      }
       return way === 'sends the call away' ? away : new Response(endless(), { headers: cors })
     },
   })
@@ -331,6 +388,13 @@ describe('a node that is not honest (#642)', () => {
       expect(await pass()).toEqual([`recovery page, Base: ${HOSTS[8453][0]} ${DOWN}: 2 of 3 are well`])
       expect([way, path.filter((p) => p.endsWith('/other'))]).toEqual([way, []])
     }
+  })
+
+  test('none is asked to pack its answer, and one that does it all the same is not opened: a few KB can be many MB', async () => {
+    way = 'packs when it may'
+    expect(await pass()).toEqual([])
+    way = 'packs always'
+    expect(await pass()).toEqual([`recovery page, Base: ${HOSTS[8453][0]} ${DOWN}: 2 of 3 are well`])
   })
 
   test('an answer is read to 64 KB and no further, and one that is not read at all is dropped', async () => {
