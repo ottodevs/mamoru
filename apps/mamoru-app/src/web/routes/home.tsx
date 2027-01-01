@@ -1,6 +1,6 @@
 import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useVsIdleShown, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
@@ -1509,7 +1509,7 @@ function CheckingPane({ accountKey, kind, onClose }: { accountKey: string; kind:
  * (flag off): today's screen, one Max, no path sent with the prepare. Null too for an account that holds bitcoin
  * (otto/mamoru#618): a withdrawal takes from both sides (spec 020 HB-14), and the savings path would take from one.
  */
-export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null }: { accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null }) {
+export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null, kept = null }: { /** otto/mamoru#682: the figures are of an earlier visit, and how old. Nothing is filled in from them or prepared until this visit's are in. */ kept?: { ago?: string; failed: boolean } | null; accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null }) {
   const flow = useOwnerAction(accountKey, 'transfer')
   const tiers = savings !== null
   // The path the last prepare was sent with: what the review checks the plan against.
@@ -1559,6 +1559,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
   }
   const submit = async (e: FormEvent) => {
     e.preventDefault()
+    if (kept) return
     await send(tiers ? (raw) => pickTier(raw, savings) : null)
   }
   // otto/mamoru#202: after SAVINGS_SHORT, only on the owner's tap: what is on screen now, on the everything path.
@@ -1637,7 +1638,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
               <input className="field pl-7" value={amount} onChange={(e) => edit(setAmount)(e.target.value)} inputMode="decimal" placeholder="0.00" autoComplete="off" />
             </label>
             {tiers ? null : (
-              <button type="button" className="chipbtn" onClick={() => setAmount(usdExactInput(s.maxWithdraw))}>
+              <button type="button" className="chipbtn" disabled={!!kept} onClick={() => setAmount(usdExactInput(s.maxWithdraw))}>
                 Max
               </button>
             )}
@@ -1645,7 +1646,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           {tiers ? (
             <div className={`grid gap-2 ${maxes.length > 1 ? 'sm:grid-cols-2' : ''}`} data-testid="withdraw-maxes">
               {maxes.map((m) => (
-                <button key={m.tier} type="button" className="chipbtn grid! h-auto! justify-items-start gap-[0.15rem] py-2! text-left" onClick={() => edit(setAmount)(usdExactInput(m.amount))} data-testid={`max-${m.tier}`}>
+                <button key={m.tier} type="button" disabled={!!kept} className="chipbtn grid! h-auto! justify-items-start gap-[0.15rem] py-2! text-left" onClick={() => edit(setAmount)(usdExactInput(m.amount))} data-testid={`max-${m.tier}`}>
                   <span>{m.label}</span>
                   <span className="font-mono text-[0.72rem] font-normal tracking-[0.03em] text-stone normal-case">{m.sub}</span>
                 </button>
@@ -1654,6 +1655,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           ) : (
             <p className="m-0 text-[0.85rem] text-stone">${usd((s.maxWithdraw / 10_000n) * 10_000n)} available</p>
           )}
+          {kept?.ago ? <p className="m-0 font-mono text-[0.8rem] text-stone">{kept.ago}</p> : null}
           {path ? (
             <p className="m-0 text-[0.85rem] text-stone" data-testid="withdraw-path" data-tier={path} aria-live="polite">
               {path === 'savings' ? tierCopy.pathSavings : tierCopy.pathEverything}
@@ -1672,7 +1674,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           <p className="m-0 min-h-[1.3rem] font-mono text-[0.8rem] text-stone" aria-live="polite">
             {dest.state === 'resolving' ? 'Looking up name' : dest.state === 'ok' && dest.name ? <span title={dest.address}>→ {shortHex(dest.address)}</span> : dest.state === 'invalid' && to.trim().length > 3 ? <span className="text-alert-ink">{dest.message}</span> : null}
           </p>
-          {invalid || error ? <p className="err">{invalid ?? error}</p> : null}
+          {invalid || error ? <p className="err">{invalid ?? error}</p> : kept?.failed ? <p className="err">{homeCopy.noReading}</p> : null}
           {short && !invalid ? (
             <div className="flex justify-start">
               <button type="button" className="chipbtn" onClick={() => void takeFromEverything()} disabled={flow.busy !== null} data-testid="take-from-everything">
@@ -1681,8 +1683,8 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
             </div>
           ) : null}
           <div className="mt-1 sheet-acts flex justify-end">
-            <button type="submit" className="cta" disabled={flow.busy !== null || dest.state === 'resolving'}>
-              {flow.busy === 'preparing' ? 'Preparing' : homeCopy.withdraw}
+            <button type="submit" className="cta" disabled={flow.busy !== null || dest.state === 'resolving' || !!kept}>
+              {flow.busy === 'preparing' || (kept && !kept.failed) ? 'Preparing' : homeCopy.withdraw}
             </button>
           </div>
           {asset === 'JPYC' ? <p className="m-0 text-[0.78rem] text-stone">* {JPYT_CAPTION}</p> : null}
@@ -2091,7 +2093,7 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
 }
 
 /** otto/mamoru#680: what Home says of an approval whose answer was lost: that it is being checked, or what came of that. */
-export function LostNote({ l, onRetry, onClose }: { l: LostSend; onRetry: (kind: 'transfer' | 'exit') => void; onClose: () => void }) {
+export function LostNote({ l, off = false, onRetry, onClose }: { l: LostSend; /** otto/mamoru#682: until this visit has read the account and its history. */ off?: boolean; onRetry: (kind: 'transfer' | 'exit') => void; onClose: () => void }) {
   const maskText = useMaskText()
   return (
     <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-over={isOver(l) ? l.state : undefined}>
@@ -2100,7 +2102,7 @@ export function LostNote({ l, onRetry, onClose }: { l: LostSend; onRetry: (kind:
         <span className="flex gap-2">
           {/* The rest are asked for in the band above, which is back by now. One that could not be checked is not offered again from here. */}
           {l.state === 'never' && (l.kind === 'transfer' || l.kind === 'exit') ? (
-            <button type="button" className="chipbtn" onClick={() => onRetry(l.kind as 'transfer' | 'exit')}>
+            <button type="button" className="chipbtn" disabled={off} onClick={() => onRetry(l.kind as 'transfer' | 'exit')}>
               {homeCopy.retry}
             </button>
           ) : null}
@@ -2134,11 +2136,16 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#519: the benchmarks are asked for only while the /ops flag vs_benchmarks covers the account (session).
   const session = useSession()
   const sessionData = session.data
-  // otto/mamoru#682: what was kept of the session names the account and its page; who is signed in, and who approves, comes with this visit's.
-  const sessionRead = !!sessionData && (session.isError || !fromKept('session', session.dataUpdatedAt))
+  // otto/mamoru#682: what was kept of the session names the account and paints its page; who is signed in, what this account can do
+  // and what it is asked come with this visit's own (`mine`), and a read that failed is none.
+  const sessionRead = !!sessionData && !fromKept('session', session.dataUpdatedAt)
+  const mine = sessionRead ? sessionData : undefined
   const vsIdle = useVsIdle(accountKey, sessionData?.vsBenchmarks === true)
-  const vsShown = useVsIdleShown({ ...vsIdle, kept: fromKept('vsIdle', vsIdle.dataUpdatedAt) })
+  const vsKept = fromKept('vsIdle', vsIdle.dataUpdatedAt)
+  const vsShown = useVsIdleShown({ ...vsIdle, kept: vsKept })
   const opList = ops.data?.ops ?? []
+  const opsKept = fromKept('ops', ops.dataUpdatedAt)
+  const opsPending = ops.isPending || (opsKept && !ops.isError)
   // An owner prepare that was never signed is not in flight; only armed or sent ops are. Keeps funding polling
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.
   // otto/mamoru#340: an arriving deposit is no op of the owner's: already in the balance, nothing to poll fast for.
@@ -2147,12 +2154,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // One that is being sent is not among them: its dialog, mounted below, is the one that says how it ends.
   const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !isOver(l))
   const inFlight = lost.some((l) => !isOver(l)) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
-  const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
+  // What was on its way in an earlier visit says nothing of now.
+  const pollFast = opsKept ? lost.some((l) => !isOver(l)) : inFlight
+  const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, pollFast)
   // otto/mamoru#682: painted from the last visit while this one's reads are on their way. The figures, the positions and the
   // history show it; nothing is offered or asked on it: that waits for `read`, this visit's own.
   const kept = fromKept('funding', funding.dataUpdatedAt)
-  const opsKept = fromKept('ops', ops.dataUpdatedAt)
-  const opsPending = ops.isPending || (opsKept && !ops.isError)
+  // The history was painted as the page opened: its lines stay while what the owner chose is read.
+  const [opsPainted] = useState(opsKept)
   useEffect(() => keptShown(), [])
   // otto/mamoru#595: once Home has its first figures, Stats is read in the background so its tab opens painted.
   usePrefetchStats(funding.data !== undefined && !kept)
@@ -2164,7 +2173,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const monadSleeve = (sessionData?.sleeves ?? []).find((x) => x.chainId === 143 && x.accountKey !== accountKey)
   // otto/mamoru#680: a page that was lost on the way, a reload and another tab go on looking for what was sent, in every account of
   // whoever is signed in, and say the same of it.
-  useLostSearch(sessionRead && sessionData.accountKey && !sessionData.readOnly ? [...new Set([sessionData.accountKey, accountKey, ...(sessionData.sleeves ?? []).map((x) => x.accountKey)])] : null, funding.dataUpdatedAt)
+  useLostSearch(mine?.accountKey && !mine.readOnly ? [...new Set([mine.accountKey, accountKey, ...(mine.sleeves ?? []).map((x) => x.accountKey)])] : null, funding.dataUpdatedAt)
   const said = useSaid()
   const monadLost = useLostSends(monadSleeve?.accountKey)
   const redone = lost.find((l) => overtaken(opList, l))?.id
@@ -2175,15 +2184,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const monadFunding = useFunding(monadSleeve?.accountKey, !!monadSleeve && funding.data !== undefined && !funding.data.money, 60_000)
   // otto/mamoru#493, behind the /ops flag account_security: the account's security level, read only while the flag covers
   // it (the session's account is the Base one). Off: nothing is read and no note shows.
-  const security = useAccountSecurity(sessionData?.accountSecurity === true ? sessionData.accountKey : undefined, sessionData?.passkeyBackup, sessionData?.address)
+  const security = useAccountSecurity(mine?.accountSecurity === true ? mine.accountKey : undefined, mine?.passkeyBackup, mine?.address)
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
-  const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
+  const recoveries = useRecoveryRequests(mine?.recoveryAlertBanner === true ? mine.accountKey : undefined)
   // What the owner cancelled from this page, by account, so a band that goes and comes back says only that. It stays to say what
   // to do next until they open Security, or another request waits on that Safe.
   const [recoveryOff, setRecoveryOff] = useState<Record<string, readonly CancelledRequest[]>>({})
   // otto/mamoru#617, behind the /ops flags strategies and account_security (the choice needs the account's security read):
   // what the owner chose, read only while both cover the account. The strategy is the Base account's.
-  const strategiesOn = sessionData?.strategies === true && sessionData.accountSecurity === true && sessionData.accountKey === accountKey
+  const strategiesOn = mine?.strategies === true && mine.accountSecurity === true && mine.accountKey === accountKey
   const strategy = useStrategy(accountKey, strategiesOn)
   const strategyView = strategiesOn ? strategy.data : undefined
   const choices = strategyView?.choices
@@ -2423,8 +2432,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const exampleFrame = useExampleFrame()
   const worth = !!cached && moneyTotal(cached, price) >= DUST_USDC
   useEffect(() => {
-    if (!exampleFrame && !kept && funding.data) keepAccount(qc, accountKey, worth ? lastLines : null)
-  }, [exampleFrame, kept, worth, funding.dataUpdatedAt, ops.dataUpdatedAt, vsIdle.dataUpdatedAt, session.dataUpdatedAt, qc, accountKey])
+    if (!exampleFrame && !kept && funding.data) keepAccount(qc, accountKey, worth ? (all) => lastLines(all, undefined, choices ? { choices } : {}) : null)
+  }, [exampleFrame, kept, worth, choices, funding.dataUpdatedAt, ops.dataUpdatedAt, vsIdle.dataUpdatedAt, session.dataUpdatedAt, qc, accountKey])
 
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
@@ -2467,13 +2476,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#680: not while one of its steps is looked for. Its screen, when it is open, says it itself.
   const leaveAsk = !!read && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !isOver(l))
   // otto/mamoru#516: behind the /ops flag stopped_in_signature_band, a stopped account's restart is a signature in the band, not a frame note.
-  const stoppedInBand = canRestart && sessionData?.stoppedInBand === true
+  const stoppedInBand = canRestart && mine?.stoppedInBand === true
   const cases = read ? signCases({ approval: approvalAsk ? asked! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
   const signFirst = cases[0] ?? null
   // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
-  const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
-  const askedFor = sessionData?.accountKey ?? ''
-  const asks = recoveryBand(recoveryAsks, sessionData?.recoveryAlertBanner === true ? (recoveryOff[askedFor] ?? []) : [], recoveries.dataUpdatedAt)
+  const recoveryAsks = mine?.accountKey && mine.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
+  const askedFor = mine?.accountKey ?? ''
+  const asks = recoveryBand(recoveryAsks, mine?.recoveryAlertBanner === true ? (recoveryOff[askedFor] ?? []) : [], recoveries.dataUpdatedAt)
   const passed = toldBy(recoveryOff[askedFor] ?? [], asks.waiting)
   useEffect(() => {
     if (passed !== recoveryOff[askedFor] && passed.length) setRecoveryOff((all) => ({ ...all, [askedFor]: toldBy(all[askedFor] ?? [], asks.waiting) }))
@@ -2483,24 +2492,24 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choosable = !!strategyView && !past && canChoose(read)
   // otto/mamoru#634: neither is known before its own reads are in (or gave up).
   const fundsRead = !!read || liveDown
-  const strategyRead = !strategiesOn || (fundsRead && !strategy.isPending && !opsPending)
+  const strategyRead = sessionRead && (!strategiesOn || (fundsRead && !strategy.isPending && !opsPending))
   const notice = homeNotice({
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
     signature: cases.length > 0 || (fundsRead ? false : null),
-    strategies: strategyRead ? choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly : null,
-    recoveryOffered: recoveryOffered(sessionData),
+    strategies: strategyRead ? choosable && !empty && !strategyView.choice && !strategyView.keptPools && !mine?.readOnly : null,
+    recoveryOffered: recoveryOffered(mine),
     line: lostLines.length > 0,
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
     notice === 'recovery' ? (
       <RecoveryNotice
-        key={sessionData!.accountKey!}
+        key={mine!.accountKey!}
         requests={asks.waiting}
-        accountKey={sessionData!.accountKey!}
+        accountKey={mine!.accountKey!}
         off={asks.off}
-        cancelOn={sessionData!.readOnly ? null : ((sessionData!.address as Hex0x | undefined) ?? null)}
+        cancelOn={mine!.readOnly ? null : ((mine!.address as Hex0x | undefined) ?? null)}
         onCancelled={(request) => setRecoveryOff((all) => ({ ...all, [askedFor]: [...(all[askedFor] ?? []), { request, at: Date.now(), told: false }] }))}
         onSecurity={() => {
           setRecoveryOff((all) => ({ ...all, [askedFor]: (all[askedFor] ?? []).map((c) => ({ ...c, told: true })) }))
@@ -2533,15 +2542,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const leaveCard = read && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signs && signFirst === 'leave' ? signPos : null} /> : null
 
   const strategiesNotice = notice === 'strategies' && tab === 'portfolio' ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
-  const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} act={sessionData?.readOnly !== true} /> : null
+  const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} act={mine?.readOnly !== true} /> : null
   const strategyAt = choosable && !opsPending ? strategyNow(strategyView, read!, opList) : null
   // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
   const changing = !!strategyAt && strategyAt.state !== 'set'
   useEffect(() => {
     if (changing) void qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) })
   }, [changing, funding.dataUpdatedAt, qc, accountKey])
-  const strategyRow = strategyAt ? <StrategyRow {...strategyAt} {...(sessionData?.readOnly ? {} : { onChange: () => setStage('positions') })} /> : null
-  const stageOffered = strategiesNotice !== null || (strategyRow !== null && tab === 'positions' && !sessionData?.readOnly)
+  const strategyRow = strategyAt ? <StrategyRow {...strategyAt} {...(mine?.readOnly ? {} : { onChange: () => setStage('positions') })} /> : null
+  const stageOffered = strategiesNotice !== null || (strategyRow !== null && tab === 'positions' && !mine?.readOnly)
   useEffect(() => {
     // Its chunk is here before the tap.
     if (stageOffered) return whenIdle(() => void StrategyFlow.preload().catch(() => undefined))
@@ -2564,7 +2573,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       setSeenAt(at)
     }
   }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
-  const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
+  const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || lostSends.checking(accountKey, 'transfer') }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
@@ -2585,8 +2594,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // A failed owner operation still to approve again: the owner's last one of its kind (by the order they were sent, the
   // sequence in "own-<n>-…", never by when their state last changed), from the last 7 days. One note per kind.
   const lastOwn = new Map<string, OpView>()
-  // otto/mamoru#682: not from the last visit's history: what failed then may be done by now.
-  const opsNow = opsKept ? [] : opList
+  // otto/mamoru#682: not from the last visit's history, where what failed may be done by now, nor beside its account: a retry acts on both.
+  const opsNow = opsKept || kept ? [] : opList
   for (const o of opsNow) {
     const n = ownSeq(o.opId)
     if (n === null) continue
@@ -2611,7 +2620,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
-    ...lostLines.map((l) => note(`lost:${l.id}`, <LostNote l={l} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.close(l.id)} />, 'lost-note')),
+    ...lostLines.map((l) => note(`lost:${l.id}`, <LostNote l={l} off={kept || opsKept} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.close(l.id)} />, 'lost-note')),
     ...transfers.map((t) =>
       note(
         `t:${t.id}`,
@@ -2659,8 +2668,19 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const readActions = headActions({ tab, example, empty, noWithdraw })
   const look = useLastLook({ accountKey, tab, settled, live: !liveDown && !security.failed && !recoveries.isError && !strategy.isError, head: readActions, wrap })
   const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
-  // Over a quarter of an hour old, what was kept says so, in the line that is there anyway: nothing under it moves.
-  const keptAgo = kept && !past && Date.now() - funding.dataUpdatedAt > SAY_AGE_MS ? homeCopy.pastReading(agoText(new Date(funding.dataUpdatedAt).toISOString())) : undefined
+  // Over a quarter of an hour old, what was kept says so, in the line that is there anyway: nothing under it moves. The oldest of what this tab
+  // still shows: the reads come apart, and one of them may not come. Earnings that could not be read say their own age.
+  const ofKept = tab === 'stats' ? [] : tab === 'history' ? [opsKept && ops.dataUpdatedAt] : [kept && !!f && !past && funding.dataUpdatedAt, vsKept && !past && !!vsShown.view && !vsShown.oldSince && vsIdle.dataUpdatedAt, opsKept && !!plan && ops.dataUpdatedAt]
+  const keptAt = Math.min(...ofKept.map((at) => (at === false ? Number.POSITIVE_INFINITY : at)))
+  const [, minute] = useReducer((n: number) => n + 1, 0)
+  const aging = Number.isFinite(keptAt)
+  useEffect(() => {
+    if (!aging) return
+    const t = setInterval(minute, 60_000)
+    return () => clearInterval(t)
+  }, [aging])
+  const ageOf = (at: number) => (Date.now() - at > SAY_AGE_MS && Number.isFinite(at) ? homeCopy.pastReading(agoText(new Date(at).toISOString())) : undefined)
+  const keptAgo = ageOf(keptAt)
   const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} sub={keptAgo} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).
   const exampleNote = example ? (
@@ -2697,7 +2717,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     <main className={enters ? 'page home enter' : 'page home'} data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
-      <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
+      <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, pollFast, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
       {quiet ? null : exampleNote}
       {/* otto/mamoru#520: the visitor's example account: its one banner, with OPEN ACCOUNT, where a signature would be. */}
       {exampleFrame && tab !== 'stats' ? exampleFrame.banner : null}
@@ -2792,7 +2812,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           while it was away (#235's glow) survive a tab switch. */}
       {tab === 'history' && (example || historyNone) ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
       <div className="tab-history" hidden={tab !== 'history' || example || historyNone} data-testid="tab-history">
-        <History ops={opList} {...(choices ? { choices } : {})} onRetry={retry} loaded={ops.isSuccess && !opsKept && (!strategiesOn || !strategy.isPending)} pending={ops.isPending || (strategiesOn && strategy.isPending)} live={noPositions ? null : (plan?.id ?? null)} />
+        <History ops={opList} {...(choices ? { choices } : {})} {...(kept || opsKept ? {} : { onRetry: retry })} loaded={sessionRead && ops.isSuccess && !opsKept && (!strategiesOn || !strategy.isPending)} pending={ops.isPending || (strategiesOn && strategy.isPending && !opsPainted)} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
 
@@ -2810,6 +2830,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
                   void qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) })
                 }}
               />
+            ) : liveDown ? (
+              <p className="err m-0">{homeCopy.noReading}</p>
             ) : (
               // About as tall as what comes, so the sheet does not move when it does.
               <div className="h-[33rem] overflow-hidden">
@@ -2817,9 +2839,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
               </div>
             )}
           </Modal>
-          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} />
-          <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />
-          <StartDialog accountKey={accountKey} s={s} open={dialog === 'start'} onClose={() => setDialog(null)} />
+          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} kept={kept ? { ago: ageOf(funding.dataUpdatedAt), failed: liveDown } : null} />
+          {read ? (
+            <>
+              <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />
+              <StartDialog accountKey={accountKey} s={s} open={dialog === 'start'} onClose={() => setDialog(null)} />
+            </>
+          ) : null}
           {f.approval && asked && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || f.approval.paused || f.approval.expired || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
@@ -2831,9 +2857,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           ) : null}
         </>
       ) : null}
-      {stage && f && strategyView && !sessionData?.readOnly ? (
+      {stage && read && strategyView && !mine?.readOnly ? (
         <Suspense fallback={null}>
-          <StrategyFlow accountKey={accountKey} f={f} ops={ops.data ? opList : null} byPool={apy.data?.byPool} view={strategyView} from={stage} onClose={() => setStage(null)} />
+          <StrategyFlow accountKey={accountKey} f={read} ops={ops.data ? opList : null} byPool={apy.data?.byPool} view={strategyView} from={stage} onClose={() => setStage(null)} />
         </Suspense>
       ) : null}
     </main>

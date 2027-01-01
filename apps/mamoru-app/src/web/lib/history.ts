@@ -231,8 +231,8 @@ export function historyRows(ops: readonly OpView[], opts: { chainName?: string; 
 /** otto/mamoru#682: how many lines the browser keeps between two visits (lib/kept.ts). */
 export const KEPT_LINES = 20
 /** The operations behind the newest lines, with the steps that those lines are told from. */
-export function lastLines(ops: readonly OpView[], lines: number = KEPT_LINES): OpView[] {
-  const rows = historyRows(ops)
+export function lastLines(ops: readonly OpView[], lines: number = KEPT_LINES, opts: Parameters<typeof historyRows>[1] = {}): OpView[] {
+  const rows = historyRows(ops, opts)
   if (rows.length <= lines) return [...ops]
   const of = (r: HistoryRow) => (r.entry.type === 'op' ? [r.entry.op] : r.entry.type === 'move' ? r.entry.move.ops : r.entry.change.ops).map((o) => o.opId)
   const shown = new Set(rows.slice(0, lines).flatMap(of))

@@ -5,7 +5,7 @@ import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
-import { forgetKept, onKeptGone } from '../lib/kept.ts'
+import { forgetKept, onKeptGone, onKeptOver } from '../lib/kept.ts'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
 import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
@@ -57,18 +57,16 @@ function LockGate() {
       }),
     [qc],
   )
-  // otto/mamoru#682: signed out in another tab, or another account there: this one reads its session again too.
-  useEffect(
-    () =>
-      onKeptGone(
-        () => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey,
-        () => {
-          setResync(true)
-          void afterForeignLockChange(qc, 'unlocked').finally(() => setResync(false))
-        },
-      ),
-    [qc],
-  )
+  // otto/mamoru#682: signed out in another tab, or another account there: this one reads its session again too. So does a page
+  // whose kept session is over and was not read since.
+  useEffect(() => {
+    const again = () => {
+      setResync(true)
+      void afterForeignLockChange(qc, 'unlocked').finally(() => setResync(false))
+    }
+    const stops = [onKeptGone(() => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey, again), onKeptOver(qc, again)]
+    return () => stops.forEach((stop) => stop())
+  }, [qc])
   // A session read in error keeps the gate closed even with an earlier answer cached.
   const gate = lockGate(lock, session.isPending ? undefined : session.isError ? 'error' : (session.data ?? null))
   if (resync || gate === 'pending') return null

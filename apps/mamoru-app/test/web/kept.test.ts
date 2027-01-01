@@ -5,7 +5,8 @@ import { queryKeys, vsIdleShown, vsIdleOldSince } from '../../src/web/api/querie
 import { lockNow } from '../../src/web/components/settings-menu.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { historyRows, lastLines } from '../../src/web/lib/history.ts'
-import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, openKept, settleKept } from '../../src/web/lib/kept.ts'
+import { SESSION_REFRESH_AFTER_SECONDS, SESSION_TTL_SECONDS } from '../../src/api/auth/device-session.ts'
+import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, openKept, OPENING_KEY, SESSION_MS, settleKept } from '../../src/web/lib/kept.ts'
 import { LOCK_KEY } from '../../src/web/lib/lock.ts'
 import { historyBefore } from '../../src/web/lib/lost-answer.ts'
 import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
@@ -22,19 +23,17 @@ const fake = () => {
   const m = new Map<string, string>()
   return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, String(v)), removeItem: (k: string) => void m.delete(k), clear: () => m.clear(), key: () => null, length: 0 } as Storage
 }
-const real = { local: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'), session: Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage') }
-const put = (name: 'localStorage' | 'sessionStorage', value: Storage | undefined, was?: PropertyDescriptor) =>
-  value ? Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }) : was ? Object.defineProperty(globalThis, name, was) : Reflect.deleteProperty(globalThis, name)
+const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+const put = (value: Storage | undefined, was?: PropertyDescriptor) =>
+  value ? Object.defineProperty(globalThis, 'localStorage', { value, configurable: true, writable: true }) : was ? Object.defineProperty(globalThis, 'localStorage', was) : Reflect.deleteProperty(globalThis, 'localStorage')
 beforeEach(() => {
-  put('localStorage', fake())
-  put('sessionStorage', fake())
+  put(fake())
   // Nothing kept: this visit's reads are its own.
   openKept(new QueryClient())
 })
 afterEach(() => {
   forgetKept()
-  put('localStorage', undefined, real.local)
-  put('sessionStorage', undefined, real.session)
+  put(undefined, real)
 })
 
 const session = (over: Partial<SessionView> = {}): SessionView => ({ userId: 'u_5a7e', email: 'somebody@example.com', accountKey: KEY, address: SAFE, passkeyRef: 'ref-5a7e', strategies: true, sleeves: [{ accountKey: KEY, chainId: 8453, chain: 'Base', address: SAFE }], ...over })
@@ -82,9 +81,14 @@ describe('the next visit opens painted (#682)', () => {
     expect(fromKept('funding', 0)).toBe(false)
   })
 
-  test('it holds no address of the account, no email, no user id and no passkey', () => {
-    keepAccount(visited({ funding: funding({ remote: { chainId: 143, address: SAFE, ready: true } } as never), ops: [op(1, { to: null } as never)] }), KEY, lastLines)
+  test('it holds no address that money could go to, no email, no user id and no passkey', () => {
+    const paid = op(1, { from: SAFE, tier: 'all', vaultOut: [] })
+    keepAccount(visited({ funding: funding({ remote: { chainId: 143, address: SAFE, ready: true } } as never), ops: [paid] }), KEY, lastLines)
     for (const secret of ['5a7e5a7e', 'example.com', 'u_5a7e', 'ref-5a7e']) expect([secret, stored()!.includes(secret)]).toEqual([secret, false])
+    // The line reads the same, with whom it paid in its short form.
+    const back = next().qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(KEY))!.ops
+    expect(historyRows(back).map((r) => r.text)).toEqual(historyRows([paid]).map((r) => r.text))
+    expect(back[0]!.to as string).toBe('0x5a7e…5a7e')
   })
 
   test('a field that the session has tomorrow is not kept by itself', () => {
@@ -107,6 +111,14 @@ describe('the next visit opens painted (#682)', () => {
     expect(vsIdleOldSince({ ...q, kept: true }, now)).toBeNull()
     expect(vsIdleShown({ ...q, kept: true, isError: true }, now)).toBeNull()
   })
+})
+
+test('the lines are counted as the page shows them, with what the owner chose among them', () => {
+  const choices = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, strategy: 'vault' as const, policyId: null, approvedAt: new Date(T0 + i * 60_000).toISOString() }))
+  const all = ops(45)
+  const shown = historyRows(all, { choices }).slice(0, 20)
+  expect(historyRows(lastLines(all, undefined, { choices }), { choices }).slice(0, 20).map((r) => r.id)).toEqual(shown.map((r) => r.id))
+  expect(lastLines(all, undefined, { choices }).length).toBe(shown.filter((r) => r.entry.type === 'op').length)
 })
 
 describe('what is not kept', () => {
@@ -225,14 +237,55 @@ describe('when it goes', () => {
     expect(stored()).not.toBeNull()
   })
 
-  test('with an opening that broke before it reached the screen', () => {
+  test('a copy whose opening broke is not opened again, also after the app was closed; the next one is', () => {
     kept()
     expect(next().painted).toBe(true)
-    expect([next().painted, stored()]).toEqual([false, null])
-    kept()
-    expect(next().painted).toBe(true)
+    expect([next().painted, next().painted]).toEqual([false, false])
+    // That visit reaches the screen without it, and makes another.
     keptShown()
+    keepAccount(visited({ at: T0 + 90_000 }), KEY, lastLines)
+    expect(next(120_000).painted).toBe(true)
+    keptShown()
+    expect([localStorage.getItem(OPENING_KEY), next(150_000).painted]).toEqual([null, true])
+  })
+
+  test('another tab that opens without it does not say that the first one reached the screen', () => {
+    kept()
     expect(next().painted).toBe(true)
+    expect(next().painted).toBe(false)
+    keptShown()
+    expect(localStorage.getItem(OPENING_KEY)).toBe(String(T0))
+  })
+
+  test('with the end of the session, as the Worker sets it', () => {
+    expect(SESSION_MS).toBe((SESSION_TTL_SECONDS - SESSION_REFRESH_AFTER_SECONDS) * 1000)
+    kept()
+    const k = JSON.parse(stored()!)
+    expect(k.session.until).toBe(T0 + SESSION_MS)
+    localStorage.setItem(KEPT_KEY, JSON.stringify({ ...k, session: { ...k.session, until: T0 + 60_000 } }))
+    expect([next(60_000).painted, stored()]).toEqual([false, null])
+    // One that does not say when it ends opens nothing.
+    localStorage.setItem(KEPT_KEY, JSON.stringify({ ...k, session: { ...k.session, until: undefined } }))
+    expect(next().painted).toBe(false)
+  })
+
+  test('on a page that stays open, offline, past the end of it; not on one that read its session', async () => {
+    const over = async (read: boolean) => {
+      // Kept almost 7 days ago: it ends in 20 ms.
+      const at = Date.now() - KEEP_MS + 20
+      keepAccount(visited({ at }), KEY, lastLines)
+      const qc = new QueryClient()
+      expect(openKept(qc)).toBe(true)
+      keptShown()
+      if (read) qc.setQueryData(queryKeys.session, session())
+      let heard = 0
+      const stop = onKeptOver(qc, () => void heard++, 5)
+      await new Promise((r) => setTimeout(r, 60))
+      stop()
+      return [heard, stored() === null]
+    }
+    expect(await over(false)).toEqual([1, true])
+    expect(await over(true)).toEqual([0, false])
   })
 
   test('a copy that does not read, of another shape or of two accounts opens nothing', () => {
@@ -244,10 +297,20 @@ describe('when it goes', () => {
     }
   })
 
-  test('blocked storage changes nothing', () => {
-    put('localStorage', { ...fake(), getItem: () => { throw new Error('blocked') }, setItem: () => { throw new Error('blocked') }, removeItem: () => { throw new Error('blocked') } } as Storage)
-    expect(() => (kept(), forgetKept(), settleKept(null))).not.toThrow()
+  test('a storage that throws, whole or in part, never breaks the page before its first paint', () => {
+    const no = () => { throw new Error('blocked') }
+    kept()
+    const copy = stored()!
+    const has = { ...fake(), getItem: (k: string) => (k === KEPT_KEY ? copy : null) }
+    for (const broken of [{ ...fake(), getItem: no, setItem: no, removeItem: no }, { ...has, setItem: no }, { ...has, removeItem: no }, { ...has, setItem: no, removeItem: no }]) {
+      put(broken as Storage)
+      expect(() => (next(), keptShown(), kept(), forgetKept(), settleKept(null))).not.toThrow()
+    }
+    // Where an opening cannot be marked, one that breaks could not be told: it opens without the copy.
+    put({ ...has, setItem: no } as Storage)
     expect(next().painted).toBe(false)
+    Object.defineProperty(globalThis, 'localStorage', { get: no, configurable: true })
+    expect(() => (next(), keptShown(), kept(), forgetKept(), hasKept())).not.toThrow()
   })
 })
 

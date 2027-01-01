@@ -33,10 +33,9 @@ test('the balance, the positions and the history are there before any read is', 
   await expect(page.getByTestId('tab-skeleton')).toHaveCount(0)
   await expect(head(page)).toContainText('Your money with Mamoru')
   await expect(page.getByTestId('withdraw-button').locator('visible=true').first()).toBeEnabled()
-  const tab = (name: string) => page.getByRole('link', { name: new RegExp(`^${name}`) }).locator('visible=true').first()
-  await tab('History').click()
+  await tab(page, 'History').click()
   await expect(page.getByTestId('tab-history').locator('.hist-row').first()).toBeVisible({ timeout: 500 })
-  await tab('Positions').click()
+  await tab(page, 'Positions').click()
   await expect(page.getByTestId('tab-skeleton')).toHaveCount(0)
 })
 
@@ -46,6 +45,114 @@ test('over a quarter of an hour old, it says so until this visit knows', async (
   await expect(head(page)).toContainText('Last reading 3 h ago', { timeout: 5_000 })
   await expect(total(page)).toContainText('1,039.16')
   await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 12_000 })
+})
+
+// The reads come apart: each part is as old as its own, and waits for its own.
+const AGO = 3 * 3_600_000
+const OLD = 'Last reading 3 h ago'
+const tab = (page: Page, name: string) => page.getByRole('link', { name: new RegExp(`^${name}`) }).locator('visible=true').first()
+/** Yesterday's withdrawal that did not go through, among the lines that were kept. */
+const failedYesterday = (page: Page) =>
+  page.evaluate((k) => {
+    const v = JSON.parse(localStorage.getItem(k)!)
+    v.ops.data.ops.push({ opId: 'own-90-transfer', kind: 'transfer', state: 'failed', code: 'OWNER_TX_REVERTS', amountUsdc: '12000000', to: '0x5a7e…5a7e', updatedAt: new Date(Date.now() - 20 * 3_600_000).toISOString() })
+    localStorage.setItem(k, JSON.stringify(v))
+  }, KEPT)
+
+for (const how of ['late=ops:30000', 'down=ops'])
+  test(`the balance is in and the history is not (${how}): its tab says how old it is, and no line of it can be done again`, async ({ page }) => {
+    await visit(page, '/?dashboard=v7&history=v2&kept', AGO)
+    await failedYesterday(page)
+    await page.goto(`/?dashboard=v7&history=v2&kept&${how}`)
+    // Portfolio is of now.
+    await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 8_000 })
+    await expect(page.getByTestId('retry-note')).toHaveCount(0)
+    await tab(page, 'History').click()
+    await expect(head(page)).toContainText(OLD)
+    await expect(page.getByTestId('tab-history')).toContainText('Withdrawal needs another approval')
+    // Past a failed read and its second try.
+    await page.waitForTimeout(3_000)
+    await expect(head(page)).toContainText(OLD)
+    await expect(page.locator('.hist-retry')).toHaveCount(0)
+    await expect(page.getByTestId('retry-note')).toHaveCount(0)
+  })
+
+test('the history is in and the account is not: what did not go through waits for it', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&history=v2&kept', AGO)
+  await page.goto('/?dashboard=v7&history=v2&kept&late=funding:6000')
+  await tab(page, 'History').click()
+  await expect(head(page)).not.toContainText(OLD, { timeout: 4_000 })
+  await expect(page.locator('.hist-retry')).toHaveCount(0)
+  await tab(page, 'Portfolio').click()
+  await expect(head(page)).toContainText(OLD)
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 8_000 })
+})
+
+test('the earnings come last: the tabs that show them say how old they are until then', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept', AGO)
+  await page.goto('/?dashboard=v7&kept&vsidledelay=6000')
+  await expect(head(page)).toContainText(OLD, { timeout: 5_000 })
+  // The account was read by now: Add capital has its address.
+  await page.getByRole('button', { name: 'Add capital' }).locator('visible=true').first().click()
+  await expect(page.locator('dialog[open]').getByRole('button', { name: 'Copy address' })).toBeVisible({ timeout: 3_000 })
+  await page.keyboard.press('Escape')
+  await expect(head(page)).toContainText(OLD)
+  await tab(page, 'History').click()
+  await expect(head(page)).not.toContainText(OLD)
+  await tab(page, 'Portfolio').click()
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 10_000 })
+})
+
+test('Withdraw opens at once, and fills in and prepares nothing before the account is read', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept', AGO)
+  await page.goto('/?dashboard=v7&kept&late=funding:5000')
+  await page.getByTestId('withdraw-button').locator('visible=true').first().click()
+  const sheet = page.locator('dialog[open]')
+  await expect(sheet).toContainText(OLD)
+  await expect(sheet.getByRole('button', { name: /^max/i }).first()).toBeDisabled()
+  await expect(sheet.locator('button[type=submit]')).toBeDisabled()
+  await expect(sheet.locator('button[type=submit]')).toHaveText('Preparing')
+  // Nobody it paid before is suggested.
+  await expect(sheet.getByPlaceholder('0x… or name.eth')).toHaveValue('')
+  await sheet.getByPlaceholder('0.00').fill('10')
+  await sheet.getByPlaceholder('0.00').press('Enter')
+  await expect(page.getByTestId('review')).toHaveCount(0)
+  await expect(sheet.locator('button[type=submit]')).toHaveText('Withdraw', { timeout: 8_000 })
+  await expect(sheet).not.toContainText(OLD)
+  await expect(sheet.getByRole('button', { name: /^max/i }).first()).toBeEnabled()
+  await expect(sheet.getByPlaceholder('0.00')).toHaveValue('10')
+})
+
+test('the account cannot be read: an open sheet says so, and waits no more', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept')
+  for (const name of ['Add capital', 'Withdraw']) {
+    await page.goto('/?dashboard=v7&kept&late=funding:1500&down=funding')
+    await page.getByRole('button', { name, exact: true }).locator('visible=true').first().click()
+    const sheet = page.locator('dialog[open]')
+    await expect(sheet).toContainText('Could not load your balance.', { timeout: 10_000 })
+    await expect(sheet.getByTestId('tab-skeleton')).toHaveCount(0)
+    await expect(sheet).not.toContainText('Preparing')
+  }
+})
+
+test('the session cannot be read: what the account could do in the last visit is not offered', async ({ page }) => {
+  await visit(page, '/positions?dashboard=v7&strategies=kept&kept')
+  await expect(page.getByTestId('strategy-row').getByRole('button')).toBeVisible()
+  await page.goto('/positions?dashboard=v7&strategies=kept&kept&down=session')
+  await expect(head(page)).toContainText('Positions', { timeout: 5_000 })
+  await page.waitForTimeout(4_000)
+  await expect(page.getByTestId('tab-skeleton')).toHaveCount(0)
+  await expect(page.getByTestId('strategy-row')).toHaveCount(0)
+})
+
+test('a page that is not the account\'s leaves the next opening as it is', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept')
+  await page.goto('/how-it-works?kept')
+  await expect(page.getByRole('heading').first()).toBeVisible()
+  expect(await page.evaluate(() => localStorage.getItem('mamoru:kept-opening'))).toBeNull()
+  await page.goto(`/?dashboard=v7&kept${SLOW}`)
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  expect(await page.evaluate(() => localStorage.getItem('mamoru:kept-opening'))).toBeNull()
 })
 
 test('no signature is asked for on it', async ({ page }) => {

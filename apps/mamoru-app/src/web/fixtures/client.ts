@@ -226,6 +226,12 @@ const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new U
 // &slowreads=<ms> (dev only, otto/mamoru#682): the session, the account and its history answer that late. With ?kept the browser
 // keeps the account between two visits, as the app does, and the second one shows what it paints until they are in.
 const slowReadsMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('slowreads') ?? 0) || 0 : 0
+// &late=ops:20000,funding:500 gives one of them (session, funding, ops) its own; &down=ops,session: that one does not answer.
+const readParam = (name: string): string[] => (liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get(name) ?? '').split(',').filter(Boolean) : [])
+const lateBy = Object.fromEntries(readParam('late').map((x) => x.split(':') as [string, string]))
+const downReads = readParam('down')
+const read = <T>(name: 'session' | 'funding' | 'ops', value: () => T): Promise<T> =>
+  new Promise((done) => setTimeout(done, Number(lateBy[name] ?? slowReadsMs))).then(() => (downReads.includes(name) ? Promise.reject(new ApiRequestError(503, { error: 'Mamoru is not answering.', code: 'OPERATOR_UNAVAILABLE' })) : delay(value())))
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
 const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
@@ -719,7 +725,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 
 export const fixtureClient: ApiClient = {
   config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
-  session: () => later(liveState.owner ? sessionNow() : null, slowReadsMs),
+  session: () => read('session', () => (liveState.owner ? sessionNow() : null)),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
   apy: () =>
@@ -778,7 +784,7 @@ export const fixtureClient: ApiClient = {
       ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'Mamoru is not answering. Try again in a minute.', code: 'OPERATOR_UNAVAILABLE' })), 150))
       : operatorChain || operatorChainIdle
         ? delay(chainView())
-        : later(isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding), slowReadsMs),
+        : read('funding', () => (isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding))),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>
     delay({
@@ -835,7 +841,7 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => later({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) }, slowReadsMs),
+  ops: (k) => read('ops', () => ({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) })),
   ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
     delay(
