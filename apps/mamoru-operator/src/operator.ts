@@ -7962,13 +7962,7 @@ export class Operator {
     // the store's own record, so it can never schedule work against an object a mutating call will later replace.
     if (this.store.state.accounts[acc.accountKey] === acc) this.reconcileSoon(acc)
     const kept = collapseFailed(includeFailedEngine ? acc.ops : acc.ops.filter((o) => !(o.opId.startsWith('eng-') && o.state === 'failed')))
-    // otto/mamoru#215: a bridge row shows where its burn is now (burned on Base, minted on Monad), from the bridge journal.
-    const moving = acc.active ? this.strategyMoveOf(acc)?.id : undefined
-    const all: OpView[] = kept.map((o) => {
-      const b = o.bridge && this.cfg.bridgeMonad?.view((o as { userOpHash?: Hex }).userOpHash)
-      const op = b ? { ...o, bridge: b } : o
-      return op.choice && op.choice.id === moving ? { ...op, choice: { ...op.choice, running: true } } : op
-    })
+    const all = kept.map(this.shown(acc))
     // otto/mamoru#340: and every deposit found (watchDeposits), after the ops (the history orders by block and time):
     // the final ones, then those less than DEPOSIT_CONFIRM_SECONDS deep, as arriving.
     // Only to a client that asks (`deposits=1`): an app from before them would count an arriving one as an op in flight
@@ -7987,6 +7981,16 @@ export class Operator {
     if (i >= 0) return { ops: all.slice(i + 1) }
     const t = Date.parse(after)
     return { ops: Number.isNaN(t) ? [...all, ...deposits] : [...all, ...deposits].filter((o) => Date.parse(o.updatedAt) > t) }
+  }
+
+  /** An operation as its owner sees it. otto/mamoru#215: a bridge shows where its burn is now (burned on Base, minted on Monad), from the bridge journal. */
+  private shown(acc: AccountState): (o: OpView) => OpView {
+    const moving = acc.active ? this.strategyMoveOf(acc)?.id : undefined
+    return (o) => {
+      const b = o.bridge && this.cfg.bridgeMonad?.view((o as { userOpHash?: Hex }).userOpHash)
+      const op = b ? { ...o, bridge: b } : o
+      return op.choice && op.choice.id === moving ? { ...op, choice: { ...op.choice, running: true } } : op
+    }
   }
 
   // ---- owner side: prepare -------------------------------------------------
@@ -10470,8 +10474,9 @@ export class Operator {
 
   /** The operation that an approval of this account became: `record` and `arm` write it down before anything is sent. */
   approvalSent(ctx: AccountContext, id: string): ApprovalAnswer | null {
-    const op = this.account(ctx, { readOnly: true }).acc.ops.find((o) => o.prepareId === id)
-    return op ? { state: 'sent', prepareId: id, op: { ...op } } : null
+    const { acc } = this.account(ctx, { readOnly: true })
+    const op = acc.ops.find((o) => o.prepareId === id)
+    return op ? { state: 'sent', prepareId: id, op: collapseFailed([op]).map(this.shown(acc))[0]! } : null
   }
 
   /** What was prepared for this account under that id is not taken any more. */

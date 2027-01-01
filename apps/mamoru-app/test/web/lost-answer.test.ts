@@ -105,14 +105,12 @@ describe('an approval is sent once', () => {
     expect(seen).toEqual([{ id: ID, accountKey: K, kind: 'transfer', amountUsdc: '50000000', at: c.now(), state: 'asked' }])
   })
 
-  test('an answer is the answer, and a refusal is a refusal: nobody is asked, and nothing is kept', async () => {
+  test('an answer is the answer: nobody is asked, and nothing is kept', async () => {
     const c = clock()
     const a = account(c, () => HAND)
     const states: unknown[] = []
     expect(await approve(L, { c, a, sign: async () => (c.to(c.now() + 9_000), 'mine'), send: async (x) => (states.push(x, kept()[0]!.state, kept()[0]!.at === c.now(), locked.size), 'op') })).toBe('op')
     expect(states).toEqual(['mine', 'sent', true, 1])
-    const e = no(409, 'INSUFFICIENT_FUNDS')
-    expect(await caught(approve(L, { c, a, send: () => Promise.reject(e) }))).toBe(e)
     await turn()
     expect([a.asked.length, store.size, locked.size]).toEqual([0, 0, 0])
   })
@@ -135,9 +133,147 @@ describe('an approval is sent once', () => {
     expect([out, store.size]).toEqual([0, 0])
   })
 
-  test('only an unknown send is a lost answer', () => {
-    expect(L.answerLost(lost())).toBe(true)
-    for (const e of [new TypeError('Failed to fetch'), no(503, 'OPERATOR_UNAVAILABLE'), no(504, 'GUARDIAN_UNKNOWN'), null]) expect(L.answerLost(e)).toBe(false)
+  test('the page is closed or left with its prompt open: nothing is kept of it, and its passkey sends nothing', async () => {
+    const on = { window: new EventTarget(), document: Object.assign(new EventTarget(), { visibilityState: 'visible' }) }
+    Object.assign(globalThis, on)
+    try {
+      const c = clock()
+      const P = await page()
+      let passkey: (v: string) => void = () => undefined
+      let out = 0
+      const waiting = caught(approve(P, { c, a: account(c, () => HAND), sign: () => new Promise((yes) => (passkey = yes)), send: async () => out++ }))
+      await turn()
+      on.window.dispatchEvent(new Event('pagehide'))
+      // At once: there may be no later.
+      expect(store.size).toBe(0)
+      passkey('late')
+      expect([(await waiting).message, out]).toEqual(['That approval was closed. Approve it again.', 0])
+      // One that left stays.
+      void approve(P, { c, a: account(c, () => HAND), send: () => new Promise(() => undefined) })
+      await until(() => kept()[0]?.state === 'sent')
+      on.window.dispatchEvent(new Event('pagehide'))
+      expect(kept()).toMatchObject([{ state: 'sent' }])
+    } finally {
+      for (const k of Object.keys(on)) delete (globalThis as Record<string, unknown>)[k]
+    }
+  })
+
+  test('asked for again in this page: the newer one goes on, and the one before it is closed', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    for (const id of [idAt(2), ID]) {
+      const signals: AbortSignal[] = []
+      const out: string[] = []
+      const first = caught(approve(L, { c, a, sign: (x) => (signals.push(x), new Promise(() => undefined)), send: async () => out.push('first') }))
+      await turn()
+      const second = approve(L, { c, a, more: { id }, send: async () => (out.push('second'), 'op') })
+      expect([(await first).message, await second, signals[0]!.aborted, out]).toEqual(['That approval was closed. Approve it again.', 'op', true, ['second']])
+      await turn()
+      expect([store.size, locked.size]).toEqual([0, 0])
+    }
+  })
+})
+
+describe('right before it leaves', () => {
+  /** What changed while the prompt was open, or while the connection was looked at. */
+  const CHANGED: [string, string, (qc: QueryClient) => unknown][] = [
+    ['another account is signed in', 'That approval was closed. Approve it again.', (qc) => qc.setQueryData(queryKeys.session, { accountKey: 'acct_b' })],
+    ['the session ended', 'That approval was closed. Approve it again.', (qc) => qc.setQueryData(queryKeys.session, null)],
+    ['it was put away by another tab', 'That approval was closed. Approve it again.', () => store.clear()],
+    ['another one of its kind is being approved', 'That approval was closed. Approve it again.', () => store.set(`mamoru:lost:${idAt(7)}`, JSON.stringify({ id: idAt(7), accountKey: K, kind: 'transfer', at: Date.now(), state: 'asked' }))],
+    ['another one of its kind left', 'Mamoru is checking your withdrawal.', () => store.set(`mamoru:lost:${idAt(7)}`, JSON.stringify({ id: idAt(7), accountKey: K, kind: 'transfer', at: Date.now(), state: 'sent' }))],
+  ]
+  for (const [what, says, happens] of CHANGED)
+    test(`${what}: nothing is sent`, async () => {
+      const c = clock()
+      const a = account(c, () => HAND)
+      let out = 0
+      const over = { c, a, send: async () => (out++, 'op') }
+      const signIn = () => a.qc.setQueryData(queryKeys.session, { accountKey: K })
+      signIn()
+      expect((await caught(approve(L, { ...over, sign: async () => (await turn(), happens(a.qc)) }))).message).toBe(says)
+      // The same when it happens later still, as the browser looks whether there is a connection.
+      store.clear()
+      signIn()
+      const onLine = Object.getOwnPropertyDescriptor(navigator, 'onLine')
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false })
+      ;(a.api as { config: unknown }).config = async () => happens(a.qc)
+      try {
+        expect((await caught(approve(L, over))).message).toBe(says)
+        store.clear()
+        signIn()
+        ;(a.api as { config: unknown }).config = async () => ({})
+        expect([out, await approve(L, over), out]).toEqual([0, 'op', 1])
+      } finally {
+        if (onLine) Object.defineProperty(navigator, 'onLine', onLine)
+        else delete (navigator as { onLine?: boolean }).onLine
+      }
+    })
+
+  test('with no connection nothing leaves, and it says so; any answer is a connection', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    const onLine = Object.getOwnPropertyDescriptor(navigator, 'onLine')
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false })
+    let out = 0
+    const with_ = (config: () => Promise<unknown>) => (((a.api as { config: unknown }).config = config), caught(approve(L, { c, a, send: async () => (out++, 'op') })))
+    try {
+      expect(await with_(() => Promise.reject(new TypeError('Failed to fetch')))).toMatchObject({ code: 'OFFLINE', message: 'You are offline. Try again when you are back.' })
+      expect([out, store.size]).toEqual([0, 0])
+      for (const config of [async () => ({}), () => Promise.reject(no(500)), () => Promise.reject(new SyntaxError('<html>'))]) expect(await with_(config)).toEqual({ answered: 'op' } as never)
+    } finally {
+      if (onLine) Object.defineProperty(navigator, 'onLine', onLine)
+      else delete (navigator as { onLine?: boolean }).onLine
+    }
+  })
+})
+
+describe('once it left, only the operator frees it', () => {
+  const ANSWERS: [string, unknown, string?][] = [
+    ['a refusal', no(409, 'INSUFFICIENT_FUNDS'), 'said INSUFFICIENT_FUNDS'],
+    ['a 503 with a code', no(503, 'OPERATOR_BUSY'), 'said OPERATOR_BUSY'],
+    ['a failure on the way', no(502, 'BRIDGE_FAILED'), 'said BRIDGE_FAILED'],
+    ['a 4xx of a proxy', no(408)],
+    ['Mamoru is down', no(503, 'OPERATOR_UNAVAILABLE')],
+    ['an error that it did not expect', no(500, 'OPERATOR_ERROR')],
+    ['a 200 of another approval', lost()],
+    ['a cut connection', new TypeError('Failed to fetch')],
+    ['a connection that hangs', new DOMException('The operation timed out.', 'TimeoutError')],
+  ]
+  for (const [what, e, words] of ANSWERS)
+    test(`${what}: it is asked about, and it waits until that is known`, async () => {
+      const c = clock()
+      const send = () => Promise.reject(e)
+      // It was sent after all.
+      const free: boolean[] = []
+      const a = account(c, (n) => (free.push(!L.lostSends.checking(K, 'transfer')), n < 9 ? HAND : sent()))
+      expect(await approve(L, { c, a, send })).toMatchObject({ opId: 'own-3-transfer' })
+      expect([a.asked.length, free.includes(true)]).toEqual([9, false])
+      // It never was: what its answer had said is what is told.
+      const line = 'Your withdrawal of 50.00 USDC was not sent.'
+      const over = (await caught(approve(L, { c, a: account(c, () => NEVER), send }))) as InstanceType<Lib['SearchOver']>
+      expect([over instanceof L.SearchOver, over.message, over.refusal]).toEqual([true, words ?? line, words ? e : undefined] as never)
+      // The screen that is open says why, and Home does not say it again.
+      expect(L.lostSends.get(K).map(L.lostLine)).toEqual(words ? [] : [line])
+      // One that is closed leaves it to Home.
+      const screen = new AbortController()
+      const late = (await caught(approve(L, { c, a: account(c, () => NEVER), send: () => (screen.abort(), send()), signal: screen.signal }))) as InstanceType<Lib['SearchOver']>
+      expect([late.message, late.refusal, L.lostSends.get(K).map(L.lostLine)]).toEqual([line, undefined, [line]])
+      // Nobody could say: neither do its words.
+      const c2 = clock()
+      expect((await caught(approve(L, { c: c2, a: account(c2, () => null), send }))).message).toBe('Mamoru could not check your withdrawal. Look at History before you approve it again.')
+    })
+
+  test('a refusal that is settled at once is told as one: nobody reads that it is being checked', async () => {
+    const e = no(409, 'INSUFFICIENT_FUNDS')
+    const slow = clock()
+    for (const [answers, told] of [[() => NEVER, 0], [() => new Promise((r) => setTimeout(() => r(NEVER), 30)), 1]] as const) {
+      let said = 0
+      const c = { ...slow, wait: () => new Promise<void>((r) => setTimeout(r, 10)) }
+      expect((await caught(approve(L, { c, a: account(slow, answers), send: () => Promise.reject(e), onLost: () => void said++ }))).message).toBe('said INSUFFICIENT_FUNDS')
+      expect(said).toBe(told)
+      L.lostSends.drop(ID)
+    }
   })
 })
 
@@ -224,13 +360,80 @@ describe('its answer is lost', () => {
       expect(a.asked.at(-2)! - t).toBeLessThan(3 * MIN)
     })
 
+  test('one answer that cannot be read does not end it: several in a row do', async () => {
+    const c = clock()
+    const a = account(c, (n) => (n > 60 && n % 3 ? null : n === 99 ? sent() : HAND))
+    expect(await approve(L, { c, a })).toMatchObject({ opId: 'own-3-transfer' })
+    // Nobody answering in between changes nothing.
+    const t = clock()
+    const b = account(t, (n) => (n < 60 ? HAND : n % 2 ? no(502) : null))
+    expect((await caught(approve(L, { c: t, a: b }))).message).toStartWith('Mamoru could not check')
+    expect(b.asked.length).toBe(64)
+  })
+
+  test('it was sent, and its history cannot be read for as long as that: it could not be checked', async () => {
+    const c = clock()
+    const a = account(c, () => sent())
+    ;(a.api as { ops: unknown }).ops = () => Promise.reject(no(500))
+    const t = c.now()
+    expect((await caught(approve(L, { c, a }))).message).toBe('Mamoru could not check your withdrawal. Look at History before you approve it again.')
+    expect(a.asked.at(-1)! - t).toBeGreaterThanOrEqual(3 * MIN)
+  })
+
+  test('it could not be checked: it is still asked about, now and then, and what comes of it takes the place of that', async () => {
+    for (const [says, state] of [[NEVER, 'never'], [sent(), undefined]] as const) {
+      const c = clock()
+      let known = false
+      const a = account(c, () => (known ? says : null))
+      await caught(approve(L, { c, a }))
+      const n = a.asked.length
+      // It holds nothing up, in this page or in the next one, which goes on with it.
+      expect([L.lostSends.open(K, 'transfer'), L.lostSends.get(K)[0]!.state]).toEqual([undefined, 'unchecked'])
+      await until(() => a.asked.length === n + 2)
+      expect(waits(a.asked).slice(-2)).toEqual([60, 60])
+      const b = account(c, () => null)
+      const next = await page()
+      next.goOnLooking(b.api, b.qc, [K], c)
+      await until(() => b.asked.length === 1)
+      known = true
+      await until(() => L.lostSends.get(K)[0]?.state === state)
+      if (!state) expect(a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops).toHaveLength(1)
+      L.lostSends.drop(ID)
+      const [asked, askedThere] = [a.asked.length, b.asked.length]
+      for (let i = 0; i < 20; i++) await turn()
+      expect([a.asked.length, b.asked.length - askedThere <= 1]).toEqual([asked, true])
+    }
+  })
+
+  test('it became another thing than what was approved: that is no answer', async () => {
+    for (const [kind, says] of [['transfer', sent(op('own-3-exit', 'exit'))], ['transfer', { state: 'sent', prepareId: ID, move: { kind: 'bridge-out', state: 'filled' } }], ['bridge', { state: 'sent', prepareId: ID, move: { kind: 'eth-convert', state: 'done' } }], ['bridge', sent()]] as const) {
+      const c = clock()
+      const a = account(c, () => says)
+      ;(a.api as { bridgeOutStatus: unknown }).bridgeOutStatus = async () => ({ enabled: true, route: null })
+      expect([kind, (await caught(approve(L, { c, a, more: { kind } }))).message]).toEqual([kind, expect.stringContaining('could not check')])
+      L.lostSends.drop(ID)
+    }
+  })
+
+  test('a move that failed stays failed, whatever a newer one is at', async () => {
+    const c = clock()
+    for (const [kind, as, status] of [['bridge', 'bridge-out', 'bridgeOutStatus'], ['convert', 'eth-convert', 'bridgeOutStatus'], ['sibling', 'ethereum-sibling', 'ethereumSiblingStatus']] as const) {
+      const newer = kind === 'sibling' ? { state: 'sending', offered: false } : { enabled: true, route: { state: 'sending' }, convert: { state: 'sending' } }
+      const a = account(c, () => ({ state: 'sent', prepareId: ID, move: { kind: as, state: 'failed' } }))
+      ;(a.api as unknown as Record<string, unknown>)[status] = async () => newer
+      expect(await approve(L, { c, a, more: { kind } })).toBe('failed')
+      // The notice shows what there is now.
+      expect(a.qc.getQueryData<unknown>(kind === 'sibling' ? queryKeys.ethereumSibling(K) : queryKeys.bridgeOut(K))).toEqual(newer)
+    }
+  })
+
   test('a move from Ethereum: what its notice shows is read again before the line goes', async () => {
     const c = clock()
     const view = { enabled: true, route: { state: 'deposited' } } as BridgeOutView
     const a = account(c, () => ({ state: 'sent', prepareId: ID, move: { kind: 'bridge-out', state: 'deposited' } }))
     let reads = 0
     ;(a.api as { bridgeOutStatus: unknown }).bridgeOutStatus = async () => (++reads === 1 ? Promise.reject(new TypeError('down')) : (expect(L.lostSends.checking(K, 'bridge')).toBe(true), view))
-    expect(await approve(L, { c, a, more: { kind: 'bridge', amountUsdc: undefined } })).toEqual(view)
+    expect(await approve(L, { c, a, more: { kind: 'bridge', amountUsdc: undefined } })).toBe('deposited')
     expect([reads, a.asked.length, a.qc.getQueryData<unknown>(queryKeys.bridgeOut(K)), store.size]).toEqual([2, 2, view, 0])
   })
 
@@ -246,22 +449,51 @@ describe('its answer is lost', () => {
 })
 
 describe('another tab', () => {
-  test('is at the same thing: no prompt opens, and it says where', async () => {
+  test('is at the same thing: the prompt is closed, nothing is sent, and it says where', async () => {
     const c = clock()
     const a = account(c, () => HAND)
     let close: (e: unknown) => void = () => undefined
     const first = caught(approve(L, { c, a, sign: () => new Promise((_, r) => (close = r)) }))
     const second = await page()
     tab = 'second'
-    let prompts = 0
-    const again = () => caught(approve(second, { c, a, more: { id: idAt(2) }, sign: async () => prompts++ }))
-    expect((await again()).message).toBe('Finish it in the other tab.')
+    const out: string[] = []
+    const again = (sign: (s: AbortSignal) => Promise<unknown>) => caught(approve(second, { c, a, more: { id: idAt(2) }, sign, send: async () => (out.push('second'), 'op') }))
+    let signal: AbortSignal | undefined
+    expect((await again((x) => ((signal = x), new Promise(() => undefined)))).message).toBe('Finish it in the other tab.')
+    expect([signal!.aborted, kept().map((l) => l.id)]).toEqual([true, [ID]])
     // It asks for nothing that left, so nothing waits for it but the same thing.
     expect([second.lostSends.checking(K, 'transfer'), second.lostSends.open(K, 'renew')]).toEqual([false, undefined])
     close(new DOMException('closed', 'NotAllowedError'))
     await first
     await turn()
-    expect([prompts, await caught(approve(second, { c, a, more: { id: idAt(2) }, sign: async () => prompts++, send: async () => 'op' }))]).toEqual([0, { answered: 'op' }] as never)
+    expect([out.length, await again(async () => 'signed')]).toEqual([0, { answered: 'op' }] as never)
+  })
+
+  test('was at the same thing and is gone: it is approved here at once, and nothing is left of the other', async () => {
+    for (const has_ of [locks, undefined]) {
+      has(storage, has_)
+      const c = clock()
+      store.set(`mamoru:lost:${ID}`, JSON.stringify({ id: ID, accountKey: K, kind: 'transfer', at: c.now(), state: 'asked' }))
+      const P = await page()
+      expect(P.lostSends.open(K, 'transfer')).toBeUndefined()
+      expect(await approve(P, { c, a: account(c, () => HAND), more: { id: idAt(2) }, send: async () => (expect(kept().map((l) => l.id)).toEqual([idAt(2)]), 'op') })).toBe('op')
+      expect(store.size).toBe(0)
+    }
+  })
+
+  test('has its prompt open for longer than any prompt: it is there as long as its lock is', async () => {
+    const c = clock()
+    void approve(L, { c, a: account(c, () => HAND), sign: () => new Promise(() => undefined) })
+    await turn()
+    const second = await page()
+    const a = account(c, () => NEVER)
+    const t = c.now()
+    second.goOnLooking(a.api, a.qc, [K], c)
+    await until(() => c.now() - t > 10 * MIN)
+    expect(kept()).toMatchObject([{ state: 'asked' }])
+    lose('first')
+    await until(() => store.size === 0)
+    expect(a.asked.length).toBe(0)
   })
 
   test('sent it, and nobody knows yet: no prompt opens, and it says what it waits for', async () => {
@@ -295,6 +527,8 @@ describe('another tab', () => {
     // The same when its passkey answered before the lock did.
     lose('first')
     locked.set(`mamoru:send:${K}:transfer`, { tab: 'first' })
+    expect((await caught(approve(second, over))).message).toBe('Finish it in the other tab.')
+    has(storage, { ...locks, request: async (...a: Parameters<typeof locks.request>) => (await turn(), locks.request(...a)) })
     expect((await caught(approve(second, over))).message).toBe('Finish it in the other tab.')
     expect([out, store.size]).toEqual([1, 0])
   })
@@ -415,18 +649,39 @@ describe('the page is lost on the way', () => {
     expect(store.size).toBe(0)
   })
 
-  test('something else in its place is nothing, and it goes', async () => {
+  test('something that this version does not know is nothing, and it is left alone', async () => {
     const good = { id: 'p', accountKey: K, kind: 'transfer', at: Date.now(), state: 'lost' }
     const a = account(clock(), () => HAND)
-    for (const bad of ['', '{', '{}', 'null', '[]', JSON.stringify({ ...good, kind: 'constructor' }), JSON.stringify({ ...good, state: 'sending' }), JSON.stringify({ ...good, amountUsdc: 'x' }), JSON.stringify({ ...good, accountKey: 7 }), JSON.stringify({ ...good, id: 'q' }), JSON.stringify({ ...good, overAt: 'x' })]) {
+    for (const bad of ['', '{', '{}', 'null', '[]', JSON.stringify({ ...good, kind: 'constructor' }), JSON.stringify({ ...good, kind: 'toString' }), JSON.stringify({ ...good, state: 'sending' }), JSON.stringify({ ...good, accountKey: 7 }), JSON.stringify({ ...good, id: 'q' })]) {
       store.set('mamoru:lost:p', bad)
       const P = await page()
       expect([bad, P.lostSends.get(K)]).toEqual([bad, []])
       P.goOnLooking(a.api, a.qc, [K])
-      expect([bad, store.size]).toEqual([bad, 0])
+      P.lostSends.forget()
+      expect([bad, store.get('mamoru:lost:p')]).toEqual([bad, bad])
     }
     store.set('mamoru:lost:p', JSON.stringify(good))
     expect((await page()).lostSends.get(K)).toHaveLength(1)
+  })
+
+  test('an amount or a time that cannot be takes nothing away from it: it waits, and it is asked about', async () => {
+    const now = Date.now()
+    const good = { id: 'p', accountKey: K, kind: 'transfer', at: now, state: 'sent', amountUsdc: '50000000' }
+    const read = async (more: object) => (store.set('mamoru:lost:p', JSON.stringify({ ...good, ...more })), (await page()).lostSends.get(K)[0]!)
+    for (const amountUsdc of ['x', '-1', '1.5', '', 5e7, null, {}]) expect([amountUsdc, await read({ amountUsdc })]).toEqual([amountUsdc, { id: 'p', accountKey: K, kind: 'transfer', at: now, state: 'sent' }] as never)
+    for (const at of ['x', null, -1, now + 60 * MIN, 1e300]) {
+      const l = await read({ at })
+      expect([at, l.amountUsdc, l.at >= now - 3 * MIN && l.at <= Date.now() - 3 * MIN]).toEqual([at, '50000000', true])
+    }
+    for (const overAt of ['x', null, -1, now + 60 * MIN]) expect([overAt, Math.abs((await read({ state: 'never', overAt })).overAt! - now) < MIN]).toEqual([overAt, true])
+    // A clock that was ahead does not make it wait.
+    const c = clock()
+    const a = account(c, () => NEVER)
+    await read({ at: now + 60 * MIN })
+    const P = await page()
+    P.goOnLooking(a.api, a.qc, [K], c)
+    await until(() => P.lostSends.get(K)[0]?.state === 'never')
+    expect(c.now() - now).toBeLessThan(MIN)
   })
 
   test('it is kept for seven days, also in a page that stays open', () => {
@@ -495,24 +750,33 @@ describe('whose it is', () => {
     const b = account(c, () => sent())
     L.goOnLooking(b.api, b.qc, [K], c)
     await until(() => store.size === 0)
-    // A refusal is an answer, whoever is signed in.
+    // A refusal too: the next sign-in asks.
     const next = caught(approve(L, { c, a, send }))
     await turn()
     L.lostSends.forget()
     fail(no(409, 'INSUFFICIENT_FUNDS'))
     expect(await next).toMatchObject({ code: 'INSUFFICIENT_FUNDS' })
-    expect(store.size).toBe(0)
+    expect(L.lostSends.get(K)).toMatchObject([{ state: 'lost' }])
+  })
+
+  test('the session had ended: what it says is the answer to this one, and the next one asks', async () => {
+    const c = clock()
+    const a = account(c, () => no(401, 'SIGNED_OUT'))
+    expect(await caught(approve(L, { c, a, send: () => Promise.reject(no(401, 'SIGNED_OUT')) }))).toMatchObject({ code: 'SIGNED_OUT' })
+    expect([a.asked.length, L.lostSends.get(K)]).toMatchObject([1, [{ state: 'lost' }]])
   })
 
   test('signed out with the prompt open: what the passkey answers after it is not sent', async () => {
     const c = clock()
     let answer: (v: string) => void = () => undefined
     let out = 0
-    const waiting = caught(approve(L, { c, a: account(c, () => HAND), sign: () => new Promise((r) => (answer = r)), send: async () => out++ }))
+    let signal: AbortSignal | undefined
+    const waiting = caught(approve(L, { c, a: account(c, () => HAND), sign: (x) => ((signal = x), new Promise((r) => (answer = r))), send: async () => out++ }))
     await turn()
     L.lostSends.forget()
+    expect([(await waiting).name, signal!.aborted]).toEqual(['AbortError', true])
     answer('late')
-    expect((await waiting).name).toBe('AbortError')
+    await turn()
     expect([out, store.size]).toEqual([0, 0])
   })
 
@@ -604,15 +868,15 @@ describe('a line that says what came of it', () => {
 
 test('the words: what is checked or what did not happen, and never how it works', () => {
   const kinds: LostSend['kind'][] = ['transfer', 'activate', 'exit', 'renew', 'strategy', 'sale', 'return', 'bridge', 'convert', 'sibling']
-  const all = (['asked', 'sent', 'lost', 'never', 'unchecked'] as const).flatMap((state) => kinds.map((kind) => [state, L.lostLine({ kind, state, amountUsdc: '50000000' })] as const))
+  const all = (['sent', 'lost', 'never', 'unchecked'] as const).flatMap((state) => kinds.map((kind) => [state, L.lostLine({ kind, state, amountUsdc: '50000000' })] as const))
   for (const [state, s] of all) {
-    expect(s).not.toMatch(/network|chain|confirmation|operator|transaction|try again|nothing/i)
+    expect(s).not.toMatch(/network|chain|confirmation|operator|transaction|try again|nothing|^It /i)
     // Only the one that is known says it.
     expect([state, /not sent|did not get/.test(s)]).toEqual([state, state === 'never'])
   }
   const of = (state: LostSend['state'], kind: LostSend['kind'], amountUsdc?: string) => L.lostLine({ state, kind, amountUsdc })
   expect([of('lost', 'activate'), of('never', 'activate'), of('unchecked', 'activate')]).toEqual(['Mamoru is checking that it started.', 'Mamoru did not get your approval to start.', 'Mamoru could not check that it started. Look at History before you approve it again.'])
-  expect([of('sent', 'sibling'), of('never', 'sibling'), of('unchecked', 'sibling')]).toEqual(['Mamoru is checking your last approval.', 'It was not sent.', 'Mamoru could not check your last approval. Look at your account before you approve it again.'])
+  expect([of('sent', 'sibling'), of('never', 'sibling'), of('unchecked', 'sibling')]).toEqual(['Mamoru is checking your last approval.', 'Your approval on Ethereum was not sent.', 'Mamoru could not check your last approval. Look at your account before you approve it again.'])
   const at = new Date(2027, 0, 1, 14, 5).getTime()
   expect([L.lostCopy.meta({ at, amountUsdc: '50000000' }), L.lostCopy.meta({ at })]).toEqual(['50.00 USDC · 14:05', '14:05'])
 })

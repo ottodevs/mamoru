@@ -8,7 +8,7 @@ import { verifyMetricsSignature, verifyOpsRequest } from '@mamoru/operator-auth'
 import { logErr } from './metrics.ts'
 import { scoped } from './rpc-scope.ts'
 import type { SnapshotLoop } from './snapshot.ts'
-import type { BridgeOut } from './bridge-out.ts'
+import type { BridgeOut, Moves } from './bridge-out.ts'
 import { Admission, authFraming, boundedText, DEFAULT_ADMISSION, type AdmissionLimits, type Bucket } from './admission.ts'
 import { approvalAsked, InHand } from './approvals.ts'
 import type { RpcMetrics } from './metrics.ts'
@@ -165,7 +165,7 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
 const STOP_BODY_BYTES = 4 * 1024
 const STOP_BODY_MS = 2_000
 
-export function startServer(op: Operator, opts: { secret: string; hostname: string; port: number; rpcMetrics: RpcMetrics; /** otto/mamoru#418 */ quota?: QuotaBook | null; /** otto/mamoru#419 */ rpcCache?: () => Record<string, ReadCacheStats | null>; /** otto/mamoru#500 */ chainTail?: () => unknown; gitSha: string; bootedAt: number; snapshot?: SnapshotLoop | null; /** Ethereum → Base moves (#133); routes answer 404 without it. */ bridgeOut?: BridgeOut | null; admission?: Partial<AdmissionLimits>; /** Tests only: the legacy cutoff (default LEGACY_HMAC_UNTIL). */ legacyHmacUntil?: number; /** otto/mamoru#449: Bun's idle timeout in seconds (default 120; 0 none). */ idleTimeoutSec?: number; /** otto/mamoru#523: a shadow operator: GET only. */ shadow?: boolean }): Server<undefined> {
+export function startServer(op: Operator, opts: { secret: string; hostname: string; port: number; rpcMetrics: RpcMetrics; /** otto/mamoru#418 */ quota?: QuotaBook | null; /** otto/mamoru#419 */ rpcCache?: () => Record<string, ReadCacheStats | null>; /** otto/mamoru#500 */ chainTail?: () => unknown; gitSha: string; bootedAt: number; snapshot?: SnapshotLoop | null; /** Ethereum → Base moves (#133); routes answer 404 without it. */ bridgeOut?: BridgeOut | null; /** otto/mamoru#680: without it, what it moved before (`keptMoves`). */ keptMoves?: Moves | null; admission?: Partial<AdmissionLimits>; /** Tests only: the legacy cutoff (default LEGACY_HMAC_UNTIL). */ legacyHmacUntil?: number; /** otto/mamoru#449: Bun's idle timeout in seconds (default 120; 0 none). */ idleTimeoutSec?: number; /** otto/mamoru#523: a shadow operator: GET only. */ shadow?: boolean }): Server<undefined> {
   const legacyUntil = opts.legacyHmacUntil ?? LEGACY_HMAC_UNTIL
   const admission = new Admission({ ...DEFAULT_ADMISSION, ...opts.admission })
   const hands = new InHand()
@@ -382,10 +382,12 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       const b = parse()
       return hands.during(ctx.accountKey, b?.prepareId, () => run(b))
     }
+    // A move has no id of its own to show: its answer says whose it is.
+    const moved = <T extends object>(run: (b: any) => Promise<T>): Promise<T & { prepareId: string }> => taken(async (b) => ({ ...(await run(b)), prepareId: b.prepareId as string }))
     try {
       switch (route) {
         case 'POST approval':
-          return json(200, approvalAsked(ctx, parse()?.prepareId, op, opts.bridgeOut ?? null, hands))
+          return json(200, approvalAsked(ctx, parse()?.prepareId, op, opts.bridgeOut ?? opts.keptMoves ?? null, hands))
         case 'GET funding':
           return json(200, await op.funding(ctx, url.searchParams.get('fresh') === '1'))
         case 'GET withdraw-assets':
@@ -452,18 +454,18 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST bridge-out/prepare':
           return json(200, await bridge().prepare(ctx))
         case 'POST bridge-out':
-          return json(200, await taken((b) => bridge().submit(ctx, b)))
+          return json(200, await moved((b) => bridge().submit(ctx, b)))
         case 'GET bridge-out':
           return json(200, await bridge().status(ctx))
         case 'POST eth-convert/prepare':
           return json(200, await bridge().prepareConvert(ctx))
         case 'POST eth-convert':
-          return json(200, await taken((b) => bridge().submitConvert(ctx, b)))
+          return json(200, await moved((b) => bridge().submitConvert(ctx, b)))
         // otto/mamoru#309 (b): the account's own Safe on Ethereum gets its V4 sibling session (one owner Safe tx there).
         case 'POST ethereum-sibling/prepare':
           return json(200, await bridge().prepareSibling(ctx))
         case 'POST ethereum-sibling':
-          return json(200, await taken((b) => bridge().submitSibling(ctx, b)))
+          return json(200, await moved((b) => bridge().submitSibling(ctx, b)))
         case 'GET ethereum-sibling':
           return json(200, bridge().siblingView(ctx.accountKey, ctx))
         // otto/mamoru#251: the Base operator asks the operator of the account's own Safe on this chain for its session

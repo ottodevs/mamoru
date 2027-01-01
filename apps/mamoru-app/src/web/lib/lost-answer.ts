@@ -1,23 +1,23 @@
-import { readApproval, type ApprovalAnswer, type OpView } from '@mamoru/domain'
+import { readApproval, type ApprovalAnswer, type ApprovedMove, type OpView, type SessionView } from '@mamoru/domain'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { useEffect, useLayoutEffect, useReducer, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useReducer, useState, useSyncExternalStore } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { onForeignLockChange } from './lock.ts'
 import { usd } from './money.ts'
 import { clockTime } from './time.ts'
 
-// otto/mamoru#680: one approval, from the tap to what came of it. When its answer is lost (api/client.ts `send`, or the Worker's
-// SEND_UNKNOWN), the operator is asked by the approval's own id: it was sent, it is being worked on, or it never was and never will be.
-// Until one of them is known nothing says that it was not sent, and nothing of its kind is approved again. This browser keeps it from
-// before the passkey is asked for, so a page that is lost on the way, a reload and a second tab know it too.
+// otto/mamoru#680: one approval, from the tap to what came of it. Once its signature left, its own operation is an answer, and anything
+// else (a refusal too) is not: the operator is asked by the approval's own id, and says that it was sent, that it is being worked on, or
+// that it never was and never will be. Until then nothing says that it was not sent, and nothing of its kind is approved again. This
+// browser keeps it from before the passkey is asked for, so a page that is lost on the way, a reload and a second tab know it too.
 
 /** What was approved, and what it is in the account's history. */
 export const ROW = { activate: 'activate', transfer: 'transfer', exit: 'exit', renew: 'renew', strategy: 'renew', sale: 'reduce', return: 'exit' } as const satisfies Record<string, OpView['kind']>
 type OpKind = keyof typeof ROW
 /** Those of Ethereum, which have no row in the history: their own status says it. */
-type MoveKind = 'bridge' | 'convert' | 'sibling'
-const MOVES: readonly string[] = ['bridge', 'convert', 'sibling'] satisfies MoveKind[]
+const MOVE = { bridge: 'bridge-out', convert: 'eth-convert', sibling: 'ethereum-sibling' } as const satisfies Record<string, ApprovedMove['kind']>
+type MoveKind = keyof typeof MOVE
 
 export type LostSend = {
   /** The approval (OwnerTxToSign.prepareId). */
@@ -28,14 +28,14 @@ export type LostSend = {
   /** When the passkey was asked for, and then when it was sent, by this device's clock. */
   at: number
   /**
-   * `asked`: the passkey prompt is open and nothing left. `sent`: its answer is waited for. `lost`: it will not come, so the operator is
-   * asked. `never`: it said that it was not sent. `unchecked`: it could not say.
+   * `asked`: the passkey prompt is open and nothing left. `sent`: its answer is waited for. `lost`: it did not say what came of it, so the
+   * operator is asked. `never`: it said that it was not sent. `unchecked`: it could not say.
    */
   state: 'asked' | 'sent' | 'lost' | 'never' | 'unchecked'
   overAt?: number
 }
 const STATES: readonly unknown[] = ['asked', 'sent', 'lost', 'never', 'unchecked'] satisfies LostSend['state'][]
-/** Nobody looks any more: what is left is the line that says what came of looking. */
+/** Nobody waits for it any more: what is left is the line that says what came of looking. */
 export const isOver = (l: Pick<LostSend, 'state'>): boolean => l.state === 'never' || l.state === 'unchecked'
 
 const WHAT: Record<LostSend['kind'], string> = {
@@ -50,7 +50,7 @@ const WHAT: Record<LostSend['kind'], string> = {
   convert: 'your last approval',
   sibling: 'your last approval',
 }
-const NEVER: Record<OpKind, string> = {
+const NEVER: Record<LostSend['kind'], string> = {
   transfer: 'Your withdrawal was not sent.',
   activate: 'Mamoru did not get your approval to start.',
   exit: 'Mamoru did not get your approval to stop.',
@@ -58,34 +58,53 @@ const NEVER: Record<OpKind, string> = {
   strategy: 'Your new strategy was not sent.',
   sale: 'Your sale on Monad was not sent.',
   return: 'Your move from Monad was not sent.',
+  bridge: 'Your move from Ethereum was not sent.',
+  convert: 'Your ETH conversion was not sent.',
+  sibling: 'Your approval on Ethereum was not sent.',
 }
 export const lostCopy = {
   busy: 'Checking',
   checking: (kind: LostSend['kind']) => `Mamoru is checking ${WHAT[kind]}.`,
-  never: (kind: LostSend['kind'], amount?: string) => (isMove(kind) ? 'It was not sent.' : kind === 'transfer' && amount ? `Your withdrawal of ${usd(amount)} USDC was not sent.` : NEVER[kind]),
+  never: (kind: LostSend['kind'], amount?: string) => (kind === 'transfer' && amount ? `Your withdrawal of ${usd(amount)} USDC was not sent.` : NEVER[kind]),
   unchecked: (kind: LostSend['kind']) => `Mamoru could not check ${WHAT[kind]}. Look at ${isMove(kind) ? 'your account' : 'History'} before you approve it again.`,
+  /** The move that was asked about, when its notice already shows a newer one. */
+  failed: { bridge: 'Your move from Ethereum did not go through.', convert: 'Your ETH conversion did not go through.' },
   elsewhere: 'Finish it in the other tab.',
+  /** Its prompt was closed by the page, before anything left. */
+  closed: 'That approval was closed. Approve it again.',
   close: 'Close',
   /** How much and since when, beside the line. */
   meta: (l: Pick<LostSend, 'at' | 'amountUsdc'>): string => [l.amountUsdc ? `${usd(l.amountUsdc)} USDC` : null, clockTime(new Date(l.at).toISOString())].filter(Boolean).join(' · '),
 }
-export const isMove = (kind: LostSend['kind']): kind is MoveKind => MOVES.includes(kind)
-/** What is said of it. "Not sent" is only ever the operator's word. */
+export const isMove = (kind: LostSend['kind']): kind is MoveKind => Object.hasOwn(MOVE, kind)
+/** What is said of one that left. "Not sent" is only ever the operator's word. */
 export const lostLine = (l: Pick<LostSend, 'kind' | 'state' | 'amountUsdc'>): string =>
-  l.state === 'asked' ? lostCopy.elsewhere : l.state === 'never' ? lostCopy.never(l.kind, l.amountUsdc) : l.state === 'unchecked' ? lostCopy.unchecked(l.kind) : lostCopy.checking(l.kind)
+  l.state === 'never' ? lostCopy.never(l.kind, l.amountUsdc) : l.state === 'unchecked' ? lostCopy.unchecked(l.kind) : lostCopy.checking(l.kind)
 
-/** Nobody knows yet what came of it. */
-export const answerLost = (e: unknown): boolean => e instanceof ApiRequestError && e.code === 'SEND_UNKNOWN'
-/** The operator was asked, and there is nothing to wait for; the message says what is known. */
-export class SearchOver extends Error {}
+/** The answers that have no word of their own about the approval. */
+const SAYS_NOTHING: readonly unknown[] = [undefined, 'SEND_UNKNOWN', 'OPERATOR_ERROR', 'OPERATOR_UNAVAILABLE']
+/**
+ * The operator was asked, and there is nothing to wait for: what is said of it is what is kept. `refusal`: it never was sent, its answer had
+ * said why, and the screen that asked is still open. It is that screen's to say, and nothing of it is kept.
+ */
+export class SearchOver extends Error {
+  readonly refusal?: ApiRequestError
+  constructor(line: string, refusal?: ApiRequestError) {
+    super(refusal?.message ?? line)
+    if (refusal) this.refusal = refusal
+  }
+}
 
 const MINUTE = 60_000
 /** The browser stops waiting for an answer after this (REQUEST_LIMIT_MS): whoever sent it has it by now, or lost it. */
 const SENT_MS = 3 * MINUTE
-/** A prompt is open for a minute. */
-const ASKED_MS = 2 * MINUTE
-/** A browser that cannot say whether the page that sent it is still there. */
-const NO_LOCKS_MS = 5_000
+/** A browser that cannot say whether the page that has it is still there. A prompt is open for a minute. */
+const NO_LOCKS_MS = { asked: 2 * MINUTE, sent: 5_000 }
+/** A refusal that is settled within this is told as one: nobody reads that it is being checked. */
+const AT_ONCE_MS = 1_000
+/** So many answers in a row that do not say it, and nobody waits any more. It is still asked about, more seldom. */
+const UNREADABLE = 3
+const LATER_MS = MINUTE
 const DAY_MS = 24 * 60 * MINUTE
 const KEEP_MS = 7 * DAY_MS
 
@@ -107,14 +126,13 @@ const KEY = 'mamoru:lost:'
 /** What storage refused (private browsing, no room): this page alone knows it. */
 const pageOnly = new Map<string, string>()
 
-function parse(key: string, raw: string): LostSend | null {
+/** Null: nothing that this version knows, and it is left as it is. An amount or a time that cannot be is not worth the approval. */
+function parse(key: string, raw: string, now: number): LostSend | null {
   try {
-    const l = JSON.parse(raw) as LostSend
-    const text = (x: unknown) => typeof x === 'string' && x !== ''
-    const ok =
-      KEY + l.id === key && text(l.accountKey) && Number.isFinite(l.at) && (l.overAt === undefined || Number.isFinite(l.overAt)) && STATES.includes(l.state) &&
-      (isMove(l.kind) || Object.hasOwn(ROW, l.kind)) && (l.amountUsdc === undefined || /^\d{1,40}$/.test(l.amountUsdc))
-    return ok ? l : null
+    const { amountUsdc, overAt, ...l } = JSON.parse(raw) as LostSend
+    if (KEY + l.id !== key || typeof l.accountKey !== 'string' || !l.accountKey || !STATES.includes(l.state) || !(isMove(l.kind) || Object.hasOwn(ROW, l.kind))) return null
+    const was = (t: unknown): t is number => Number.isFinite(t) && (t as number) >= 0 && (t as number) <= now + MINUTE
+    return { ...l, at: was(l.at) ? l.at : now - SENT_MS, ...(typeof amountUsdc === 'string' && /^\d{1,40}$/.test(amountUsdc) ? { amountUsdc } : {}), ...(overAt === undefined ? {} : { overAt: was(overAt) ? overAt : now }) }
   } catch {
     return null
   }
@@ -140,7 +158,7 @@ function kept(): Snapshot {
   const found = rows()
   const raw = JSON.stringify([found, [...here]])
   if (raw !== snap.raw || now >= snap.until) {
-    const all = found.map(([k, v]) => parse(k, v)).filter((l): l is LostSend => !!l && now - l.at < KEEP_MS).sort((a, b) => a.at - b.at)
+    const all = found.map(([k, v]) => parse(k, v, now)).filter((l): l is LostSend => !!l && now - l.at < KEEP_MS).sort((a, b) => a.at - b.at)
     snap = { raw, until: Math.min(...all.map((l) => l.at + KEEP_MS)), all, by: new Map() }
   }
   return snap
@@ -179,6 +197,8 @@ const change = (id: string, patch: Partial<LostSend>): void => {
 const here = new Set<string>()
 const listeners = new Set<() => void>()
 const tell = (): void => listeners.forEach((l) => l())
+/** The same account and the same thing: one at a time. */
+const alike = (a: Pick<LostSend, 'accountKey' | 'kind'>) => (b: LostSend): boolean => a.accountKey === b.accountKey && a.kind === b.kind
 const heard = (e: StorageEvent): void => {
   if (e.key === null || e.key.startsWith(KEY)) {
     tell()
@@ -200,13 +220,12 @@ export const lostSends = {
     if (!mine) s.by.set(accountKey, (mine = s.all.filter((l) => l.accountKey === accountKey && !here.has(l.id))))
     return mine
   },
-  /** The one of this kind that is being approved, sent or looked for, here or in another tab: nothing of it is approved meanwhile. */
-  open: (accountKey: string, kind: LostSend['kind']): LostSend | undefined => kept().all.find((l) => l.accountKey === accountKey && l.kind === kind && !isOver(l)),
-  /** Whether one of this kind left, and nobody knows yet what came of it. */
-  checking: (accountKey: string, kind: LostSend['kind']): boolean => kept().all.some((l) => l.accountKey === accountKey && l.kind === kind && (l.state === 'sent' || l.state === 'lost')),
+  /** The one of this kind that left, from here or from another tab, while nobody knows what came of it: nothing of it is approved meanwhile. */
+  open: (accountKey: string, kind: LostSend['kind']): LostSend | undefined => kept().all.filter(alike({ accountKey, kind })).find((l) => l.state === 'sent' || l.state === 'lost'),
+  checking: (accountKey: string, kind: LostSend['kind']): boolean => !!lostSends.open(accountKey, kind),
   drop: (id: string): void => remove((l) => l.id === id),
   /** Another approval of this kind is asked for: what was said of the last one goes. */
-  dropOver: (accountKey: string, kind: LostSend['kind']): void => remove((l) => l.accountKey === accountKey && l.kind === kind && isOver(l)),
+  dropOver: (accountKey: string, kind: LostSend['kind']): void => remove((l) => isOver(l) && alike({ accountKey, kind })(l)),
   /** Signed out or locked: nobody is asked any more. */
   forget(): void {
     stop()
@@ -245,15 +264,22 @@ function hold(name: string): { held: Promise<boolean>; free: () => void } {
   })
   return { held, free }
 }
-/** Whether the page that has this one is gone, or has been waiting for longer than it can. */
+/** Whether the page that has this one is gone, or has been waiting for an answer for longer than it can. */
 async function left(l: LostSend, now: number): Promise<boolean> {
   const age = now - l.at
-  if (age >= (l.state === 'asked' ? ASKED_MS : SENT_MS)) return true
   // It takes its lock a moment after it is written down.
   if (age < 1_000) return false
   const locks = await webLocks()?.query().catch(() => undefined)
-  return locks ? !locks.held?.some((x) => x.name === lockOf(l)) : l.state !== 'asked' && age >= NO_LOCKS_MS
+  if (!locks) return age >= (l.state === 'asked' ? NO_LOCKS_MS.asked : NO_LOCKS_MS.sent)
+  return !locks.held?.some((x) => x.name === lockOf(l)) || (l.state !== 'asked' && age >= SENT_MS)
 }
+
+/** An approval of this page. `shut` closes its prompt, and nothing is sent; it does nothing to one that left. */
+type Turn = { id: string; held: Promise<boolean>; free: () => void; shut: (why: Error) => void }
+/** By lock. */
+const turns = new Map<string, Turn>()
+const shutError = (): Error => new DOMException(lostCopy.closed, 'AbortError')
+const shutAll = (): void => [...turns.values()].forEach((t) => t.shut(shutError()))
 
 // ---- asking ----------------------------------------------------------------------------------------------------------
 
@@ -265,13 +291,18 @@ const away = (e: unknown): boolean => (e instanceof ApiRequestError ? (e.status 
 
 // A sign-out, a lock or another account ends every search.
 let epoch = 0
-let watching: (() => void) | undefined
-/** Locked, unlocked or signed out in another tab: here it ends too. */
-const begin = (): number => ((watching ??= onForeignLockChange(stop)), epoch)
+let watching = false
+function begin(): number {
+  if (!watching && typeof window !== 'undefined') {
+    watching = true
+    // Locked, unlocked or signed out in another tab: here it ends too.
+    onForeignLockChange(stop)
+    window.addEventListener('pagehide', shutAll)
+  }
+  return epoch
+}
 const asking = new Set<string>()
 const sleeping = new Set<() => void>()
-/** The locks of this page: nobody who signs in after it waits for what it was doing. */
-const holding = new Set<() => void>()
 /** What waits for its next turn asks now: someone wants to know, or the connection is back. */
 export const askNow = (): void => {
   for (const wake of [...sleeping]) wake()
@@ -284,17 +315,24 @@ async function pause(ms: number, clock: Clock): Promise<void> {
 }
 function stop(): void {
   epoch++
-  for (const free of holding) free()
+  shutAll()
+  // Nobody who signs in after it waits for what this page was doing.
+  for (const t of turns.values()) t.free()
+  turns.clear()
   asking.clear()
   askNow()
 }
 
-/** What the operator says that it became is put where the app reads it. Null: that could not be read yet, or the session ended meanwhile. */
+/**
+ * What the operator says that it became is put where the app reads it: the operation itself, or the state of the move. Null: it is another
+ * thing, it could not be read yet, or the session ended meanwhile.
+ */
 async function shown(api: ApiClient, qc: QueryClient, l: LostSend, said: Extract<ApprovalAnswer, { state: 'sent' }>): Promise<unknown> {
   const k = l.accountKey
   const mine = epoch
   const again = (...keys: (readonly string[])[]) => keys.forEach((queryKey) => void qc.invalidateQueries({ queryKey }))
   if ('op' in said) {
+    if (isMove(l.kind) || said.op.kind !== ROW[l.kind]) return null
     const queryKey = queryKeys.ops(k)
     const had = await qc.ensureQueryData({ queryKey, queryFn: () => api.ops(k) }).catch(() => null)
     if (!had || mine !== epoch) return null
@@ -302,53 +340,74 @@ async function shown(api: ApiClient, qc: QueryClient, l: LostSend, said: Extract
     again(queryKeys.ops(k), queryKeys.funding(k), ...(l.kind === 'strategy' ? [queryKeys.strategy(k)] : []))
     return said.op
   }
-  // A move says only its state: what its notice shows is read again, and until then it is looked for.
+  if (!isMove(l.kind) || said.move.kind !== MOVE[l.kind]) return null
+  // Its notice shows the newest one there is: that is read again, and what is told of this one is its own state.
   const sibling = l.kind === 'sibling'
   const view = await (sibling ? api.ethereumSiblingStatus(k) : api.bridgeOutStatus(k)).catch(() => null)
-  if (view && mine === epoch) {
-    qc.setQueryData(sibling ? queryKeys.ethereumSibling(k) : queryKeys.bridgeOut(k), view)
-    again(queryKeys.otherChains(k))
+  if (!view || mine !== epoch) return null
+  qc.setQueryData(sibling ? queryKeys.ethereumSibling(k) : queryKeys.bridgeOut(k), view)
+  again(queryKeys.otherChains(k))
+  return said.move.state
+}
+
+/** One question. `unreadable`: it was answered, and it does not say what came of it. `away`: nobody answered. `out`: the session ended. */
+type Said = { found: unknown } | 'never' | 'in-hand' | 'unreadable' | 'away' | 'out'
+async function question(api: ApiClient, qc: QueryClient, l: LostSend): Promise<Said> {
+  const mine = epoch
+  let said: ApprovalAnswer | null
+  try {
+    said = readApproval(await api.approval(l.accountKey, l.id), l.id)
+  } catch (e) {
+    return signedOut(e) || mine !== epoch ? 'out' : away(e) ? 'away' : 'unreadable'
   }
-  return view
+  if (mine !== epoch) return 'out'
+  if (said?.state !== 'sent') return said?.state ?? 'unreadable'
+  const found = await shown(api, qc, l, said)
+  return mine !== epoch ? 'out' : found ? { found } : 'unreadable'
 }
 
 type Came = { found: unknown } | { over: 'never' | 'unchecked' }
 /**
  * Asks what came of an approval until that is known: at once, then after 1, 2 and 4 s, and up to every 30 s while nobody answers, however long.
- * An answer that does not say it (an operator from before the question) ends it once whoever sent it has stopped waiting, so that
- * the history had the time to show it. Null: the session ended, and the next sign-in goes on.
+ * Answers that do not say it (an operator from before the question, a history that cannot be read) end it once whoever sent it has stopped
+ * waiting, so that the history had the time to show it. Null: the session ended, and the next sign-in goes on.
  */
 async function ask(api: ApiClient, qc: QueryClient, l: LostSend, clock: Clock): Promise<Came | null> {
   const mine = epoch
+  let unreadable = 0
   for (let n = 0; ; n++) {
     // Another tab knew it first.
     const now = byId(l.id)
     if (now && isOver(now)) return { over: now.state as 'never' | 'unchecked' }
-    let said: ApprovalAnswer | null = null
-    let reached = true
-    try {
-      said = readApproval(await api.approval(l.accountKey, l.id), l.id)
-    } catch (e) {
-      if (signedOut(e)) return null
-      reached = !away(e)
+    const said = await question(api, qc, l)
+    if (said === 'out') return null
+    if (typeof said === 'object') {
+      // First what was read, and then the line goes: what waits for it is never free in between.
+      lostSends.drop(l.id)
+      return said
     }
-    if (mine !== epoch) return null
-    if (said?.state === 'sent') {
-      const found = await shown(api, qc, l, said)
-      if (mine !== epoch) return null
-      if (found) {
-        // First what was read, and then the line goes: what waits for it is never free in between.
-        lostSends.drop(l.id)
-        return { found }
-      }
-    }
-    const over = said?.state === 'never' ? 'never' : !said && reached && clock.now() - l.at >= SENT_MS ? 'unchecked' : null
+    unreadable = said === 'unreadable' ? unreadable + 1 : said === 'away' ? unreadable : 0
+    const over = said === 'never' ? said : unreadable >= UNREADABLE && clock.now() - l.at >= SENT_MS ? 'unchecked' : null
     if (over) {
       change(l.id, { state: over, overAt: clock.now() })
       return { over }
     }
-    await pause(Math.min(1_000 * 2 ** n, reached ? 4_000 : 30_000), clock)
+    await pause(Math.min(1_000 * 2 ** n, said === 'away' ? 30_000 : 4_000), clock)
     if (mine !== epoch) return null
+  }
+}
+/** Nobody could say: it is asked about for as long as that is said, and what came of it takes its place. */
+async function askLater(api: ApiClient, qc: QueryClient, id: string, clock: Clock): Promise<void> {
+  const mine = epoch
+  for (;;) {
+    const l = byId(id)
+    if (l?.state !== 'unchecked' || clock.now() >= lineUntil(l)) return
+    await pause(LATER_MS, clock)
+    if (mine !== epoch || byId(id)?.state !== 'unchecked') return
+    const said = await question(api, qc, l)
+    if (said === 'out') return
+    if (said === 'never') return change(id, { state: 'never', overAt: clock.now() })
+    if (typeof said === 'object') return lostSends.drop(id)
   }
 }
 
@@ -359,36 +418,47 @@ async function takeOver(api: ApiClient, qc: QueryClient, id: string, accountKey:
     const l = byId(id)
     // Its page had the answer: what this one shows is from before it.
     if (!l) return [queryKeys.ops, queryKeys.funding, queryKeys.bridgeOut, queryKeys.ethereumSibling].forEach((key) => void qc.invalidateQueries({ queryKey: key(accountKey) }))
-    if (isOver(l)) return
+    if (isOver(l)) return askLater(api, qc, id, clock)
     const gone = await left(l, clock.now())
     if (mine !== epoch) return
     if (gone && byId(id)?.state === l.state) {
       if (l.state === 'asked') return lostSends.drop(id)
       if (l.state === 'sent') change(id, { state: 'lost' })
-      return void (await ask(api, qc, l, clock))
+      await ask(api, qc, l, clock)
+      return askLater(api, qc, id, clock)
     }
     await pause(2_000, clock)
   }
 }
 /** What an earlier page, another tab or a session that ended left open in these accounts, the ones of who is signed in now. */
 export function goOnLooking(api: ApiClient, qc: QueryClient, accountKeys: readonly string[], clock: Clock = CLOCK): void {
-  for (const [key] of rows()) if (!kept().all.some((l) => KEY + l.id === key)) forgetKey(key)
+  const now = Date.now()
+  for (const [key, raw] of rows()) if (now - (parse(key, raw, now)?.at ?? now) >= KEEP_MS) forgetKey(key)
   // What is left of another account waits for its own next sign-in, and nobody sees it here.
   closed((l) => !accountKeys.includes(l.accountKey))
   for (const l of accountKeys.flatMap((k) => lostSends.get(k))) {
-    if (isOver(l) || asking.has(l.id)) continue
+    if (l.state === 'never' || asking.has(l.id)) continue
     const mine = epoch
     asking.add(l.id)
     void takeOver(api, qc, l.id, l.accountKey, clock).finally(() => mine === epoch && asking.delete(l.id))
   }
 }
 
+/** The browser may be wrong about being offline, so a small read decides before anything signed leaves: any answer to it will do. */
+async function connected(api: ApiClient): Promise<void> {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) return
+  await api.config().catch((e: unknown) => {
+    if (!(e instanceof ApiRequestError || e instanceof SyntaxError)) throw new ApiRequestError(0, { error: 'You are offline. Try again when you are back.', code: 'OFFLINE' })
+  })
+}
+
 /**
- * One approval: `sign` asks for the passkey at once, inside the tap, and what it signed is sent once. When its answer is lost it is asked for,
- * and what it became is the answer; or SearchOver, once it is known that it never was sent, or that nobody can say.
+ * One approval: `sign` asks for the passkey at once, inside the tap, and what it signed is sent once. What `send` resolves with is what came of
+ * it. Whatever else comes back does not say it, so the operator is asked, and what it became is the answer; or SearchOver, once it is known that
+ * it never was sent, or that nobody can say.
  *
- * Another tab may be at the same thing: what is kept says so before the prompt opens. The lock settles two taps at the same moment. It is not waited
- * for before the prompt, which has to open inside the tap: the tab that does not get it closes its prompt, and sends nothing.
+ * Another tab may be at the same thing. Its lock says so; it is not waited for before the prompt, which has to open inside the tap: the tab that
+ * does not get it closes its prompt, and sends nothing. In this page a newer one takes the place of the one before it.
  */
 export async function approveOnce<S, T>(d: {
   api: ApiClient
@@ -396,9 +466,10 @@ export async function approveOnce<S, T>(d: {
   what: Pick<LostSend, 'id' | 'accountKey' | 'kind' | 'amountUsdc'>
   sign: (signal: AbortSignal) => Promise<S>
   send: (signed: S) => Promise<T>
-  /** Closes the prompt; nothing is sent after it. */
+  /** The screen that asked was closed: so is the prompt, and nothing is sent after it. */
   signal?: AbortSignal
   onSend?: () => void
+  /** Its answer did not say what came of it, and that is being looked for. */
   onLost?: () => void
   clock?: Clock
 }): Promise<T> {
@@ -407,53 +478,110 @@ export async function approveOnce<S, T>(d: {
   const other = lostSends.open(accountKey, kind)
   if (other) throw new Error(lostLine(other))
   const mine = begin()
+  const who = (): string | undefined => d.qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey
+  const signedIn = who()
+
   const prompt = new AbortController()
-  const close = (): void => prompt.abort()
+  let why: Error | undefined
+  let gone = false
+  let end: (e: Error) => void = () => undefined
+  const shut = (e: Error): void => {
+    if (gone || why) return
+    why = e
+    // At once, as the page may be on its way out.
+    lostSends.drop(id)
+    end(e)
+    prompt.abort()
+  }
+  const ended = new Promise<never>((_, no) => (end = no))
+  ended.catch(() => undefined)
+  const close = (): void => shut(shutError())
   d.signal?.addEventListener('abort', close)
-  const lock = hold(lockOf(d.what))
-  holding.add(lock.free)
-  void lock.held.then((ok) => ok || prompt.abort())
+
+  const name = lockOf(d.what)
+  const before = turns.get(name)
+  const turn: Turn = { id, shut, ...(before ? { held: before.held, free: before.free } : hold(name)) }
+  turns.set(name, turn)
+  before?.shut(shutError())
+  // The lock is here, so nobody has those any more.
+  void turn.held.then((ok) => (ok ? remove((l) => l.id !== id && l.state === 'asked' && alike(d.what)(l)) : shut(new Error(lostCopy.elsewhere))))
   lostSends.dropOver(accountKey, kind)
   here.add(id)
   put({ ...d.what, at: clock.now(), state: 'asked' })
   let keep = false
   try {
-    const signed = await d.sign(prompt.signal)
-    if (!(await lock.held) || d.signal?.aborted || mine !== epoch) throw new DOMException('The approval was closed.', 'AbortError')
-    d.onSend?.()
+    const signed = await Promise.race([d.sign(prompt.signal), ended])
+    await turn.held
+    await connected(d.api)
+    // Nothing is waited for from here until it leaves: it is still wanted, by the same person, and it is the only one of its kind.
+    if (why) throw why
+    const rival = kept().all.find((l) => l.id !== id && !isOver(l) && alike(d.what)(l))
+    if (rival && rival.state !== 'asked') throw new Error(lostLine(rival))
+    if (rival || mine !== epoch || who() !== signedIn || byId(id)?.state !== 'asked') throw shutError()
+    gone = true
     const l: LostSend = { ...d.what, at: clock.now(), state: 'sent' }
     put(l)
+    d.onSend?.()
     try {
       return await d.send(signed)
-    } catch (lost) {
-      if (!answerLost(lost)) throw lost
+    } catch (e) {
       // From here on it stays until it is known. Signed out or locked meanwhile: the next sign-in asks.
       keep = true
-      here.delete(id)
-      if (mine === epoch) asking.add(id)
-      change(id, { state: 'lost' })
-      if (mine !== epoch) throw lost
-      d.onLost?.()
-      const came = await ask(d.api, d.qc, l, clock)
-      if (mine === epoch) asking.delete(id)
-      if (!came) throw lost
-      if ('over' in came) throw new SearchOver(lostLine({ ...l, state: came.over }))
-      return came.found as T
+      const lose = (): void => {
+        here.delete(id)
+        if (byId(id)?.state === 'sent') change(id, { state: 'lost' })
+        if (mine === epoch) d.onLost?.()
+      }
+      if (mine !== epoch) {
+        lose()
+        throw e
+      }
+      const refusal = e instanceof ApiRequestError && !SAYS_NOTHING.includes(e.code) ? e : undefined
+      asking.add(id)
+      if (!refusal) lose()
+      const search = ask(d.api, d.qc, l, clock)
+      if (refusal && (await Promise.race([search, clock.wait(AT_ONCE_MS)])) === undefined) lose()
+      const came = await search
+      const over = came && 'over' in came ? came.over : null
+      void (over === 'unchecked' ? askLater(d.api, d.qc, id, clock) : Promise.resolve()).finally(() => mine === epoch && asking.delete(id))
+      if (over) {
+        const told = over === 'never' && !d.signal?.aborted ? refusal : undefined
+        if (told) lostSends.drop(id)
+        throw new SearchOver(lostLine({ ...l, state: over }), told)
+      }
+      if (came) return (came as { found: T }).found
+      if (byId(id)?.state === 'sent') change(id, { state: 'lost' })
+      throw e
     }
   } catch (e) {
-    if (!keep && !d.signal?.aborted && !(await lock.held)) throw new Error(lostCopy.elsewhere)
-    throw e
+    throw gone ? e : (why ?? e)
   } finally {
     d.signal?.removeEventListener('abort', close)
-    here.delete(id)
-    if (!keep) lostSends.drop(id)
+    const last = turns.get(name)
+    // The same approval, asked for again in this page, is not this one's to put away.
+    if (last === turn || last?.id !== id) {
+      here.delete(id)
+      if (!keep) lostSends.drop(id)
+    }
     tell()
-    holding.delete(lock.free)
-    lock.free()
+    if (last === turn) {
+      turns.delete(name)
+      turn.free()
+    }
   }
 }
 
 // ---- on screen -------------------------------------------------------------------------------------------------------
+
+/** The prompts of a screen: `next` is the signal of one, and all of them close with the screen, or with `close`. */
+export function usePrompt(): { next: () => AbortSignal; close: () => void } {
+  const [prompt] = useState(() => {
+    let open = new AbortController()
+    return { next: () => (open = new AbortController()).signal, close: () => open.abort() }
+  })
+  useEffect(() => prompt.close, [prompt])
+  return prompt
+}
 
 const NONE: readonly LostSend[] = []
 export function useLostSends(accountKey: string | undefined): readonly LostSend[] {

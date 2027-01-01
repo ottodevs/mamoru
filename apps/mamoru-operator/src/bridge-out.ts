@@ -488,6 +488,8 @@ type Ended = { since: number; by: Record<string, { since?: number; rows: (Approv
 /** How many of them are kept for each account. */
 export const ENDED_KEPT = 50
 const endedOf = (e: Ended | undefined): Ended | null => (e && Number.isFinite(e.since) && e.by && typeof e.by === 'object' ? e : null)
+/** What the question about an approval needs of the moves from Ethereum (approvals.ts). */
+export type Moves = Pick<BridgeOut, 'approvalSent' | 'dropApproval' | 'mayHaveSent'>
 export type SiblingView = { state: 'none' | StoredSibling['state']; offered: boolean; safe?: Address; l1Tx?: Hex; sessionKey?: Address }
 
 /**
@@ -511,6 +513,41 @@ function sentForAccount(v: unknown): SentForAccount | null {
 }
 
 type Journal = { ended?: Ended; onEthereum?: Record<string, SentForAccount>; onEthereumVersion?: number; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]>; /** By Safe, what stopped its recoveries on that day. */ stops?: { day: string; safes: Record<string, { n: number; made: number; wei: string }>; /** How often ops was told what they take. */ told?: number } }
+
+const JOURNAL = 'bridge-out.json'
+
+/** The move that an approval of this account became, by the rows of the journal. */
+function moveOf(j: Pick<Journal, 'routes' | 'converts' | 'siblings' | 'ended'>, accountKey: string, id: string): ApprovalAnswer | null {
+  const rows = [
+    { kind: 'bridge-out', ...j.routes[accountKey] },
+    { kind: 'eth-convert', ...j.converts?.[accountKey] },
+    { kind: 'ethereum-sibling', ...j.siblings?.[accountKey] },
+    ...(j.ended?.by[accountKey]?.rows ?? []),
+  ] as (Partial<Stored> & ApprovedMove)[]
+  const r = rows.find((x) => x.id === id)
+  return r ? { state: 'sent', prepareId: id, move: { kind: r.kind, state: r.state } } : null
+}
+function mayHaveMoved(ended: Ended | undefined, accountKey: string, id: string): boolean {
+  const at = preparedAt(id)
+  return at !== null && at <= Math.max(ended?.since ?? Infinity, ended?.by[accountKey]?.since ?? 0)
+}
+
+/**
+ * otto/mamoru#680: what was moved from Ethereum, for an operator that starts without it: it moves nothing, and the journal is still there. Of what
+ * the journal does not say, or if it cannot be read, nothing is known up to now. Null where there is none, as on Monad: nothing was moved.
+ */
+export function keptMoves(stateDir: string, now = Date.now()): Moves | null {
+  const file = join(stateDir, JOURNAL)
+  if (!existsSync(file)) return null
+  let j: Partial<Journal> = {}
+  try {
+    j = (JSON.parse(readFileSync(file, 'utf8')) as Partial<Journal> | null) ?? {}
+  } catch (e) {
+    logErr('[bridge-out] what was moved from Ethereum cannot be read, and is not known here:', e)
+  }
+  const kept = { ...j, routes: j.routes ?? {}, ended: endedOf(j.ended) ?? { since: now, by: {} } }
+  return { approvalSent: (accountKey, id) => moveOf(kept, accountKey, id), mayHaveSent: (accountKey, id) => mayHaveMoved(kept.ended, accountKey, id), dropApproval: () => {} }
+}
 
 const NON_TERMINAL = new Set<BridgeOutRoute['state']>(['sending', 'deposited', 'unconfirmed', 'expired'])
 
@@ -690,7 +727,7 @@ export class BridgeOut {
   }
 
   private get file(): string {
-    return join(this.stateDir, 'bridge-out.json')
+    return join(this.stateDir, JOURNAL)
   }
 
   private droppedReservations = 0
@@ -894,14 +931,7 @@ export class BridgeOut {
 
   /** otto/mamoru#680: the move that an approval of this account became, as its row says now, or said when a later one took its place. */
   approvalSent(accountKey: string, id: string): ApprovalAnswer | null {
-    const rows = [
-      { kind: 'bridge-out', ...this.journal.routes[accountKey] },
-      { kind: 'eth-convert', ...this.journal.converts?.[accountKey] },
-      { kind: 'ethereum-sibling', ...this.journal.siblings?.[accountKey] },
-      ...(this.journal.ended?.by[accountKey]?.rows ?? []),
-    ] as (Partial<Stored> & ApprovedMove)[]
-    const r = rows.find((x) => x.id === id)
-    return r ? { state: 'sent', prepareId: id, move: { kind: r.kind, state: r.state } } : null
+    return moveOf(this.journal, accountKey, id)
   }
 
   /** What was prepared for this account under that id is not taken any more. */
@@ -911,8 +941,7 @@ export class BridgeOut {
 
   /** Whether the approval `id` may be one of the moves that are not kept. */
   mayHaveSent(accountKey: string, id: string): boolean {
-    const at = preparedAt(id)
-    return at !== null && at <= Math.max(this.journal.ended?.since ?? Infinity, this.journal.ended?.by[accountKey]?.since ?? 0)
+    return mayHaveMoved(this.journal.ended, accountKey, id)
   }
 
   /** A new row is about to take the place of `was`, which is kept by its approval. The next save writes both. */

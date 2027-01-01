@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostHere, useSaidHere } from './lost-answer.ts'
+import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
 import { opLine } from './ops.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
@@ -136,6 +136,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
   // the fresh warning, instead of just failing. Irrelevant, and never read, for any kind but 'transfer'.
   const lastTransferBody = useRef<TransferRequest | undefined>(undefined)
   const gate = useRef(new RequestGate())
+  const prompt = usePrompt()
   // A flow that left the page says nothing more; what became of a lost send is then Home's to say.
   useEffect(() => () => gate.current.cancel(), [])
   // otto/mamoru#587: the passkey dialog this flow opened goes with the flow: unmounted, or its plan moved on.
@@ -144,7 +145,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
   latest.current = { accountKey, prepared }
   useEffect(() => forget, [accountKey, prepared, forget])
 
-  /** otto/mamoru#680: nothing of this kind is approved while another one is, in any tab, or while nobody knows what came of it. */
+  /** otto/mamoru#680: nothing of this kind is approved while nobody knows what came of the last one. */
   const waits = useCallback((): boolean => {
     const other = accountKey ? lostSends.open(accountKey, SENT_AS[kind]) : undefined
     if (other) setError(lostLine(other))
@@ -208,6 +209,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
           api,
           qc,
           what: { id: prepared.tx.prepareId, accountKey, kind: SENT_AS[kind], ...(body ? { amountUsdc: body.amountUsdc } : {}) },
+          signal: prompt.next(),
           sign: (signal) => signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)), signal),
           send: (sig) => SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept)),
           onLost: () => {
@@ -240,20 +242,21 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         }
         // Closed meanwhile: Home says what came of it.
         if (!shown()) return null
+        const no = e instanceof SearchOver ? e.refusal : undefined
         if (e instanceof SearchOver) {
-          // Said from what is kept of it, for as long as it is so.
+          // It is spent. What is said of it is why it was refused, or what is kept of it for as long as it is so.
           setPrepared(null)
-          return null
+          if (!no) return null
         }
         // otto/mamoru#155: the accepted quote went stale between prepare and this submit. Never refused and
         // never executed at a worse price than what was shown; never left submittable on the old numbers
         // either. See recoverFromStaleDivergence for exactly what "cleared first" means here.
-        if (kind === 'transfer' && planIsStale(e) && lastTransferBody.current) {
+        if (kind === 'transfer' && planIsStale(no) && lastTransferBody.current) {
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
           return null
         }
         // otto/mamoru#618 (H-06): a Stop prepared before the engine bought or sold held bitcoin. It is prepared again, for the owner to read and sign.
-        if (kind === 'stop' && planIsStale(e)) {
+        if (kind === 'stop' && planIsStale(no)) {
           await prepare()
           return null
         }
@@ -263,7 +266,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         if (shown()) setBusy(null)
       }
     },
-    [accountKey, api, kind, prepare, prepared, qc, report, opts.lead],
+    [accountKey, api, kind, prepare, prepared, prompt, qc, report, opts.lead],
   )
 
   const approveRef = useRef<typeof approve | null>(null)
@@ -271,6 +274,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
 
   const reset = useCallback(() => {
     gate.current.cancel()
+    prompt.close()
     // Read here: not said again on Home.
     if (said.current && isOver(said.current)) lostSends.drop(said.current.id)
     setLostId(null)
@@ -280,7 +284,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
     setStopped(false)
     setResult(null)
     setBusy(null)
-  }, [])
+  }, [prompt])
 
   const why = error ?? (failed ? opLine(failed) : lost && isOver(lost) ? lostLine(lost) : null)
   return { prepared, busy, error: why, stopped: stopped || why !== null, result, prepare, approve, reset }

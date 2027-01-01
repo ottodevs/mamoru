@@ -131,23 +131,64 @@ test('nobody can say: it says what to do, offers nothing, and holds nothing up',
   await expect(button(page)).toBeEnabled()
 })
 
-test('approved in two tabs: the second opens no prompt, and says where it is', async ({ page, context }) => {
+test('approved in two tabs: the second closes its prompt, sends nothing, and says where it is', async ({ page, context }) => {
   // The first one stays at its passkey.
   await passkey(page)
   await page.addInitScript(() => Object.defineProperty(navigator, 'credentials', { configurable: true, value: { get: () => new Promise(() => undefined) } }))
   await fill(page, '/?dashboard=v7')
   const second = await context.newPage()
   await passkey(second)
-  const tried = fill(second, '/?dashboard=v7')
-  await expect(second.getByRole('dialog')).toContainText('Finish it in the other tab.')
-  await expect(button(second)).toBeEnabled()
-  expect(await prompts(second)).toBe(0)
-  // That tab is closed: nothing had left it, and this one goes on.
+  await fill(second, '/?dashboard=v7')
+  const dialog = second.getByRole('dialog')
+  await expect(dialog).toContainText('Finish it in the other tab.')
+  await expect(dialog).not.toContainText('Sent.')
+  // That tab is closed: nothing had left it, and this one goes on at the next tap.
   await page.close()
-  await second.clock.fastForward(5_000)
-  await tried
-  await expect(second.getByRole('dialog')).toContainText('Sent.')
-  expect(await prompts(second)).toBe(1)
+  await dialog.getByRole('button', { name: 'Withdraw with passkey' }).click()
+  await expect(dialog).toContainText('Sent.')
+  expect(await prompts(second)).toBe(2)
+})
+
+test('the dialog is closed over the passkey: nothing is sent, and it can be approved again at once', async ({ page }) => {
+  await passkey(page)
+  // One that answers all the same, after it was closed.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __closed: boolean }
+    const now = navigator.credentials.get.bind(navigator.credentials)
+    Object.defineProperty(navigator, 'credentials', { configurable: true, value: { get: (o: CredentialRequestOptions) => new Promise((yes) => o.signal!.addEventListener('abort', () => ((w.__closed = true), yes(now(o))))) } })
+  })
+  await fill(page, '/?dashboard=v7')
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('mamoru:lost:')).length)).toBe(1)
+  await page.keyboard.press('Escape')
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __closed?: boolean }).__closed)).toBe(true)
+  await page.clock.fastForward(8_000)
+  await expect(button(page)).toBeEnabled()
+  await expect(note(page)).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText(/10\.00 USDC/)
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('mamoru:lost:')).length)).toBe(0)
+})
+
+test('refused: its own words are what is said, in the dialog and nowhere else', async ({ page }) => {
+  await withdraw(page, '/?dashboard=v7&sent=refused')
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('You can withdraw less than that right now.')
+  await expect(dialog).not.toContainText(/checking|not sent/i)
+  // It is corrected where it was written.
+  await expect(page.getByPlaceholder('0.00')).toHaveValue('10')
+  await expect(note(page)).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(button(page)).toBeEnabled()
+  await expect(note(page)).toHaveCount(0)
+})
+
+test('refused once its dialog was closed: Home says that it was not sent', async ({ page }) => {
+  await withdraw(page, '/?dashboard=v7&sent=refused&slowsend=20000')
+  await expect.poll(() => prompts(page)).toBe(1)
+  await page.keyboard.press('Escape')
+  await expect(button(page)).toBeDisabled()
+  await page.clock.fastForward(20_000)
+  await expect(note(page)).toContainText('Your withdrawal of 10.00 USDC was not sent.')
+  await expect(button(page)).toBeEnabled()
 })
 
 test('the dialog left open says what came of it', async ({ page }) => {
@@ -250,6 +291,11 @@ test('leaving Monad: a step that is looked for waits in its screen, and Home doe
   await page.reload()
   await expect(note(page)).toContainText('Mamoru is checking your move from Monad.')
   await expect(page.getByTestId('leave-monad')).toHaveCount(0)
+  // It is asked about in the account on Monad, which is where it was sent.
+  await page.goto('/?leavemonad&lost=landed')
+  await expect(note(page)).toContainText('Mamoru is checking your move from Monad.')
+  await page.clock.fastForward(12_000)
+  await expect(note(page)).toHaveCount(0)
 })
 
 test('the move from Ethereum: its button waits, also after the page is loaded again', async ({ page }) => {
@@ -265,6 +311,12 @@ test('the move from Ethereum: its button waits, also after the page is loaded ag
   await expect(move.getByRole('button')).toBeDisabled()
   // The page before this one may have had its answer at the last moment.
   await page.clock.fastForward(12_000)
-  await expect(move).toContainText('It was not sent.')
+  await expect(move).toContainText('Your move from Ethereum was not sent.')
   await expect(move.getByRole('button')).toBeEnabled()
+  // Refused: why, once.
+  await page.goto('/?wrongchain&sent=refused')
+  await move.getByRole('button').click()
+  await move.getByRole('button', { name: 'Approve' }).click()
+  await expect(move).toContainText('You can withdraw less than that right now.')
+  await expect(move).not.toContainText('not sent')
 })

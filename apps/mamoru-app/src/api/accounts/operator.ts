@@ -103,27 +103,10 @@ export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFet
 }
 
 /**
- * otto/mamoru#680: a signed action left the Worker and what came of it is not known. The app waits and looks for the operation
- * (lib/lost-answer.ts); the words are for a page that does not.
+ * otto/mamoru#680: a signed action left the Worker and no answer came. Any answer that did come goes on as it is: the app asks what came of
+ * the approval after all of them (lib/lost-answer.ts). The words are for a page that does not.
  */
 const sendUnknown = (c: Context) => apiError(c, 504, 'Mamoru is checking it. Look at your account before you approve again.', 'SEND_UNKNOWN')
-
-/** The code of an answer of the operator. None: something in front of it answered (a tunnel, a proxy). */
-function codeOf(text: string): string | null {
-  const v = parsed(text) as { code?: unknown } | null
-  return typeof v?.code === 'string' ? v.code : null
-}
-
-/**
- * otto/mamoru#680: whether the answer to a submit says that nothing left. The operator refuses with a 4xx, or a 503 when it could not
- * check or is not ready, before it writes the operation down or sends it. Its other failures carry a code too (502 BRIDGE_FAILED), but
- * come from sending, or from what it did after, and its unexpected error (OPERATOR_ERROR) from anywhere: they do not say it. The app
- * asks the same of what it gets from here, but for a 4xx without a code (web/api/client.ts `refused`): none comes from the operator.
- */
-export function nothingSent(answer: { status: number; text: string }): boolean {
-  const code = codeOf(answer.text)
-  return ((answer.status >= 400 && answer.status < 500) || answer.status === 503) && code !== null && code !== 'OPERATOR_ERROR'
-}
 
 const parsed = (text: string): unknown => {
   try {
@@ -535,7 +518,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#680: a question, which no passkey approves. */ asks?: true; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#680: a signed action, or a question, which no passkey approves. */ is?: 'send' | 'question'; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -567,7 +550,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     if (then instanceof Response) return then
     // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
     // names. With the flag off neither says anything and this is one call, as before.
-    const approvals = method === 'POST' && !opts.asks ? await approvalsOf(c, row, 'owner') : null
+    const approvals = method === 'POST' && opts.is !== 'question' ? await approvalsOf(c, row, 'owner') : null
     // Spec 014 RH-11: the Base fence first; the Monad operator is asked to prepare only behind it.
     if (method === 'POST' && row.chain_id !== BASE && c.req.path.endsWith('/return-home/prepare')) {
       const refused = await fenceFirst(c, row)
@@ -577,7 +560,6 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const path = url.pathname + url.search
     const secret = env.OPERATOR_SECRET
     const preparing = c.req.path.endsWith('/prepare')
-    const sends = method === 'POST' && !preparing
     const send = async (approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
       const header = base64url(JSON.stringify(accountContext(row, approver)))
       const ts = Math.floor(Date.now() / 1000).toString()
@@ -594,7 +576,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
         return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
       } catch (e) {
         console.error('operator unreachable', e instanceof Error ? e.message : String(e))
-        return (await opts.fallback?.(c, row)) ?? (sends ? sendUnknown(c) : notAnswering(c))
+        return (await opts.fallback?.(c, row)) ?? (opts.is === 'send' ? sendUnknown(c) : notAnswering(c))
       }
     }
     const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
@@ -617,10 +599,6 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       }
       const instead = await then?.(r)
       if (instead) return instead
-      if (sends && !ok && !nothingSent(r)) {
-        console.error(`operator answered ${r.status} ${codeOf(r.text) ?? 'with no code'} to a submit: what came of it is not known`)
-        return sendUnknown(c)
-      }
       const out = await answerWithCredentials(c, approvals, by, r)
       return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
     }
@@ -638,19 +616,20 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
 
   const forward = forwardWith()
   const transferPrepare = forwardWith({ tierGate: true })
+  const submit = forwardWith({ is: 'send' })
   routes.get('/:accountKey/funding', forwardWith(chain ? { timeoutMs: (c, row) => (fundingRpcUrls(c.env, row.chain_id).length > 0 ? FUNDING_TIMEOUT_MS : OPERATOR_TIMEOUT_MS), fallback: (c, row) => chainFundingResponse(c, row, chain) } : {}))
   routes.get('/:accountKey/ops', forward)
   routes.get('/:accountKey/withdraw-assets', forward)
   routes.get('/:accountKey/bridge-out', forward)
   routes.get('/:accountKey/ethereum-sibling', forward)
-  routes.post('/:accountKey/approval', forwardWith({ asks: true, guard: askedOf, timeoutMs: () => ASK_TIMEOUT_MS }))
+  routes.post('/:accountKey/approval', forwardWith({ is: 'question', guard: askedOf, timeoutMs: () => ASK_TIMEOUT_MS }))
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
     routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
-    routes.post(`/:accountKey/${action}`, forward)
+    routes.post(`/:accountKey/${action}`, submit)
   }
   if (guards) {
     routes.post('/:accountKey/strategy-move/prepare', forwardWith({ guard: guards.strategyMove.prepare }))
-    routes.post('/:accountKey/strategy-move', forwardWith({ guard: guards.strategyMove.submit }))
+    routes.post('/:accountKey/strategy-move', forwardWith({ is: 'send', guard: guards.strategyMove.submit }))
   }
   return routes
 }

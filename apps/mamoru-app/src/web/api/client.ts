@@ -293,35 +293,20 @@ const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
 
 /**
- * An answer that says that nothing left: a refusal, or Mamoru's own word that it could not (503). The Worker's rule for what the operator
- * answers (`nothingSent`) asks a 4xx for a code as well. Here one without it is the Worker's own, from before it passes anything on (an
- * account that is not of who is signed in), or of what stands in front of it.
+ * otto/mamoru#680: a signed action, sent once. It is an answer only when it is what this very approval became. An operator that names its
+ * approvals (44 hex) names it in what it answers as well; one of before says none. Anything else, an error included, says nothing for
+ * certain of what left: who sent it asks (lib/lost-answer.ts).
  */
-const refused = (e: unknown): boolean => e instanceof ApiRequestError && ((e.status >= 400 && e.status < 500) || (e.status === 503 && !!e.code && e.code !== 'OPERATOR_ERROR'))
-
-/**
- * otto/mamoru#680: a signed action, sent once. A cut connection, half an answer, a proxy's page or a failure along the way do not say
- * what came of it: it may be on its way, and the flow that sent it looks for it (lib/lost-answer.ts). Nor does a 200 with something else in it.
- */
-async function send<T>(path: string, body: unknown, is: (v: unknown, prepareId: unknown) => boolean): Promise<T> {
-  // The browser may be wrong about being offline, so a small read decides, before anything signed leaves: any answer to it will do.
-  if (typeof navigator !== 'undefined' && navigator.onLine === false)
-    await request('/api/config').catch((e: unknown) => {
-      if (!(e instanceof ApiRequestError || e instanceof SyntaxError)) throw new ApiRequestError(0, { error: 'You are offline. Try again when you are back.', code: 'OFFLINE' })
-    })
-  try {
-    const answer = await post<T>(path, body)
-    if (is(answer, (body as { prepareId?: unknown }).prepareId)) return answer
-  } catch (e) {
-    if (refused(e)) throw e
-  }
+async function send<T extends { prepareId?: string }>(path: string, body: { prepareId: string }, is: (v: T) => boolean): Promise<T> {
+  const answer = await post<T>(path, body)
+  const named = answer?.prepareId
+  if (is(answer) && (named === body.prepareId || (named === undefined && !/^[0-9a-f]{44}$/.test(body.prepareId)))) return answer
   throw new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })
 }
-/** The operation of this approval. An operator from before they had names says none. */
-const sendOp = (path: string, body: unknown) => send<OpView>(path, body, (v, prepareId) => isOpView(v) && (v.prepareId === undefined || v.prepareId === prepareId))
+const sendOp = (path: string, body: { prepareId: string }) => send<OpView>(path, body, isOpView)
 /** The move that was approved, as its own status has it. */
-const sendMove = <T extends BridgeOutView | EthereumSiblingView>(path: string, body: unknown, of: (v: T) => { state: string } | null | undefined) =>
-  send<T>(path, body, (v) => !!v && isMoveState(of(v as T)?.state))
+const sendMove = <T extends BridgeOutView | EthereumSiblingView>(path: string, body: { prepareId: string }, of: (v: T) => { state: string } | null | undefined) =>
+  send<T>(path, body, (v) => !!v && isMoveState(of(v)?.state))
 
 /**
  * otto/mamoru#155 (security review on 1c54819): the client boundary, where a prepare response's `divergence` is

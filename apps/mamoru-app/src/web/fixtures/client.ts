@@ -594,11 +594,12 @@ if (wtop === 'flight' || wtop === 'done') {
 // ?lost=landed|failed|never|unchecked (dev only, otto/mamoru#680): the answer to what the owner approved never comes, and for 6 s it is
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
 // through; `never`: it was not sent. `unchecked`: nobody can say. &slowly: that the answer never comes is known after a minute.
-// ?sent=failed: answered, and it did not go through.
+// ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left; &slowsend=<ms>: that takes so long.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
 const LATER_MS = 6_000
 const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
+const refused = answerAs?.get('sent') === 'refused' ? <T>(): Promise<T> => later(null, Number(answerAs.get('slowsend') ?? 0)).then(() => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))) : null
 function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, prepareId, kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }
@@ -613,6 +614,7 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   const id = liveState.prepared
   const amount = kind === 'transfer' ? String(liveState.transferUsdc) : undefined
   leftAt.set(id, Date.now())
+  if (refused) return refused()
   if (answerAs?.get('sent') === 'failed') return delay(didNot(kind, id, amount))
   const taken = () => {
     const op = Object.assign(take(), { prepareId: id })
@@ -623,9 +625,9 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   if (lostAs === 'landed' || lostAs === 'failed') setTimeout(() => (lostAs === 'failed' ? didNot(kind, id, amount) : taken()), LATER_MS)
   return unanswered()
 }
-/** What the Worker says of an approval. */
-function cameOf(id: string): Promise<unknown> {
-  const op = [...liveState.ops, ...monadState.ops, ...(strategies?.ops() ?? [])].find((o) => o.prepareId === id)
+/** What the Worker says of an approval of this account. */
+function cameOf(k: string, id: string): Promise<unknown> {
+  const op = (isMonad(k) ? monadState.ops : [...liveState.ops, ...(strategies?.ops() ?? [])]).find((o) => o.prepareId === id)
   if (op) return delay({ state: 'sent', prepareId: id, op: { ...op } })
   if (movedBy === id) return delay({ state: 'sent', prepareId: id, move: { kind: 'bridge-out', state: liveState.bridge.route!.state } })
   if (lostAs === 'unchecked') return delay(null).then(() => Promise.reject(new ApiRequestError(502, { error: 'Mamoru could not check that approval.', code: 'APPROVAL_NOT_CHECKED' })))
@@ -640,6 +642,7 @@ if ((lostAs === 'landed' || lostAs === 'failed') && typeof localStorage !== 'und
       if (isMove(l.kind) || l.state === 'asked' || liveState.ops.some((o) => o.prepareId === l.id)) continue
       const op = lostAs === 'failed' ? didNot(ROW[l.kind], l.id, l.amountUsdc) : Object.assign(fixtureOp(ROW[l.kind], () => undefined), { prepareId: l.id })
       if (l.amountUsdc) op.amountUsdc = l.amountUsdc
+      if (isMonad(l.accountKey)) monadState.ops.push(liveState.ops.pop()!)
     }
   }, LATER_MS)
 }
@@ -905,6 +908,7 @@ export const fixtureClient: ApiClient = {
     delay({ ...fixtureTx(['Move 150.00 USDC from Ethereum to this same account on Base', 'You receive 149.98 USDC on Base, in about 2 s', 'Bridge: Across, fee 0.02 USDC. Mamoru pays the Ethereum gas']), chainId: 1, route: { outputUsdc: '149980000', feeUsdc: '20000', fillSec: 2 } }),
   bridgeOut: () => {
     leftAt.set(liveState.prepared, Date.now())
+    if (refused) return refused()
     if (lostAs === 'never' || lostAs === 'unchecked') return unanswered()
     movedBy = liveState.prepared
     liveState.ethereumUsdc = '0'
@@ -917,7 +921,7 @@ export const fixtureClient: ApiClient = {
     return lostAs ? unanswered() : delay(liveState.bridge)
   },
   bridgeOutStatus: () => delay(liveState.bridge),
-  approval: (_k, id) => cameOf(id),
+  approval: cameOf,
   ethConvertPrepare: () =>
     delay({
       ...fixtureTx(['Convert 0.05537835 ETH to USDC, in this same account on Ethereum', 'You get about 128.14 USDC, at least 127.50 or nothing changes', 'Swap: Uniswap, ETH/USDC 0.05% pool. Mamoru pays the Ethereum gas. Then Move to Base takes the USDC']),

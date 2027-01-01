@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { AccountContext, ApprovalAnswer } from '@mamoru/domain'
-import type { BridgeOut } from './bridge-out.ts'
+import type { Moves } from './bridge-out.ts'
 import { HttpError, type Operator } from './operator.ts'
 
 // otto/mamoru#680: an app that lost the answer to an approval asks what came of it, by its id. The question also closes it: what was
@@ -43,15 +43,17 @@ export class InHand {
 /**
  * What came of an approval of this account. Nothing is waited for in here: a submit that arrives with the question came before all of
  * it, and has its mark, or comes after, and finds nothing prepared. An id of another account, a malformed one and one that never was
- * are all "never".
+ * are all "never". One that is not asked about is left as it is.
  */
-export function approvalAsked(ctx: AccountContext, prepareId: unknown, op: Operator, bridge: BridgeOut | null, hands: InHand): ApprovalAnswer {
+export function approvalAsked(ctx: AccountContext, prepareId: unknown, op: Operator, moves: Moves | null, hands: InHand): ApprovalAnswer {
   const id = typeof prepareId === 'string' ? prepareId : ''
-  const sent = op.approvalSent(ctx, id) ?? bridge?.approvalSent(ctx.accountKey, id)
+  const sent = op.approvalSent(ctx, id) ?? moves?.approvalSent(ctx.accountKey, id)
   if (sent) return sent
   if (hands.has(ctx.accountKey, id)) return { state: 'in-hand' }
+  const notKept = () => new HttpError(409, 'APPROVAL_NOT_KEPT', 'what came of that approval is not known here')
+  if (unasked(id)) throw notKept()
   op.dropApproval(ctx.accountKey, id)
-  bridge?.dropApproval(ctx.accountKey, id)
-  if (unasked(id) || bridge?.mayHaveSent(ctx.accountKey, id)) throw new HttpError(409, 'APPROVAL_NOT_KEPT', 'what came of that approval is not known here')
+  moves?.dropApproval(ctx.accountKey, id)
+  if (moves?.mayHaveSent(ctx.accountKey, id)) throw notKept()
   return { state: 'never' }
 }

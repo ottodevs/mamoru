@@ -69,7 +69,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   }, [qc, api, accountKey])
   // otto/mamoru#680: the answer to a transaction was lost, in this page or in one before it. Nothing is signed while it is looked for,
   // and the stage says what came of it. One that did not arrive is of no matter to a choice that takes no transaction.
-  const found = useLostSends(accountKey).find((l) => l.kind === 'strategy')
+  const found = useLostSends(accountKey).find((l) => l.kind === 'strategy' && l.state !== 'asked')
   const lost = found && isOver(found) && !move ? undefined : found
   useSaidHere([lost?.id])
   const last = useRef<LostSend | undefined>(undefined)

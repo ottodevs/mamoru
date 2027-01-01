@@ -27,7 +27,7 @@ import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
 import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
-import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
+import { BridgeOut, ETHEREUM_CHAIN_ID, keptMoves, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { historyCapFor } from './history-cap.ts'
@@ -1458,7 +1458,7 @@ export async function bootOperator(o: BootOptions) {
   }
   // otto/mamoru#523: every relayer this boot built refuses in a shadow, checked before anything serves or reviews.
   if (o.shadow) assertShadowRelayers(relayers)
-  const server = startServer(operator, { secret: o.secret, hostname: o.hostname ?? '127.0.0.1', ...(o.shadow ? { shadow: true } : {}), port: o.port ?? 8787, rpcMetrics, quota, rpcCache: () => ({ chain: proxy.cacheStats(), monad: monadProxy?.cacheStats() ?? null, l1: l1Proxy?.cacheStats() ?? null }), chainTail: () => proxy.tail(), gitSha, bootedAt, snapshot: snapshot ?? monadSnapshot, bridgeOut, ...(o.httpIdleTimeoutSec !== undefined ? { idleTimeoutSec: o.httpIdleTimeoutSec } : {}) })
+  const server = startServer(operator, { secret: o.secret, hostname: o.hostname ?? '127.0.0.1', ...(o.shadow ? { shadow: true } : {}), port: o.port ?? 8787, rpcMetrics, quota, rpcCache: () => ({ chain: proxy.cacheStats(), monad: monadProxy?.cacheStats() ?? null, l1: l1Proxy?.cacheStats() ?? null }), chainTail: () => proxy.tail(), gitSha, bootedAt, snapshot: snapshot ?? monadSnapshot, bridgeOut, keptMoves: bridgeOut ? null : keptMoves(o.stateDir), ...(o.httpIdleTimeoutSec !== undefined ? { idleTimeoutSec: o.httpIdleTimeoutSec } : {}) })
   const eth = await client.getBalance({ address: relayer.address })
   console.log(`[operator] chain ${chainId} live=${live} policy ${policy.policyId} relayer ${relayer.address} (${eth} wei) sha ${gitSha} on http://${server.hostname}:${server.port}`)
   // Base keeps its boot line byte for byte; any other chain says whose contracts it reads and the relayer's unit.

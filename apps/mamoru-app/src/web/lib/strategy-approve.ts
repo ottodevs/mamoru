@@ -3,7 +3,7 @@
 import type { OpView, OwnerTxToSign, SignInRequest, StrategyChallenge, StrategyView } from '@mamoru/domain'
 import type { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
-import { answerLost, approveOnce, lostCopy } from './lost-answer.ts'
+import { approveOnce, lostCopy, SearchOver } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { promptProblemOf, type PasskeyProblem } from './passkey-problem.ts'
 import { askedFor, assertPasskey, base64urlDecode, hexToBytes, storedCredential } from './passkey-sign.ts'
@@ -84,11 +84,17 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
     if ('tx' in asked) {
       const { prepareId, strategyMove } = asked.tx
       const send = (proof: Proof) => api.strategyMove(accountKey, { prepareId, ...proof, strategyMove })
-      // A lost answer is told at once: the search goes on by itself, and the stage hears how it ends from what is kept.
-      const op = await new Promise<OpView>((done, lost) => {
-        const onLost = () => lost(new ApiRequestError(504, { error: lostCopy.checking('strategy'), code: 'SEND_UNKNOWN' }))
-        approveOnce({ api, qc: d.qc, what: { id: prepareId, accountKey, kind: 'strategy' }, sign: d.sign, send, signal: d.signal, onSend, onLost }).then(done, lost)
+      // That nobody knows yet is told at once: the search goes on by itself, and the stage hears how it ends from what is kept.
+      const op = await new Promise<OpView | null>((done, failed) => {
+        let told = false
+        const onLost = () => ((told = true), done(null))
+        approveOnce({ api, qc: d.qc, what: { id: prepareId, accountKey, kind: 'strategy' }, sign: d.sign, send, signal: d.signal, onSend, onLost }).then(done, (e: unknown) => {
+          // Why it was refused is not kept: the stage that is still open hears it from here.
+          if (told && e instanceof SearchOver && e.refusal) pendingApproval.set(accountKey, { state: 'refused', message: e.message })
+          failed(e)
+        })
       })
+      if (!op) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') }
       if (op.state === 'failed') no = copy.review.failed
     } else {
       const proof = await d.sign(d.signal)
@@ -103,8 +109,11 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
       const prompt = promptProblemOf(e)
       return prompt ? { ok: false, sent: false, message: null, prompt } : { ok: false, sent: false, message: errorText(e) }
     }
-    if (answerLost(e) && 'tx' in asked) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') }
-    if (saidNo(e)) no = e.message
+    if ('tx' in asked) {
+      // The session ended before anybody knew, or the stage was closed and Home says it.
+      if (!(e instanceof SearchOver && e.refusal)) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') }
+      no = e.message
+    } else if (saidNo(e)) no = e.message
     else answered = false
   }
   // Also when it came too late (STRATEGY_CHALLENGE_EXPIRED): what the account runs is read before anybody is asked to

@@ -4,7 +4,7 @@ import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
-import { approveOnce, lostCopy, lostSends } from '../../src/web/lib/lost-answer.ts'
+import { lostCopy, lostSends } from '../../src/web/lib/lost-answer.ts'
 import { approveStrategy, askToSign, outcomeOf, pendingApproval, type Asked } from '../../src/web/lib/strategy-approve.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
@@ -22,14 +22,14 @@ const seen = (id: number, strategy: 'vault' | 'policy'): StrategyView => {
 const NONE: StrategyView = { choice: null, keptPools: false, choices: [] }
 
 /** `answer`: what the send does. `after`: what the Worker says when it is read again (null: it could not be read). */
-function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView | null, over: { before?: number; sign?: (closes: AbortSignal) => Promise<typeof PROOF>; signal?: AbortSignal } = {}) {
+function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView | null, over: { before?: number; sign?: (closes: AbortSignal) => Promise<typeof PROOF>; signal?: AbortSignal; /** What Mamoru says of the approval, when it is asked. */ came?: () => Promise<unknown> } = {}) {
   const sent: unknown[] = []
   let reads = 0
   const send = (kind: string) => (_k: string, body: unknown) => {
     sent.push([kind, body])
     return answer()
   }
-  const api = { strategyChoose: send('choose'), strategyMove: send('move'), ops: async () => ({ ops: [] }), approval: async () => ({ state: 'in-hand' }) } as unknown as ApiClient
+  const api = { strategyChoose: send('choose'), strategyMove: send('move'), ops: async () => ({ ops: [] }), approval: over.came ?? (async () => ({ state: 'never' })) } as unknown as ApiClient
   const run = approveStrategy({
     api, qc: new QueryClient(), accountKey: 'k', asked, before: over.before ?? 0, signal: over.signal ?? new AbortController().signal, sign: over.sign ?? (async () => PROOF),
     read: async () => {
@@ -86,7 +86,7 @@ describe('the first 70 / 30', () => {
   })
   // otto/mamoru#680: it was said that Mamoru was checking it, and nothing looked.
   test('whose answer was lost is asked about, and nobody says before that what came of it', async () => {
-    const { result, reads } = await world(transaction(), refuse(504, 'SEND_UNKNOWN'), seen(1, 'policy'))
+    const { result, reads } = await world(transaction(), refuse(504, 'SEND_UNKNOWN'), seen(1, 'policy'), { came: async () => ({ state: 'in-hand' }) })
     expect(result).toEqual({ ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') })
     expect(reads).toBe(0)
     expect(lostSends.get('k')).toMatchObject([{ id: 'p0', kind: 'strategy', state: 'lost' }])
@@ -96,6 +96,22 @@ describe('the first 70 / 30', () => {
     await world(transaction(), yes, seen(1, 'policy'))
     await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE)
     expect(lostSends.get('k')).toEqual([])
+  })
+  // Once it was signed, only Mamoru's word that it was not sent makes a refusal of it.
+  test('that was refused, and nobody knows yet whether it left: it is checked, and then the stage that is open says why', async () => {
+    for (const closed of [false, true]) {
+      const stage = new AbortController()
+      let known: (v: unknown) => void = () => undefined
+      const { result } = await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE, { signal: stage.signal, came: () => new Promise((r) => (known = r)) })
+      expect(result).toMatchObject({ lost: true, message: lostCopy.checking('strategy') })
+      if (closed) stage.abort()
+      known({ state: 'never' })
+      await new Promise((r) => setTimeout(r, 5))
+      // Closed over it: Home says that it was not sent.
+      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', message: 'said PAUSE_STATE_CHANGED' }, []])
+      pendingApproval.set('k', null)
+      for (const l of lostSends.get('k')) lostSends.drop(l.id)
+    }
   })
   test('that did not run is never called done, even if the choice was kept', async () => {
     const failed = async () => ({ state: 'failed' })
@@ -124,8 +140,14 @@ describe('nothing is sent', () => {
     expect(await none(assertion(), { sign: closed })).toMatchObject({ message: null, prompt: { kind: 'cancelled' } })
   })
   test('when the same is approved in another tab: it says where', async () => {
-    void approveOnce({ api: {} as never, qc: new QueryClient(), what: { id: 'p1', accountKey: 'k', kind: 'strategy' }, sign: () => new Promise(() => undefined), send: async () => 0 })
-    expect(await none(transaction(), {})).toEqual({ ok: false, sent: false, message: lostCopy.elsewhere })
+    const was = Object.getOwnPropertyDescriptor(navigator, 'locks')
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_n: string, _o: unknown, run: (l: null) => unknown) => run(null) } })
+    try {
+      expect(await none(transaction(), { sign: () => new Promise(() => undefined) })).toEqual({ ok: false, sent: false, message: lostCopy.elsewhere })
+    } finally {
+      if (was) Object.defineProperty(navigator, 'locks', was)
+      else delete (navigator as { locks?: unknown }).locks
+    }
   })
   test('when the stage closes over the prompt, answered or not', async () => {
     for (const asked of [assertion, transaction]) for (const end of [async () => PROOF, () => Promise.reject(new DOMException('gone', 'AbortError'))]) {

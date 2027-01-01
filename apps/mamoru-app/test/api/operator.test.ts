@@ -142,17 +142,11 @@ describe('operator proxy', () => {
     expect(await res.json()).toMatchObject({ code: 'OPERATOR_UNAVAILABLE' })
   })
 
-  // otto/mamoru#680: a signed action whose answer was lost may be on its way. Only what the operator itself says, or a request
-  // that never left the Worker, may say that nothing was sent.
+  // otto/mamoru#680: a signed action whose answer was lost may be on its way, and the Worker never says that nothing was sent.
   const SENDS = ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']
-  const html = (status: number) => new Response('<html>error</html>', { status, headers: { 'content-type': 'text/html' } })
   const LOST: [string, () => Response][] = [
     ['no answer at all', () => { throw new TypeError('connect ECONNRESET') }],
     ['a timeout', () => { throw new DOMException('The operation timed out.', 'TimeoutError') }],
-    ['a gateway that gave up', () => html(524)],
-    ['a gateway with JSON of its own', () => Response.json({ error: 'Bad gateway' }, { status: 502 })],
-    ['a page in place of the operator', () => html(403)],
-    ['an error the operator did not expect', () => Response.json({ error: 'internal error', code: 'OPERATOR_ERROR' }, { status: 500 })],
   ]
   for (const [what, reply] of LOST) {
     test(`a signed action with ${what}: unknown, never "nothing was sent"`, async () => {
@@ -170,28 +164,22 @@ describe('operator proxy', () => {
     })
   }
 
-  test("a signed action the operator refuses: its own words, as they came", async () => {
-    for (const [status, code] of [[409, 'INSUFFICIENT_FUNDS'], [410, 'PREPARE_EXPIRED'], [429, 'RATE_LIMITED'], [503, 'REMOTE_UNAVAILABLE']] as const) {
-      const op = fakeOperator(() => Response.json({ error: 'no', code }, { status }))
+  test('an answer that did come goes on as it came, a failure too: what it means is not for the Worker to say', async () => {
+    for (const [status, body] of [[409, { error: 'no', code: 'INSUFFICIENT_FUNDS' }], [503, { error: 'no', code: 'REMOTE_UNAVAILABLE' }], [502, { error: 'no', code: 'BRIDGE_FAILED' }], [500, { error: 'no', code: 'OPERATOR_ERROR' }], [524, { error: 'a gateway' }]] as const) {
+      const op = fakeOperator(() => Response.json(body, { status }))
       const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
       const { cookie, owner } = await onboard(h)
-      const res = await h.post(`/api/accounts/${owner.accountKey}/transfer`, {}, { cookie })
-      expect([res.status, await res.json()]).toEqual([status, { error: 'no', code }])
+      for (const path of ['transfer', 'bridge-out', 'bridge-out/prepare']) {
+        const res = await h.post(`/api/accounts/${owner.accountKey}/${path}`, {}, { cookie })
+        expect([path, res.status, await res.json()]).toEqual([path, status, body])
+      }
     }
   })
 
-  // Its own word, and it does not say that nothing left: it comes from sending, or from what it did after (otto/mamoru#680).
-  test('a submit that failed along the way: not known, whatever the operator calls it', async () => {
-    for (const [status, code] of [[502, 'BRIDGE_FAILED'], [502, 'CONVERT_FAILED'], [502, 'SIBLING_FAILED'], [502, 'SIGNER_CREATE_FAILED'], [503, 'OPERATOR_ERROR'], [500, 'ANY']] as const) {
-      const op = fakeOperator(() => Response.json({ error: 'no', code }, { status }))
-      const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
-      const { cookie, owner } = await onboard(h)
-      const sent = await h.post(`/api/accounts/${owner.accountKey}/bridge-out`, {}, { cookie })
-      expect([code, sent.status, ((await sent.json()) as { code: string }).code]).toEqual([code, 504, 'SEND_UNKNOWN'])
-      // A prepare sends nothing: its own words, as they came.
-      const prepared = await h.post(`/api/accounts/${owner.accountKey}/bridge-out/prepare`, {}, { cookie })
-      expect(await prepared.json()).toEqual({ error: 'no', code })
-    }
+  test('only a signed action is ever "being checked": a question, or a path that is no submit, without an answer is not', async () => {
+    const h = harness(undefined, { env: LIVE, operatorFetch: async () => { throw new TypeError('connect ECONNRESET') } })
+    const { cookie, owner } = await onboard(h)
+    for (const [path, body] of [['approval', { prepareId: 'x' }], ['transfer/prepare', {}], ['stop/prepare', {}]] as const) expect([path, ((await (await h.post(`/api/accounts/${owner.accountKey}/${path}`, body, { cookie })).json()) as { code: string }).code]).toEqual([path, 'OPERATOR_UNAVAILABLE'])
   })
 
   test('a prepare without an answer, and a send that never left: Mamoru is not answering', async () => {

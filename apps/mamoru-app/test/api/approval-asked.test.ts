@@ -121,7 +121,9 @@ describe('what came of an approval, through the Worker', () => {
       .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, remote_json)
         SELECT ?, user_id, 143, ?, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, '{"chainId":143}' FROM accounts WHERE account_key = ?`)
       .run(key, `0x${'5a7e'.repeat(10)}`, a.accountKey)
+    // A sale there: prepared, sent and asked about at the same one.
+    for (const path of ['monad-sell/prepare', 'monad-sell']) await w.h.post(`/api/accounts/${key}/${path}`, { prepareId: ID }, { cookie: a.cookie })
     expect((await a.ask(undefined, { key })).body).toEqual({ state: 'in-hand' })
-    expect(w.seen.map((s) => new URL(s.url).host)).toEqual(['operator-monad.test'])
+    expect(w.seen.map((s) => new URL(s.url).href)).toEqual(['monad-sell/prepare', 'monad-sell', 'approval'].map((path) => `https://operator-monad.test/api/accounts/${key}/${path}`))
   })
 })

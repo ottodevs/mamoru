@@ -1,17 +1,18 @@
 // otto/mamoru#680: an app that lost the answer to an approval asks what came of it by its id: sent, in hand, or never. Over the real
 // server, operator and BridgeOut, with fake chains (owner-world.ts for Base, `ethereum` below).
-import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { toHex, type Hex } from 'viem'
-import { readApproval, type AccountContext, type Address, type ApprovalAnswer, type OwnerTxToSign } from '@mamoru/domain'
+import { encodeEventTopics, erc20Abi, toHex, type Hex } from 'viem'
+import { readApproval, type AccountContext, type Address, type ApprovalAnswer, type OpView, type OwnerTxToSign } from '@mamoru/domain'
 import { address, ethereumRegistry } from '@mamoru/registry'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { pinTestA1 } from '../../../packages/account/one-auth/pin-fixture.ts'
 import { approvalAsked, approvalId, InHand, preparedAt } from '../src/approvals.ts'
-import { BridgeOut, ENDED_KEPT, L1_USDC, type AccountAbstraction } from '../src/bridge-out.ts'
+import { bootOperator } from '../src/boot.ts'
+import { BridgeOut, ENDED_KEPT, keptMoves, L1_USDC, type AccountAbstraction } from '../src/bridge-out.ts'
 import { Operator } from '../src/operator.ts'
 import { StateStore } from '../src/state.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
@@ -66,9 +67,11 @@ function ethereum(o: { dir?: string; userOps?: boolean } = {}) {
       onSigned?.(hash, s.sends)
       onSent?.(hash)
       s.nonce++
-      return { hash, receipt: { status: 'success', gasUsed: 100_000n, effectiveGasPrice: 1_000_000n, blockNumber: 90n, logs: [] } as never }
+      return { hash, receipt: { status: 'success', gasUsed: 100_000n, effectiveGasPrice: 1_000_000n, blockNumber: 90n, logs: [arrives] } as never }
     },
   }
+  // Enough USDC for any conversion, in each receipt.
+  const arrives = { address: L1_USDC, topics: encodeEventTopics({ abi: erc20Abi, eventName: 'Transfer', args: { from: TO, to: ctx.address as Address } }), data: toHex(10n ** 12n, { size: 32 }) }
   const fields = { paymaster: address('EntryPointV07', ethereumRegistry), paymasterVerificationGasLimit: 100_000n, paymasterPostOpGasLimit: 50_000n, paymasterData: '0x' as Hex }
   const aa = {
     bundler: { gasPrice: async () => null, estimate: async () => null, send: async () => (leaves(), Promise.reject(new Error('the bundler stopped answering'))), receipt: async () => null },
@@ -88,22 +91,25 @@ function ethereum(o: { dir?: string; userOps?: boolean } = {}) {
     bo.homeOwnersNow = async (c) => c.owners as Address[]
     return bo
   }
-  return { bo: boot(), boot, s, file: join(dir, 'bridge-out.json'), journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')) }
+  return { bo: boot(), boot, s, dir, file: join(dir, 'bridge-out.json'), journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')) }
 }
 type E = ReturnType<typeof ethereum>
 
 function served(op: Operator, bridgeOut: BridgeOut | null, admission = {}) {
   const server = startServer(op, { secret: SECRET, hostname: '127.0.0.1', port: 0, rpcMetrics: { snapshot: () => ({}) } as never, gitSha: 'abc', bootedAt: Date.now(), bridgeOut, admission })
+  return at(`http://127.0.0.1:${server.port}`, () => server.stop(true))
+}
+function at(origin: string, stop: () => unknown) {
   const call = async (path: string, body: unknown, c: AccountContext = ctx, o: { secret?: string; method?: string; key?: string } = {}) => {
     const url = `/api/accounts/${o.key ?? c.accountKey}/${path}`
     const method = o.method ?? 'POST'
     const text = method === 'POST' ? JSON.stringify(body) : ''
     const header = Buffer.from(JSON.stringify(c)).toString('base64url')
     const ts = Math.floor(Date.now() / 1000).toString()
-    const res = await fetch(`http://127.0.0.1:${server.port}${url}`, { method, headers: { 'x-mamoru-account': header, 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(o.secret ?? SECRET, method, url, header, text, ts) }, ...(text ? { body: text } : {}) })
+    const res = await fetch(`${origin}${url}`, { method, headers: { 'x-mamoru-account': header, 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(o.secret ?? SECRET, method, url, header, text, ts) }, ...(text ? { body: text } : {}) })
     return { status: res.status, body: (await res.json()) as Record<string, unknown> }
   }
-  return { call, ask: (prepareId: unknown, c?: AccountContext) => call('approval', { prepareId }, c), stop: () => server.stop(true) }
+  return { call, ask: (prepareId: unknown, c?: AccountContext) => call('approval', { prepareId }, c), stop }
 }
 async function over<T>(at: ReturnType<typeof served>, f: (at: ReturnType<typeof served>) => Promise<T>): Promise<T> {
   try {
@@ -116,12 +122,25 @@ async function over<T>(at: ReturnType<typeof served>, f: (at: ReturnType<typeof 
 type W = ReturnType<typeof world>
 type Flow = { name: string; path: string; usdc?: bigint; userOps?: true; before?: (w: W) => Promise<unknown>; prepare: (w: W, e: E) => Promise<{ prepareId: string; safeTxHash: Hex }>; kind: string }
 const started = async ({ op }: W) => op.submit(ctx, 'activate', sign(await op.prepareActivate(ctx)))
+/** What the change of strategy, the sale on Monad and the return home are at their submit: prepared as the renewal, withdrawal or stop that they run as. */
+type Inside = { prepared: Map<string, Record<string, unknown>>; strategyMoveTarget: () => Promise<unknown> }
+const as = async (w: W, tx: Promise<OwnerTxToSign>, of: Record<string, unknown>) => {
+  const t = await tx
+  const inside = w.op as unknown as Inside
+  Object.assign(inside.prepared.get(t.prepareId)!, of)
+  // Who may choose it is the Worker's and its own tests' (strategy-move-618.test.ts).
+  inside.strategyMoveTarget = async () => ({})
+  return t
+}
 const FLOWS: Flow[] = [
   { name: 'a start', path: 'activate', prepare: ({ op }) => op.prepareActivate(ctx), kind: 'activate' },
   { name: 'a start that waits for its money', path: 'activate', usdc: 0n, prepare: ({ op }) => op.prepareActivate(ctx), kind: 'activate' },
   { name: 'a withdrawal', path: 'transfer', before: started, prepare: async ({ op }) => (await op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })).ownerTx, kind: 'transfer' },
   { name: 'a stop', path: 'stop', before: started, prepare: ({ op }) => op.prepareStop(ctx), kind: 'exit' },
   { name: 'a renewal', path: 'renew', before: started, prepare: ({ op }) => op.prepareRenew(ctx), kind: 'renew' },
+  { name: 'a change of strategy', path: 'strategy-move', before: started, prepare: (w) => as(w, w.op.prepareRenew(ctx), { strategyMove: {} }), kind: 'renew' },
+  { name: 'a sale on Monad', path: 'monad-sell', before: started, prepare: (w) => as(w, w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' }).then((p) => p.ownerTx), { monadSell: { input: {}, safeTxHash: '0x' } }), kind: 'reduce' },
+  { name: 'a return home', path: 'return-home', before: started, prepare: (w) => as(w, w.op.prepareStop(ctx), { returnHome: { input: {}, safeTxHash: '0x' } }), kind: 'exit' },
   { name: 'a move from Ethereum', path: 'bridge-out', prepare: (_, { bo }) => bo.prepare(ctx), kind: 'bridge-out' },
   { name: 'a move from Ethereum paid in USDC', path: 'bridge-out', userOps: true, prepare: (_, { bo }) => bo.prepare(ctx), kind: 'bridge-out' },
   { name: 'a conversion on Ethereum', path: 'eth-convert', prepare: (_, { bo }) => bo.prepareConvert(ctx), kind: 'eth-convert' },
@@ -169,7 +188,9 @@ describe('what came of an approval', () => {
       w.knobs.onExec = look
       e.s.leaves = look
       await over(served(w.op, e.bo), async ({ call, ask }) => {
-        await call(f.path, sign(t as OwnerTxToSign))
+        const answer = await call(f.path, sign(t as OwnerTxToSign))
+        // What is taken says whose it is, a move too.
+        expect([answer.status, answer.body.prepareId]).toEqual([200, t.prepareId])
         if (f.usdc !== 0n) expect(sent()).toBeGreaterThan(0)
         for (const d of during) expect([d, kindOf(d)]).toMatchObject([{ state: 'sent', prepareId: t.prepareId }, f.kind])
         if (f.usdc !== 0n) expect(during.length).toBeGreaterThan(0)
@@ -197,7 +218,7 @@ describe('what came of an approval', () => {
       const { w, e, t, sent } = await asked(f)
       const hands = new InHand()
       const ask = () => approvalAsked(ctx, t.prepareId, w.op, e.bo, hands).state
-      const submit: () => Promise<unknown> = { activate: () => w.op.submit(ctx, 'activate', g), transfer: () => w.op.submit(ctx, 'transfer', g), stop: () => w.op.submit(ctx, 'stop', g), renew: () => w.op.submit(ctx, 'renew', g), 'bridge-out': () => e.bo.submit(ctx, g), 'eth-convert': () => e.bo.submitConvert(ctx, g), 'ethereum-sibling': () => e.bo.submitSibling(ctx, g) }[f.path]!
+      const submit: () => Promise<unknown> = { activate: () => w.op.submit(ctx, 'activate', g), transfer: () => w.op.submit(ctx, 'transfer', g), stop: () => w.op.submit(ctx, 'stop', g), renew: () => w.op.submit(ctx, 'renew', g), 'strategy-move': () => w.op.submitStrategyMove(ctx, g), 'monad-sell': () => w.op.submitMonadSell(ctx, g), 'return-home': () => w.op.submit(ctx, 'stop', g), 'bridge-out': () => e.bo.submit(ctx, g), 'eth-convert': () => e.bo.submitConvert(ctx, g), 'ethereum-sibling': () => e.bo.submitSibling(ctx, g) }[f.path]!
       const g = sign(t as OwnerTxToSign)
       const seen: string[] = []
       await quiet(async () => {
@@ -283,6 +304,22 @@ describe('what came of an approval', () => {
   })
 })
 
+test('the operation that is answered is the one that the history shows, and not what is stored of it', async () => {
+  const w = world(10_000_000n)
+  const { out: t } = await quiet(async () => {
+    await started(w)
+    const tx = (await w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })).ownerTx
+    await w.op.submit(ctx, 'transfer', sign(tx))
+    return tx
+  })
+  const stored = w.state.accounts.k!.ops.find((o) => o.prepareId === t.prepareId)! as OpView
+  Object.assign(stored, { bridge: { state: 'sent' }, choice: { id: 7, strategy: 'vault' } })
+  Object.assign(w.op.cfg, { bridgeMonad: { view: () => ({ state: 'minted' }), pending: () => false }, strategies: { heldChoiceOf: () => ({ id: 7, strategy: 'vault' }) } })
+  const shown = w.op.ops(ctx, null).ops.find((o) => o.prepareId === t.prepareId)
+  expect(shown).toMatchObject({ bridge: { state: 'minted' }, choice: { running: true } })
+  expect(approvalAsked(ctx, t.prepareId, w.op, null, new InHand())).toEqual({ state: 'sent', prepareId: t.prepareId, op: shown! })
+})
+
 describe('which approval', () => {
   test('of another account, malformed or never prepared: the same answer, and the one of its owner goes on', async () => {
     const w = world(10_000_000n)
@@ -345,8 +382,13 @@ describe('which approval', () => {
 
   test('the ones of an earlier version, and of what nobody asks about, are not "never"', () => {
     const w = world(0n)
-    const ask = () => approvalAsked(ctx, 'ab'.repeat(16), w.op, null, new InHand())
+    const id = 'ab'.repeat(16)
+    const ask = () => approvalAsked(ctx, id, w.op, null, new InHand())
+    const { prepared } = w.op as unknown as Inside
+    prepared.set(id, { prepareId: id, accountKey: 'k' })
     expect(ask).toThrow(expect.objectContaining({ status: 409, code: 'APPROVAL_NOT_KEPT' }))
+    // And it stays prepared: the question says nothing of it and takes nothing away.
+    expect(prepared.has(id)).toBe(true)
   })
 })
 
@@ -404,6 +446,36 @@ describe('a move from Ethereum that a later one was written over', () => {
     })
   })
 
+  test('an operator that starts without Ethereum: what it moved before is known, and of the rest up to what the journal says', async () => {
+    await quiet(async () => {
+      const e = ethereum()
+      const ids = [await failed(e, 'bridge-out'), await failed(e, 'eth-convert'), await failed(e, 'bridge-out')]
+      const now = Date.now()
+      const at = (file?: unknown, when = now) => {
+        if (file !== undefined) writeFileSync(e.file, typeof file === 'string' ? file : JSON.stringify(file))
+        const moves = keptMoves(e.dir, when)
+        return (id: string) => {
+          try {
+            const a = approvalAsked(ctx, id, world(0n).op, moves, new InHand())
+            return 'move' in a ? a.move.kind : a.state
+          } catch (x) {
+            return (x as { code: string }).code
+          }
+        }
+      }
+      const j = e.journal()
+      expect(ids.map(at())).toEqual(['bridge-out', 'eth-convert', 'bridge-out'])
+      expect(at()(approvalId(now))).toBe('never')
+      // Written by an earlier version, or unreadable: nothing is known up to now.
+      const { ended: _, ...earlier } = j
+      for (const file of [earlier, { ...j, ended: { since: 'x' } }, {}, 'null', '{', '']) for (const [when, says] of [[now - 1, 'APPROVAL_NOT_KEPT'], [now + 1, 'never']] as const) expect([file, at(file)(approvalId(when))]).toEqual([file, says])
+      expect(ids.map(at(earlier))).toEqual(['APPROVAL_NOT_KEPT', 'eth-convert', 'bridge-out'])
+      // It writes nothing: the one that starts with Ethereum again finds its journal as it was.
+      expect(e.journal()).toEqual(earlier)
+      expect(keptMoves(mkdtempSync(join(tmpdir(), 'mamoru-asked-none-')))).toBeNull()
+    })
+  })
+
   test('a journal that an earlier version wrote kept none: what was prepared until now is not "never"', async () => {
     await quiet(async () => {
       const e = ethereum()
@@ -423,6 +495,34 @@ describe('a move from Ethereum that a later one was written over', () => {
         expect(ask(e.boot(), approvalId(e.s.at - 1))).toEqual(NEVER)
         expect(ask(e.boot(), lost)).toBe('APPROVAL_NOT_KEPT')
       }
+    })
+  })
+})
+
+describe('the operator as it starts', () => {
+  const nodes: (() => void)[] = []
+  afterAll(() => nodes.forEach((stop) => stop()))
+  /** One of `chain`, with no RPC of Ethereum. */
+  const boot = async (chain: number, policyId: string, stateDir: string) => {
+    const says = (r: { id: number; method: string }) => ({ jsonrpc: '2.0', id: r.id, ...(r.method === 'eth_chainId' ? { result: toHex(chain) } : r.method === 'eth_getBalance' ? { result: '0x0' } : { error: { code: -32601, message: 'stub' } }) })
+    const rpc = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async (req) => ((b) => Response.json(Array.isArray(b) ? b.map(says) : says(b)))((await req.json()) as { id: number; method: string }) })
+    const op = await bootOperator({ rpcUrl: `http://127.0.0.1:${rpc.port}/`, secret: SECRET, stateDir, port: 0, policyId })
+    nodes.push(op.stop, () => rpc.stop(true))
+    return at(op.url, () => {})
+  }
+
+  test('on Base with no Ethereum, a move that it sent is not "never"; on Monad, where there is none, what was not sent is', async () => {
+    await quiet(async () => {
+      const e = ethereum()
+      const t = await e.bo.prepare(ctx)
+      await e.bo.submit(ctx, sign(t as never))
+      const dir = mkdtempSync(join(tmpdir(), 'mamoru-asked-boot-'))
+      cpSync(e.file, join(dir, 'bridge-out.json'))
+      const base = await boot(8453, 'conservador-live-v2', dir)
+      expect((await base.ask(t.prepareId)).body).toMatchObject({ state: 'sent', move: { kind: 'bridge-out' } })
+      expect((await base.call('bridge-out', sign(t as never))).status).toBe(404)
+      const monad = await boot(143, 'lab-wmon-usdc-monad-v1', mkdtempSync(join(tmpdir(), 'mamoru-asked-monad-')))
+      expect((await monad.ask(t.prepareId, { ...ctx, chainId: 143 })).body).toEqual(NEVER)
     })
   })
 })

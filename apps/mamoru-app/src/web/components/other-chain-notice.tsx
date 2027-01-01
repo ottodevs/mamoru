@@ -1,11 +1,11 @@
-import type { BridgeOutRoute, BridgeOutToSign, EthConvert, EthConvertToSign, EthereumSiblingView, OtherChainFunds, OtherChainsView } from '@mamoru/domain'
+import type { BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, EthereumSiblingView, OtherChainFunds, OtherChainsView } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
 import { useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
-import { approveOnce, lostCopy, SearchOver, useLostMove } from '../lib/lost-answer.ts'
+import { approveOnce, lostCopy, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
@@ -123,10 +123,12 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const api = useApi()
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
+  const key = queryKeys.bridgeOut(accountKey)
   const [prepared, setPrepared] = useState<BridgeOutToSign | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
   const lost = useLostMove(accountKey, 'bridge', busy !== null)
+  const prompt = usePrompt()
   const route = status.isError ? null : (status.data?.route ?? null)
   const underway = route !== null && UNDERWAY.includes(route.state)
 
@@ -153,22 +155,23 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const view = await approveOnce({
+      const state = await approveOnce({
         api,
         qc,
         what: { id: prepared.prepareId, accountKey, kind: 'bridge' },
         sign: (signal) => signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)), signal),
-        send: (sig) => api.bridgeOut(accountKey, sig),
+        send: async (sig) => qc.setQueryData<BridgeOutView>(key, await api.bridgeOut(accountKey, sig))?.route?.state,
+        signal: prompt.next(),
       })
       setPrepared(null)
-      qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
+      if (state === 'failed' && qc.getQueryData<BridgeOutView>(key)?.route?.state !== state) setError(lostCopy.failed.bridge)
     } catch (e) {
-      // It is spent; what is said of it is what is kept.
+      // It is spent; what is said of it is why it was refused, or what is kept.
       if (e instanceof SearchOver) setPrepared(null)
-      else setError(errorText(e))
+      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
     } finally {
       setBusy(null)
-      await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.bridgeOut(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
+      await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
     }
   }
 
@@ -213,10 +216,12 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const api = useApi()
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
+  const key = queryKeys.bridgeOut(accountKey)
   const [prepared, setPrepared] = useState<EthConvertToSign | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
   const lost = useLostMove(accountKey, 'convert', busy !== null)
+  const prompt = usePrompt()
   const convert = status.isError ? null : (status.data?.convert ?? null)
   const underway = convert !== null && (convert.state === 'sending' || convert.state === 'unconfirmed')
 
@@ -243,22 +248,23 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const view = await approveOnce({
+      const state = await approveOnce({
         api,
         qc,
         what: { id: prepared.prepareId, accountKey, kind: 'convert' },
         sign: (signal) => signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)), signal),
-        send: (sig) => api.ethConvert(accountKey, sig),
+        send: async (sig) => qc.setQueryData<BridgeOutView>(key, await api.ethConvert(accountKey, sig))?.convert?.state,
+        signal: prompt.next(),
       })
       setPrepared(null)
-      qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
+      if (state === 'failed' && qc.getQueryData<BridgeOutView>(key)?.convert?.state !== state) setError(lostCopy.failed.convert)
     } catch (e) {
-      // It is spent; what is said of it is what is kept.
+      // It is spent; what is said of it is why it was refused, or what is kept.
       if (e instanceof SearchOver) setPrepared(null)
-      else setError(errorText(e))
+      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
     } finally {
       setBusy(null)
-      await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.bridgeOut(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
+      await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
     }
   }
 

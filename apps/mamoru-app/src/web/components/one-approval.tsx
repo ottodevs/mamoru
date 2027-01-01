@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { lostCopy, SearchOver, useLostMove } from '../lib/lost-answer.ts'
+import { lostCopy, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { approveSibling, nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
@@ -118,6 +118,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const lost = useLostMove(accountKey, 'sibling', busy !== null)
+  const prompt = usePrompt()
   const [error, setError] = useState<string | null>(null)
   // otto/mamoru#587: the passkey dialog goes with this notice: unmounted, or its plan moved on.
   const { report, forget } = usePasskeyReporter()
@@ -150,14 +151,14 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      await approveSibling({ api, qc, accountKey, tx: prepared })
+      await approveSibling({ api, qc, accountKey, tx: prepared, signal: prompt.next() })
       setPrepared(null)
     } catch (e) {
       // Only the prompt may open the passkey dialog; the submit has its own error and never offers a second signature.
       const problem = promptProblemOf(e)
-      if (problem) report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
-      else if (e instanceof SearchOver) setPrepared(null)
-      else setError(errorText(e))
+      if (problem) return report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
+      if (e instanceof SearchOver) setPrepared(null)
+      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.ethereumSibling(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
