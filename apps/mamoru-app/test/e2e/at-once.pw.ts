@@ -204,6 +204,21 @@ test('the first one fails and the second goes through: the first one says that i
   await expect(page.locator('.hist-row').filter({ hasText: 'Withdrawal needs another approval' })).toHaveCount(1)
 })
 
+test('the first one fails and this page hears of it after the next one was approved: it still says that the money is back', async ({ page }) => {
+  await page.clock.install()
+  await open(page, `${V7}&sent=first-fails&late=ops:60000`)
+  await expect(total(page)).toContainText(BEFORE)
+  await withdraw(page)
+  await done(page)
+  // It failed 14 s after that, and no history is in yet.
+  await page.clock.fastForward(15_000)
+  await withdraw(page)
+  await done(page)
+  await expect(notes(page)).toHaveText('On its way20.00 USDC')
+  await page.clock.fastForward(50_000)
+  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./)
+})
+
 test('a page loaded again and another tab show the same', async ({ page, context }) => {
   const demo = `${V7}&kept&lost=unchecked&slowly`
   await open(page, demo)

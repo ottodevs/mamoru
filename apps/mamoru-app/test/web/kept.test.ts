@@ -290,17 +290,18 @@ describe('when it goes', () => {
     expect(stored()).toBeNull()
   })
 
-  test('with it goes the reading that the next ones are compared with, also in this page', async () => {
-    const was = { total: 85_080_000n, block: 1, at: T0 }
+  const was = { total: 85_080_000n, block: 1, at: T0 }
+  /** When a withdrawal left from here, by this clock: noted, and what there is of it. */
+  const left = (accountKey = KEY) => withSent([], [{ id: `p-${accountKey}`, accountKey, kind: 'transfer', amountUsdc: '1000000', state: 'sent', at: T0 }])
+  const at = (accountKey = KEY) => outs([op(9, { state: 'submitted', prepareId: `p-${accountKey}`, updatedAt: new Date(T0).toISOString() })], T0)[0]!.at
+
+  test('with it goes the reading that the next ones are compared with, and when each one left, also in this page', async () => {
     const ways: [string, () => unknown][] = [
       ['signed out', () => afterSignOut(visited(), async () => undefined, async () => undefined)],
       ['locked', () => lockNow(visited(), KEY, () => undefined, async () => true)],
       ['locked elsewhere', () => afterForeignLockChange(visited(), 'locked')],
       ['another account', () => settleKept(session({ accountKey: 'acct_b' }))],
     ]
-    // And when each withdrawal left from here, by this clock.
-    const left = (accountKey = KEY) => withSent([], [{ id: `p-${accountKey}`, accountKey, kind: 'transfer', amountUsdc: '1000000', state: 'sent', at: T0 }])
-    const at = (accountKey = KEY) => outs([op(9, { state: 'submitted', prepareId: `p-${accountKey}`, updatedAt: new Date(T0).toISOString() })], T0)[0]!.at
     for (const [what, go] of ways) {
       setClear(KEY, was)
       left()
@@ -308,17 +309,21 @@ describe('when it goes', () => {
       await go()
       expect([what, clearOf(KEY), at()]).toEqual([what, null, 0])
     }
-    // The page of the account that is signed in now may have begun: what it has is its own.
-    for (const before of [() => keepAccount(visited(), KEY, lastLines), () => localStorage.clear()]) {
-      before()
-      for (const key of [KEY, 'acct_b']) setClear(key, was), left(key)
-      settleKept(session({ accountKey: 'acct_b' }))
-      expect([clearOf(KEY), at(), clearOf('acct_b'), at('acct_b'), stored()]).toEqual([null, 0, was, T0, null])
-    }
     setClear(KEY, was)
     left()
     settleKept(session())
     expect([clearOf(KEY), at()]).toEqual([was, T0])
+  })
+
+  test('the page of another account may have begun by then: what it has noted is its own, and stays', () => {
+    for (const copy of [true, false]) {
+      localStorage.clear()
+      if (copy) keepAccount(visited(), KEY, lastLines)
+      expect(stored() !== null).toBe(copy)
+      for (const key of [KEY, 'acct_b']) setClear(key, was), left(key)
+      settleKept(session({ accountKey: 'acct_b' }))
+      expect([clearOf(KEY), at(), clearOf('acct_b'), at('acct_b'), stored()]).toEqual([null, 0, was, T0, null])
+    }
   })
 
   test('with a lock, here or in another tab', async () => {
