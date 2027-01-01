@@ -111,7 +111,7 @@ test('Withdraw opens at once, and fills in and prepares nothing before the accou
   await expect(sheet).toContainText(OLD)
   await expect(sheet.getByRole('button', { name: /^max/i }).first()).toBeDisabled()
   await expect(sheet.locator('button[type=submit]')).toBeDisabled()
-  await expect(sheet.locator('button[type=submit]')).toHaveText('Preparing')
+  await expect(sheet.locator('button[type=submit]')).toHaveText('Reading your balance')
   // Nobody it paid before is suggested.
   await expect(sheet.getByPlaceholder('0x… or name.eth')).toHaveValue('')
   await sheet.getByPlaceholder('0.00').fill('10')
@@ -131,7 +131,7 @@ test('the account cannot be read: an open sheet says so, and waits no more', asy
     const sheet = page.locator('dialog[open]')
     await expect(sheet).toContainText('Could not load your balance.', { timeout: 10_000 })
     await expect(sheet.getByTestId('tab-skeleton')).toHaveCount(0)
-    await expect(sheet).not.toContainText('Preparing')
+    await expect(sheet).not.toContainText('Reading your balance')
   }
 })
 
@@ -143,6 +143,69 @@ test('the session cannot be read: what the account could do in the last visit is
   await page.waitForTimeout(4_000)
   await expect(page.getByTestId('tab-skeleton')).toHaveCount(0)
   await expect(page.getByTestId('strategy-row')).toHaveCount(0)
+})
+
+// The demo's read is tried twice each time, as the app's are.
+const band = (page: Page) => page.getByTestId('recovery-note')
+
+test('the session cannot be read for a while: it is read again, and a recovery to stop shows its band', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&recovery=base&kept')
+  await expect(band(page)).toBeVisible()
+  await page.goto('/?dashboard=v7&recovery=base&kept&down=session:4')
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  await expect(band(page)).toHaveCount(0)
+  // Two reads that failed, 5 s apart, and the third one 15 s later.
+  await expect(band(page)).toBeVisible({ timeout: 28_000 })
+  expect(await page.evaluate((k) => JSON.parse(localStorage.getItem(k)!).session.at, KEPT)).toBeGreaterThan(Date.now() - 5_000)
+})
+
+test('the connection comes back: the session is read at once', async ({ page, context }) => {
+  await visit(page, '/?dashboard=v7&recovery=base&kept')
+  await page.goto('/?dashboard=v7&recovery=base&kept&down=session:4')
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  // Past the second read that failed: the next one would be 15 s later.
+  await page.waitForTimeout(8_500)
+  await expect(band(page)).toHaveCount(0)
+  await context.setOffline(true)
+  await page.waitForTimeout(300)
+  await context.setOffline(false)
+  await expect(band(page)).toBeVisible({ timeout: 4_000 })
+})
+
+for (const how of ['offline', 'no answer'] as const)
+  test(`past the end of the session (${how}): the page of any opening without one, and the account once it is read`, async ({ page, context }) => {
+    await visit(page, '/?dashboard=v7&kept')
+    await page.evaluate((k) => {
+      const v = JSON.parse(localStorage.getItem(k)!)
+      localStorage.setItem(k, JSON.stringify({ ...v, session: { ...v.session, until: Date.now() + 20_000 } }))
+    }, KEPT)
+    await page.clock.install()
+    await page.goto(`/?dashboard=v7&kept&${how === 'offline' ? 'down=session:2' : 'late=session:600000'}`)
+    await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+    // Past the first read that failed.
+    await page.waitForTimeout(2_500)
+    if (how === 'offline') await context.setOffline(true)
+    await page.clock.fastForward(65_000)
+    await expect(total(page)).toHaveCount(0)
+    await expect(page.locator('.top-nav')).toBeVisible({ timeout: 3_000 })
+    expect(await kept(page)).toBeNull()
+    if (how === 'offline') await context.setOffline(false)
+    else await page.clock.fastForward(600_000)
+    await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  })
+
+test('a withdrawal opened on the copy stays off when the first reading is one that Withdraw does not open on', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept')
+  await page.goto('/?operatorchain&kept&late=funding:3000')
+  await page.getByTestId('withdraw-button').locator('visible=true').first().click()
+  const sheet = page.locator('dialog[open]')
+  await expect(sheet.locator('button[type=submit]')).toHaveText('Reading your balance')
+  await expect(sheet).toContainText('Withdrawals are paused until Mamoru answers. Retrying.', { timeout: 8_000 })
+  await expect(sheet.locator('button[type=submit]')).toBeDisabled()
+  await expect(sheet.locator('button[type=submit]')).toHaveText('Withdraw')
+  await expect(sheet.getByRole('button', { name: /^max/i }).first()).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('withdraw-button').locator('visible=true').first()).toBeDisabled()
 })
 
 test('a page that is not the account\'s leaves the next opening as it is', async ({ page }) => {

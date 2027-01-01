@@ -50,9 +50,10 @@ export function visitorExampleOn(config: { data?: AppConfig; isError: boolean })
   return !config.isError && config.data?.visitorExample === true
 }
 
-export function useSession(enabled = true) {
+/** `again`: when to read it once more by itself, from how the last read went (otto/mamoru#682). One reader asks for that, the one that never leaves. */
+export function useSession(enabled = true, again: (s: { status: string; dataUpdatedAt: number; errorUpdateCount: number }) => number | false = () => false) {
   const api = useApi()
-  return useQuery({ queryKey: queryKeys.session, queryFn: () => api.session(), enabled })
+  return useQuery({ queryKey: queryKeys.session, queryFn: () => api.session(), enabled, refetchInterval: (q) => again(q.state) })
 }
 
 /** A sign-in challenge kept ready, so the passkey prompt opens straight from the tap. Renewed before its 5 minutes run out. */

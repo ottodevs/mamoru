@@ -5,7 +5,7 @@ import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
-import { forgetKept, onKeptGone, onKeptOver } from '../lib/kept.ts'
+import { forgetKept, onKeptGone, onKeptOver, sessionAgain } from '../lib/kept.ts'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
 import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
@@ -43,7 +43,7 @@ export function RootLayout() {
  * changed in another tab drops this tab's cached reads first (foreignLockChange).
  */
 function LockGate() {
-  const session = useSession()
+  const session = useSession(true, sessionAgain)
   const lock = useLock()
   const qc = useQueryClient()
   // A lock dropped in another tab: nothing paints from the storage event until this tab's reads are reset and the session
@@ -58,13 +58,14 @@ function LockGate() {
     [qc],
   )
   // otto/mamoru#682: signed out in another tab, or another account there: this one reads its session again too. So does a page
-  // whose kept session is over and was not read since.
+  // whose kept session is over and was not read since, but that one holds nothing back: its read may take minutes to end on a
+  // connection that does not answer, and the page is meanwhile the one of any opening with no session read.
   useEffect(() => {
     const again = () => {
       setResync(true)
       void afterForeignLockChange(qc, 'unlocked').finally(() => setResync(false))
     }
-    const stops = [onKeptGone(() => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey, again), onKeptOver(qc, again)]
+    const stops = [onKeptGone(() => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey, again), onKeptOver(qc, () => void afterForeignLockChange(qc, 'unlocked'))]
     return () => stops.forEach((stop) => stop())
   }, [qc])
   // A session read in error keeps the gate closed even with an earlier answer cached.

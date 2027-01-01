@@ -85,6 +85,9 @@ export const homeCopy = {
   chainReading: 'Read from chain',
   chainIdleOnly: 'Idle money only, positions not read',
   noReading: 'Could not load your balance. Your money stays in your account on-chain. Retrying.',
+  // otto/mamoru#682: in the sheet of a withdrawal that was opened before this visit had read the account.
+  readingBalance: 'Reading your balance',
+  withdrawalsPaused: 'Withdrawals are paused until Mamoru answers. Retrying.',
   // otto/mamoru#198: two rates under the balance, figure over "APY · what"; sources behind (i). The names stay
   // for screen readers and the per-position table.
   monthly: 'Monthly rate',
@@ -1509,7 +1512,7 @@ function CheckingPane({ accountKey, kind, onClose }: { accountKey: string; kind:
  * (flag off): today's screen, one Max, no path sent with the prepare. Null too for an account that holds bitcoin
  * (otto/mamoru#618): a withdrawal takes from both sides (spec 020 HB-14), and the savings path would take from one.
  */
-export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null, kept = null }: { /** otto/mamoru#682: the figures are of an earlier visit, and how old. Nothing is filled in from them or prepared until this visit's are in. */ kept?: { ago?: string; failed: boolean } | null; accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null }) {
+export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null, kept = null }: { /** otto/mamoru#682: opened on the figures of an earlier visit: how old they are. Nothing is filled in from them or prepared until this visit's are in; `off`, why there are none to withdraw from. */ kept?: { ago?: string; off?: string } | null; accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null }) {
   const flow = useOwnerAction(accountKey, 'transfer')
   const tiers = savings !== null
   // The path the last prepare was sent with: what the review checks the plan against.
@@ -1674,7 +1677,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           <p className="m-0 min-h-[1.3rem] font-mono text-[0.8rem] text-stone" aria-live="polite">
             {dest.state === 'resolving' ? 'Looking up name' : dest.state === 'ok' && dest.name ? <span title={dest.address}>→ {shortHex(dest.address)}</span> : dest.state === 'invalid' && to.trim().length > 3 ? <span className="text-alert-ink">{dest.message}</span> : null}
           </p>
-          {invalid || error ? <p className="err">{invalid ?? error}</p> : kept?.failed ? <p className="err">{homeCopy.noReading}</p> : null}
+          {invalid || error ? <p className="err">{invalid ?? error}</p> : kept?.off ? <p className="err">{kept.off}</p> : null}
           {short && !invalid ? (
             <div className="flex justify-start">
               <button type="button" className="chipbtn" onClick={() => void takeFromEverything()} disabled={flow.busy !== null} data-testid="take-from-everything">
@@ -1684,7 +1687,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           ) : null}
           <div className="mt-1 sheet-acts flex justify-end">
             <button type="submit" className="cta" disabled={flow.busy !== null || dest.state === 'resolving' || !!kept}>
-              {flow.busy === 'preparing' || (kept && !kept.failed) ? 'Preparing' : homeCopy.withdraw}
+              {flow.busy === 'preparing' ? 'Preparing' : kept && !kept.off ? homeCopy.readingBalance : homeCopy.withdraw}
             </button>
           </div>
           {asset === 'JPYC' ? <p className="m-0 text-[0.78rem] text-stone">* {JPYT_CAPTION}</p> : null}
@@ -2298,6 +2301,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Stopped after running: the Working card offers the restart where Stop was, so no Start row too.
   // otto/mamoru#238: a chain read knows nothing of the engine (`active` false is "not known"): no Start, no Stop, no restart.
   const fromChain = f?.source === 'chain'
+  // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that the header's button would open on.
+  const onCopy = useRef(false)
+  if (dialog !== 'withdraw') onCopy.current = false
+  else if (kept) onCopy.current = true
+  else if (!liveDown && !fromChain) onCopy.current = false
   // Positions not read: no Working card ("nothing placed" would be a claim) and no rates, only the idle money.
   const noPositions = fromChain && f?.chainRead?.positions !== 'listed'
   const stopped = !!read && !fromChain && !read.active && whole!.f.positions.length === 0 && !inFlight && ranBefore
@@ -2839,7 +2847,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
               </div>
             )}
           </Modal>
-          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} kept={kept ? { ago: ageOf(funding.dataUpdatedAt), failed: liveDown } : null} />
+          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} kept={onCopy.current ? { ...(kept ? { ago: ageOf(funding.dataUpdatedAt) } : {}), ...(liveDown ? { off: homeCopy.noReading } : fromChain ? { off: homeCopy.withdrawalsPaused } : {}) } : null} />
           {read ? (
             <>
               <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />

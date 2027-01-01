@@ -54,6 +54,9 @@ function drop(key: string): void {
   }
 }
 
+/** After a read of the session that failed, and after each one that fails again. */
+const AGAIN_MS = [5_000, 15_000] as const
+
 /** What the page was opened with: when each read was made, and when all of it ends. */
 let opened: Partial<Record<KeptRead, number>> = {}
 let ends = 0
@@ -108,6 +111,13 @@ export function keptShown(): void {
   if (opened.funding !== undefined) drop(OPENING_KEY)
 }
 
+/**
+ * A page painted from the copy whose session could not be read: what waits for who is signed in (a recovery to stop, a signature)
+ * would never come, and nothing on the screen would say so. Read again until it is; the connection coming back reads it at once.
+ */
+export const sessionAgain = (s: { status: string; dataUpdatedAt: number; errorUpdateCount: number }): number | false =>
+  s.status === 'error' && fromKept('session', s.dataUpdatedAt) ? AGAIN_MS[s.errorUpdateCount > 1 ? 1 : 0] : false
+
 /** A page that stays open on what was kept, with no session read since (offline): it ends when the copy does. */
 export function onKeptOver(qc: QueryClient, cb: () => void, every = 60_000): () => void {
   if (!ends) return () => {}
@@ -120,6 +130,10 @@ export function onKeptOver(qc: QueryClient, cb: () => void, every = 60_000): () 
   }, every)
   return () => clearInterval(t)
 }
+
+/** Where an account, or whom it paid, is named by its address. The rest are pools and vaults. */
+const WHOSE: ReadonlySet<string> = new Set(['to', 'from', 'safe', 'recipient'])
+const LEFT_OUT: ReadonlySet<string> = new Set(['address', 'explorerUrl'])
 
 const vsIdleKey = (accountKey: string, session: SessionView) => vsIdleQuery({ vsIdle: () => Promise.reject(new Error('not read here')) }, accountKey, session.vsBenchmarks === true).queryKey
 
@@ -158,8 +172,8 @@ export function keepAccount(qc: QueryClient, accountKey: string, lines: ((ops: r
         }
       : {}),
   }
-  // No whole address, of the account or of whom it paid: money is sent only to one that was read, or written, in this visit.
-  const text = JSON.stringify(kept, (key, v: unknown) => (key === 'address' ? undefined : (key === 'to' || key === 'from') && typeof v === 'string' && /^0x[0-9a-f]{40}$/i.test(v) ? shortHex(v) : v))
+  // No whole address, of the account on any network or of whom it paid: money is sent only to one that was read, or written, in this visit.
+  const text = JSON.stringify(kept, (key, v: unknown) => (LEFT_OUT.has(key) ? undefined : WHOSE.has(key) && typeof v === 'string' && /^0x[0-9a-f]{40}$/i.test(v) ? shortHex(v) : v))
   // Full or blocked: an older copy must not stay behind a newer account.
   if (!set(KEPT_KEY, text)) forgetKept()
 }

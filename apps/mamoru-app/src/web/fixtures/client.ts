@@ -226,12 +226,18 @@ const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new U
 // &slowreads=<ms> (dev only, otto/mamoru#682): the session, the account and its history answer that late. With ?kept the browser
 // keeps the account between two visits, as the app does, and the second one shows what it paints until they are in.
 const slowReadsMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('slowreads') ?? 0) || 0 : 0
-// &late=ops:20000,funding:500 gives one of them (session, funding, ops) its own; &down=ops,session: that one does not answer.
+// &late=ops:20000,funding:500 gives one of them (session, funding, ops) its own; &down=ops,session: that one does not answer;
+// &down=session:2 (each read is tried twice): its first two tries do not.
 const readParam = (name: string): string[] => (liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get(name) ?? '').split(',').filter(Boolean) : [])
 const lateBy = Object.fromEntries(readParam('late').map((x) => x.split(':') as [string, string]))
-const downReads = readParam('down')
+const downReads = new Map(readParam('down').map((x) => [x.split(':')[0]!, Number(x.split(':')[1] ?? Infinity)] as [string, number]))
+const downNow = (name: string): boolean => {
+  const left = downReads.get(name) ?? 0
+  downReads.set(name, left - 1)
+  return left > 0
+}
 const read = <T>(name: 'session' | 'funding' | 'ops', value: () => T): Promise<T> =>
-  new Promise((done) => setTimeout(done, Number(lateBy[name] ?? slowReadsMs))).then(() => (downReads.includes(name) ? Promise.reject(new ApiRequestError(503, { error: 'Mamoru is not answering.', code: 'OPERATOR_UNAVAILABLE' })) : delay(value())))
+  new Promise((done) => setTimeout(done, Number(lateBy[name] ?? slowReadsMs))).then(() => (downNow(name) ? Promise.reject(new ApiRequestError(503, { error: 'Mamoru is not answering.', code: 'OPERATOR_UNAVAILABLE' })) : delay(value())))
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
 const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
@@ -783,7 +789,7 @@ export const fixtureClient: ApiClient = {
     operatorDown || (operatorLate && fundingReads++ > 0)
       ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'Mamoru is not answering. Try again in a minute.', code: 'OPERATOR_UNAVAILABLE' })), 150))
       : operatorChain || operatorChainIdle
-        ? delay(chainView())
+        ? read('funding', chainView)
         : read('funding', () => (isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding))),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>

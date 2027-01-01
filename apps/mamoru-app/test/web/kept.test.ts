@@ -4,9 +4,11 @@ import { QueryClient } from '@tanstack/react-query'
 import { queryKeys, vsIdleShown, vsIdleOldSince } from '../../src/web/api/queries.ts'
 import { lockNow } from '../../src/web/components/settings-menu.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
+import { dashboardV23TwoVaults, rowanFunding, withStuckTransfer } from '../../src/web/fixtures/money.ts'
+import { rowanAfterMove } from '../../src/web/fixtures/rowan-after.ts'
 import { historyRows, lastLines } from '../../src/web/lib/history.ts'
 import { SESSION_REFRESH_AFTER_SECONDS, SESSION_TTL_SECONDS } from '../../src/api/auth/device-session.ts'
-import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, openKept, OPENING_KEY, SESSION_MS, settleKept } from '../../src/web/lib/kept.ts'
+import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, openKept, OPENING_KEY, SESSION_MS, sessionAgain, settleKept } from '../../src/web/lib/kept.ts'
 import { LOCK_KEY } from '../../src/web/lib/lock.ts'
 import { historyBefore } from '../../src/web/lib/lost-answer.ts'
 import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
@@ -89,6 +91,14 @@ describe('the next visit opens painted (#682)', () => {
     const back = next().qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(KEY))!.ops
     expect(historyRows(back).map((r) => r.text)).toEqual(historyRows([paid]).map((r) => r.text))
     expect(back[0]!.to as string).toBe('0x5a7e…5a7e')
+  })
+
+  test('nor the account on another network, nor where money on its way goes', () => {
+    for (const f of [rowanFunding('flight'), rowanAfterMove(), withStuckTransfer(), dashboardV23TwoVaults()]) {
+      keepAccount(visited({ funding: f }), KEY, lastLines)
+      const whole = [f.address, ...f.money!.chains.map((c) => c.safe), ...f.money!.inFlight.flatMap((t) => (t.recipient ? [t.recipient] : []))]
+      expect(whole.filter((a) => stored()!.toLowerCase().includes(a.toLowerCase()))).toEqual([])
+    }
   })
 
   test('a field that the session has tomorrow is not kept by itself', () => {
@@ -286,6 +296,25 @@ describe('when it goes', () => {
     }
     expect(await over(false)).toEqual([1, true])
     expect(await over(true)).toEqual([0, false])
+  })
+
+  test('a session that cannot be read is read again, soon and then less often, until it is', async () => {
+    kept()
+    const { qc } = next()
+    const again = () => sessionAgain(qc.getQueryState(queryKeys.session)!)
+    const fails = () => qc.fetchQuery({ queryKey: queryKeys.session, queryFn: () => Promise.reject(new Error('down')), retry: false }).catch(() => undefined)
+    // Its first read is on its way: nothing to do yet.
+    expect(again()).toBe(false)
+    await fails()
+    expect(again()).toBe(5_000)
+    await fails()
+    await fails()
+    expect(again()).toBe(15_000)
+    await qc.fetchQuery({ queryKey: queryKeys.session, queryFn: () => session() })
+    expect(again()).toBe(false)
+    // One that this visit did read says so, as today.
+    await fails()
+    expect(again()).toBe(false)
   })
 
   test('a copy that does not read, of another shape or of two accounts opens nothing', () => {
