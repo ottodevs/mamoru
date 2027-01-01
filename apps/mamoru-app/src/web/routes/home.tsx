@@ -2139,6 +2139,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#340: an arriving deposit is no op of the owner's: already in the balance, nothing to poll fast for.
   // otto/mamoru#680: an approval whose answer was lost may be one of them.
   const lost = useLostSends(accountKey).filter((l) => !isMove(l.kind))
+  // One that is being sent is not among them: its dialog, mounted below, is the one that says how it ends.
   const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !l.gone)
   const inFlight = lost.some((l) => !l.gone) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
@@ -2153,8 +2154,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const monadSleeve = (sessionData?.sleeves ?? []).find((x) => x.chainId === 143 && x.accountKey !== accountKey)
   // otto/mamoru#680: a page that was lost on the way, a reload and another tab go on looking for what was sent, in every account of
   // whoever is signed in, and say the same of it.
-  useLostSearch(sessionData?.accountKey && !sessionData.readOnly ? [...new Set([sessionData.accountKey, accountKey, ...(sessionData.sleeves ?? []).map((x) => x.accountKey)])] : null)
-  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey])
+  useLostSearch(sessionData?.accountKey && !sessionData.readOnly ? [...new Set([sessionData.accountKey, accountKey, ...(sessionData.sleeves ?? []).map((x) => x.accountKey)])] : null, funding.dataUpdatedAt)
   const said = useSaid()
   const monadLost = useLostSends(monadSleeve?.accountKey)
   const redone = lost.find((l) => overtaken(opList, l))?.id
@@ -2179,6 +2179,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choices = strategyView?.choices
   const [stage, setStage] = useState<null | 'portfolio' | 'positions'>(null)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
+  // What a dialog is about is said there while it is open, and here once it is closed: never in both.
+  const inDialog = dialog === 'withdraw' ? 'transfer' : dialog === 'stop' ? 'exit' : dialog === 'start' ? 'activate' : null
+  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey]).filter((l) => l.kind !== inDialog)
   const [renewAsked, setRenewAsked] = useState(false)
   const renewShown = useRef(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
@@ -2466,6 +2469,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     signature: cases.length > 0 || (fundsRead ? false : null),
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !strategyView.keptPools && !sessionData?.readOnly : null,
     recoveryOffered: recoveryOffered(sessionData),
+    line: lostLines.length > 0,
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
@@ -2540,7 +2544,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     }
   }, [tab, latestAt, seenAt, ops.isSuccess, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
-  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || checking('transfer') }
+  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || lostSends.checking(accountKey, 'transfer') }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
@@ -2569,11 +2573,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
   }
   // Not while the screen where it is approved again is open, or says it itself.
-  const open = dialog === 'withdraw' ? 'transfer' : dialog === 'stop' ? 'exit' : dialog === 'start' ? 'activate' : null
   const retries = histRows.flatMap((r) => {
     if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
     const op = r.entry.op
-    return needsRetry(op) && op.kind !== open && !said.includes(op.opId) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
+    return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
   const stuck = f?.progress?.bridge && bridgeStuck(f.progress.bridge) ? f.progress.bridge : null
   // otto/mamoru#202 (withdraw_tiers): the withdrawal the owner signed, in the notice area while it settles.
@@ -2587,8 +2590,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
-    // Said in the dialog while it is open, here once it is closed: never in both.
-    ...lostLines.filter((l) => l.kind !== open).map((l) => note(`lost:${l.id}`, <LostNote l={l} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.drop(l.id)} />, 'lost-note')),
+    ...lostLines.map((l) => note(`lost:${l.id}`, <LostNote l={l} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.drop(l.id)} />, 'lost-note')),
     ...transfers.map((t) =>
       note(
         `t:${t.id}`,

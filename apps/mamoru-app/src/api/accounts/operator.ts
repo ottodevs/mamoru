@@ -122,7 +122,7 @@ function codeOf(text: string): string | null {
  * otto/mamoru#680: whether the answer to a submit says that nothing left. The operator refuses with a 4xx, or a 503 when it could not
  * check or is not ready, before it writes the operation down or sends it. Its other failures carry a code too (502 BRIDGE_FAILED), but
  * come from sending, or from what it did after, and its unexpected error (OPERATOR_ERROR) from anywhere: they do not say it. The app
- * has the same rule (web/api/client.ts `send`).
+ * asks the same of what it gets from here, but for a 4xx without a code (web/api/client.ts `refused`): none comes from the operator.
  */
 export function nothingSent(answer: { status: number; text: string }): boolean {
   const code = codeOf(answer.text)

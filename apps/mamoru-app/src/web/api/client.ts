@@ -285,7 +285,11 @@ const acct = (k: string, rest: string) => `/api/accounts/${encodeURIComponent(k)
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
 
-/** An answer that says that nothing left: a refusal, or Mamoru's own word that it could not (503). The Worker has the same rule (`nothingSent`). */
+/**
+ * An answer that says that nothing left: a refusal, or Mamoru's own word that it could not (503). The Worker's rule for what the operator
+ * answers (`nothingSent`) asks a 4xx for a code as well. Here one without it is the Worker's own, from before it passes anything on (an
+ * account that is not of who is signed in), or of what stands in front of it.
+ */
 const refused = (e: unknown): boolean => e instanceof ApiRequestError && ((e.status >= 400 && e.status < 500) || (e.status === 503 && !!e.code && e.code !== 'OPERATOR_ERROR'))
 
 /**

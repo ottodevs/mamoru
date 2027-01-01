@@ -127,7 +127,7 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const preparedAt = useRef(0)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
-  const lost = useLostMove(accountKey, 'bridge')
+  const lost = useLostMove(accountKey, 'bridge', busy !== null)
   const route = status.isError ? null : (status.data?.route ?? null)
   const underway = route !== null && UNDERWAY.includes(route.state)
 
@@ -217,7 +217,7 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const preparedAt = useRef(0)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
-  const lost = useLostMove(accountKey, 'convert')
+  const lost = useLostMove(accountKey, 'convert', busy !== null)
   const convert = status.isError ? null : (status.data?.convert ?? null)
   const underway = convert !== null && (convert.state === 'sending' || convert.state === 'unconfirmed')
 

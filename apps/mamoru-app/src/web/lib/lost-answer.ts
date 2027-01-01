@@ -41,6 +41,7 @@ const amountOf = (raw: string | undefined): string => (raw ? `${usd(raw)} USDC` 
 const NAME: Record<OpKind, string> = { transfer: 'withdrawal', activate: 'start', exit: 'stop', renew: 'renewal', strategy: 'new strategy', sale: 'sale on Monad', return: 'move from Monad' }
 export const lostCopy = {
   busy: 'Checking',
+  checkingMove: 'Mamoru is checking your last approval.',
   checking: {
     transfer: 'Mamoru is checking your withdrawal.',
     activate: 'Mamoru is checking that it started.',
@@ -69,7 +70,7 @@ export const lostCopy = {
 export const isMove = (kind: LostSend['kind']): kind is MoveKind => MOVES.includes(kind)
 /** What is said of it: that it is looked for, or what came of looking. */
 export function lostLine(l: Pick<LostSend, 'kind' | 'gone' | 'amountUsdc'>): string {
-  if (isMove(l.kind)) return l.gone === 'unseen' ? lostCopy.unseenMove : l.gone ? lostCopy.goneMove : lostCopy.busy
+  if (isMove(l.kind)) return l.gone === 'unseen' ? lostCopy.unseenMove : l.gone ? lostCopy.goneMove : lostCopy.checkingMove
   return l.gone === 'unseen' ? lostCopy.unseen(l.kind) : l.gone ? lostCopy.gone[l.kind](l.amountUsdc) : lostCopy.checking[l.kind]
 }
 
@@ -96,7 +97,8 @@ const SLOW_MS = 30_000
 const ADOPT_MS = 5_000
 /** What was there before is read while the passkey is asked for; one that takes longer than this after it holds nothing up. */
 const BEFORE_MS = 2_000
-const KEEP_MS = 7 * 24 * 60 * MINUTE
+const DAY_MS = 24 * 60 * MINUTE
+const KEEP_MS = 7 * DAY_MS
 
 /** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */
 export function ownSeq(opId: string): number | null {
@@ -127,10 +129,10 @@ export function landed(ops: readonly OpView[], l: Pick<LostSend, 'id' | 'kind' |
   }
   return rows.find(like) ?? null
 }
-/** Whether a history without it says that it is not there: it names its approvals, or what was there before is known. */
-const tells = (ops: readonly OpView[], l: LostSend): boolean => l.after !== undefined || own(ops).some((o) => o.prepareId !== undefined)
 /** The number of the owner's last operation; 0 for none. */
 const lastOwn = (ops: readonly OpView[]): number => Math.max(0, ...ops.map((o) => ownSeq(o.opId) ?? 0))
+/** Whether a history without it says that it is not there: it has what was there before, or that is not known and it names its approvals. */
+const tells = (ops: readonly OpView[], l: LostSend): boolean => (l.after !== undefined ? lastOwn(ops) >= l.after : own(ops).some((o) => o.prepareId !== undefined))
 
 /** The owner did it again since, from here or from another device: what was said of the last one is over. */
 export const overtaken = (ops: readonly OpView[], l: LostSend): boolean =>
@@ -236,15 +238,15 @@ function stop(): void {
 }
 
 export const lostSends = {
-  /** By account, each of those nobody has an answer to. */
+  /** By account, each of those nobody has an answer to, without the ones that this page is sending. */
   get(accountKey: string): readonly LostSend[] {
     const s = read()
     let mine = s.by.get(accountKey)
     if (!mine) s.by.set(accountKey, (mine = s.all.filter((l) => l.accountKey === accountKey && shown(l))))
     return mine
   },
-  /** Whether one of this kind is looked for: nothing of it is approved meanwhile. */
-  checking: (accountKey: string, kind: LostSend['kind']): boolean => lostSends.get(accountKey).some((l) => l.kind === kind && !l.gone),
+  /** Whether one of this kind is being sent, from here too, or looked for: nothing of it is approved meanwhile. */
+  checking: (accountKey: string, kind: LostSend['kind']): boolean => read().all.some((l) => l.accountKey === accountKey && l.kind === kind && !l.gone),
   drop: (id: string): void => remove((l) => l.id === id),
   /** Another approval of this kind is asked for, or worked: what was said of the last one goes. */
   dropGone: (accountKey: string, kind: LostSend['kind']): void => remove((l) => l.accountKey === accountKey && l.kind === kind && !!l.gone),
@@ -252,10 +254,10 @@ export const lostSends = {
   only(accountKeys: readonly string[]): void {
     if (read().all.some((l) => !accountKeys.includes(l.accountKey))) remove((l) => !accountKeys.includes(l.accountKey))
   },
-  /** Signed out or locked: the searches end and nothing of them is kept. */
+  /** Signed out or locked: the searches end. What may still be on its way waits for the next sign-in to its account, without how much it was. */
   forget(): void {
     stop()
-    write(() => [])
+    write((all) => all.filter((l) => !l.gone).map(({ amountUsdc: _, ...l }) => l))
   },
   subscribe(l: () => void): () => void {
     if (!listeners.size && typeof window !== 'undefined') window.addEventListener('storage', heard)
@@ -300,7 +302,7 @@ function ended(l: LostSend, gone: NonNullable<LostSend['gone']>, now: number): v
 export function lookForLost(api: ApiClient, qc: QueryClient, accountKey: string, clock: Clock = CLOCK): void {
   const running = searches.get(accountKey)
   if (running) return running.wake()
-  // Locked, unlocked or signed out in another tab, which has wiped what is kept: here the searches end.
+  // Locked, unlocked or signed out in another tab: here the searches end too.
   watching ??= onForeignLockChange(stop)
   const mine = epoch
   let wake = (): void => undefined
@@ -313,26 +315,26 @@ export function lookForLost(api: ApiClient, qc: QueryClient, accountKey: string,
   const look = async <T>(sends: LostSend[], ask: () => Promise<T>, d: { find: (v: T, l: LostSend) => unknown; tells: (v: T, l: LostSend) => boolean; keep: (v: T) => void }): Promise<boolean> => {
     if (!sends.length) return true
     const began = clock.now()
-    let v: T
     try {
-      v = await ask()
+      const v = await ask()
+      // Signed out while it was on its way: it belongs to nobody here.
+      if (mine !== epoch) return false
+      const has = sends.map((l) => d.find(v, l))
+      // First what was read, and then the line goes: what waits for it is never free in between.
+      if (has.some(Boolean)) d.keep(v)
+      sends.forEach((l, i) => {
+        if (has[i]) return found(l, has[i])
+        // Another tab knew it first: what this page waits for ends as well.
+        if (l.gone) return waiters.has(l.id) ? ended(l, l.gone, l.goneAt ?? began) : undefined
+        if (began <= unsentFrom(l)) return
+        if (d.tells(v, l)) ended(l, 'unsent', began)
+        else if (began > unsentFrom(l) + UNSEEN_MS) ended(l, 'unseen', began)
+      })
+      return true
     } catch (e) {
+      // Not read, or not to be understood: it says nothing, and the next one is asked for.
       return !signedOut(e)
     }
-    // Signed out while it was on its way: it belongs to nobody here.
-    if (mine !== epoch) return false
-    const has = sends.map((l) => d.find(v, l))
-    // First what was read, and then the line goes: what waits for it is never free in between.
-    if (has.some(Boolean)) d.keep(v)
-    sends.forEach((l, i) => {
-      if (has[i]) return found(l, has[i])
-      // Another tab knew it first: what this page waits for ends as well.
-      if (l.gone) return waiters.has(l.id) ? ended(l, l.gone, l.goneAt ?? began) : undefined
-      if (began <= unsentFrom(l)) return
-      if (d.tells(v, l)) ended(l, 'unsent', began)
-      else if (began > unsentFrom(l) + UNSEEN_MS) ended(l, 'unseen', began)
-    })
-    return true
   }
 
   void (async () => {
@@ -383,6 +385,11 @@ export function lookForLost(api: ApiClient, qc: QueryClient, accountKey: string,
     }
   })()
 }
+/** What an earlier page, another tab or a session that ended left open in these accounts, the ones of who is signed in now, is looked for. */
+export function goOnLooking(api: ApiClient, qc: QueryClient, accountKeys: readonly string[], clock?: Clock): void {
+  lostSends.only(accountKeys)
+  for (const k of accountKeys) if (!searches.has(k) && lostSends.get(k).length) lookForLost(api, qc, k, clock)
+}
 
 /**
  * Sends an approval once. It is written down here before it leaves. When its answer is lost it is looked for, and what is found is
@@ -411,15 +418,19 @@ export async function sendKept<T>(d: {
     return answer
   } catch (lost) {
     sending.delete(l.id)
-    if (!answerLost(lost) || mine !== epoch) {
+    if (!answerLost(lost)) {
       lostSends.drop(l.id)
       throw lost
     }
     const lostAt = clock.now()
-    const wait = d.waits === false ? null : new Promise<T>((found, none) => waiters.set(l.id, { l: { ...l, lostAt }, to: d.to, found: found as (v: unknown) => void, none, lost }))
+    // Signed out or locked meanwhile: the next sign-in looks for it.
+    const here = mine === epoch
+    const wait = here && d.waits !== false ? new Promise<T>((found, none) => waiters.set(l.id, { l: { ...l, lostAt }, to: d.to, found: found as (v: unknown) => void, none, lost })) : null
     change(l.id, { lostAt })
-    d.onLost?.()
-    lookForLost(d.api, d.qc, l.accountKey, clock)
+    if (here) {
+      d.onLost?.()
+      lookForLost(d.api, d.qc, l.accountKey, clock)
+    }
     if (!wait) throw lost
     return wait
   }
@@ -468,18 +479,15 @@ export function useLostSends(accountKey: string | undefined): readonly LostSend[
   return useSyncExternalStore(lostSends.subscribe, read, () => NONE)
 }
 
-/** Goes on looking for what an earlier page, or another tab, left open in these accounts: the ones of who is signed in. */
-export function useLostSearch(accountKeys: readonly string[] | null): void {
+/** `readAt`: when the account was last read, as a search that ended with the session goes on with the next one, from this tab or another. */
+export function useLostSearch(accountKeys: readonly string[] | null, readAt: number): void {
   const api = useApi()
   const qc = useQueryClient()
   const keys = accountKeys?.join(' ') ?? ''
   const count = useSyncExternalStore(lostSends.subscribe, () => (keys ? keys.split(' ').reduce((n, k) => n + lostSends.get(k).length, 0) : 0), () => 0)
   useEffect(() => {
-    if (!keys) return
-    const mine = keys.split(' ')
-    lostSends.only(mine)
-    for (const k of mine) if (lostSends.get(k).length) lookForLost(api, qc, k)
-  }, [api, qc, keys, count])
+    if (keys) goOnLooking(api, qc, keys.split(' '))
+  }, [api, qc, keys, count, readAt])
 }
 
 /** The ones that this screen is about, by their approval, or by the operation that failed. While it is there, Home does not say them. */
@@ -501,19 +509,25 @@ export function useSaidHere(ids: readonly (string | null | undefined)[]): void {
 }
 const NONE_SAID: readonly string[] = []
 export const useSaid = (): readonly string[] => useSyncExternalStore(lostSends.subscribe, () => onScreen, () => NONE_SAID)
-export function useLostHere(accountKey: string | undefined, id: string | null): LostSend | undefined {
+/** `open` false: its screen is closed, and says nothing. */
+export function useLostHere(accountKey: string | undefined, id: string | null, open = true): LostSend | undefined {
   const l = useLostSends(accountKey).find((x) => x.id === id)
-  useSaidHere([l?.id])
+  useSaidHere([open ? l?.id : null])
   return l
 }
-/** A move from Ethereum whose answer was lost, in this page or another: what its own notice says of it. */
-export function useLostMove(accountKey: string, kind: MoveKind): { checking: boolean; said: string | null; clear: () => void } {
+/** A move from Ethereum whose answer was lost, in this page or another: what its own notice says of it. `busy`: that notice is sending one, and says so. */
+export function useLostMove(accountKey: string, kind: MoveKind, busy: boolean): { checking: boolean; said: string | null; clear: () => void } {
   const l = useLostSends(accountKey).find((x) => x.kind === kind)
-  return { checking: !!l && !l.gone, said: l?.gone ? lostLine(l) : null, clear: () => lostSends.dropGone(accountKey, kind) }
+  return { checking: busy ? !!l && !l.gone : lostSends.checking(accountKey, kind), said: l?.gone ? lostLine(l) : null, clear: () => lostSends.dropGone(accountKey, kind) }
 }
-/** What Home says: what an account has open, or ended without, that no screen is saying. A move from Ethereum has a notice of its own. */
+/**
+ * Whether Home says it: what an account has open, or ended without, that no screen is saying. A move from Ethereum has a notice of its
+ * own. One that ended goes after a day, as the account it speaks of is the one of then.
+ */
+export const onHome = (l: LostSend, said: readonly string[], now: number = Date.now()): boolean =>
+  l.lostAt !== undefined && !isMove(l.kind) && !said.includes(l.id) && !(l.gone && now - (l.goneAt ?? l.at) >= DAY_MS)
 export function useLostLines(accountKeys: readonly (string | undefined)[]): readonly LostSend[] {
   const [a, b] = [useLostSends(accountKeys[0]), useLostSends(accountKeys[1])]
   const said = useSaid()
-  return [...a, ...b].filter((l) => l.lostAt !== undefined && !isMove(l.kind) && !said.includes(l.id))
+  return [...a, ...b].filter((l) => onHome(l, said))
 }

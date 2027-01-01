@@ -13,7 +13,7 @@ import { errorText } from '../lib/owner-flow.ts'
 import { usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { strategiesCopy as copy, type StrategyCheck, type StrategyCost, type StrategyId } from '../lib/strategies.ts'
 import { approveStrategy, askToSign, outcomeOf, pendingApproval, RENEW_MS, signWithPasskey, stillGood, type Asked } from '../lib/strategy-approve.ts'
-import { canChoose, mixAfter, mixNow, needsMove, strategyCost, strategyNow, vaultOf } from '../lib/strategy-choice.ts'
+import { canChoose, idOf, mixAfter, mixNow, needsMove, strategyCost, strategyNow, vaultOf } from '../lib/strategy-choice.ts'
 import { Strategies } from './strategies.tsx'
 import { showToast } from './toast.tsx'
 
@@ -71,7 +71,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     last.current = found
     if (!was || was.gone || found) return
     const op = landed(qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? [], was)
-    if (op) pendingApproval.set(accountKey, op.state === 'failed' ? { state: 'refused', message: copy.review.failed } : { state: 'done', strategy: 'mix' })
+    if (op) pendingApproval.set(accountKey, op.state === 'failed' ? { state: 'refused', message: copy.review.failed } : { state: 'done', strategy: op.choice ? idOf(op.choice) : 'mix' })
   }, [found, accountKey, qc])
   const runs = canChoose(f)
   const keyOf = (s: StrategyId | null) => ['strategy-check', accountKey, s, moves(s)] as const

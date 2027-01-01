@@ -147,7 +147,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     if (!accountKey || !parts || !cur) return
     // Sent from another tab, and nobody knows yet what came of it.
     if (lostSends.checking(accountKey, cur.part === 'base' ? 'activate' : 'sibling')) {
-      setError(cur.part === 'base' ? lostCopy.checking.activate : lostCopy.busy)
+      setError(cur.part === 'base' ? lostCopy.checking.activate : lostCopy.checkingMove)
       return
     }
     setError(null)

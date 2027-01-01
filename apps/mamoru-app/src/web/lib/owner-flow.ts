@@ -127,7 +127,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
   const [result, setResult] = useState<OpView | null>(null)
   // otto/mamoru#680: the approval whose answer this screen lost. What it says of it is what is known by now.
   const [lostId, setLostId] = useState<string | null>(null)
-  const lost = useLostHere(accountKey, lostId)
+  const lost = useLostHere(accountKey, lostId, opts.open)
   const said = useRef(lost)
   said.current = lost
   // It was taken and did not go through: nothing is on its way, and it can be approved again.

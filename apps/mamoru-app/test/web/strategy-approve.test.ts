@@ -44,7 +44,10 @@ const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 const yes = async () => ({ state: 'submitted' })
 const unsure = (message: string) => ({ ok: false as const, sent: true as const, unsure: true as const, message })
 
-afterEach(() => lostSends.forget())
+afterEach(() => {
+  lostSends.forget()
+  lostSends.only([])
+})
 
 describe('an assertion', () => {
   test('is sent with the choice and its token, and is done once the Worker has it', async () => {

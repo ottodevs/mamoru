@@ -119,7 +119,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
   const preparedAt = useRef(0)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
-  const lost = useLostMove(accountKey, 'sibling')
+  const lost = useLostMove(accountKey, 'sibling', busy !== null)
   const [error, setError] = useState<string | null>(null)
   // otto/mamoru#587: the passkey dialog goes with this notice: unmounted, or its plan moved on.
   const { report, forget } = usePasskeyReporter()

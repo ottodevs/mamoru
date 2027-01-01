@@ -322,17 +322,20 @@ describe('an answer that waits for the cover', () => {
   })
 })
 
-// otto/mamoru#680: what this browser keeps of an approval that is still looked for is of one account, and goes with it.
+// otto/mamoru#680: an approval that is still looked for may be on its way: whoever signs in to the same account again waits for it.
+// How much it was goes.
 for (const [name, leave] of [
   ['a lock (lockNow)', (qc: QueryClient) => lockNow(qc, 'acct-a', () => undefined, async () => true)],
   ['a sign-out (afterSignOut)', (qc: QueryClient) => afterSignOut(qc, async () => undefined, () => undefined)],
 ] as const)
-  test(`${name}: nothing of a lost approval stays`, async () => {
-    void sendKept({ api: {} as never, qc: new QueryClient(), what: { id: 'p_5a7e', accountKey: 'acct-a', kind: 'transfer', preparedAt: Date.now() }, send: () => Promise.reject(new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })) }).catch(() => undefined)
+  test(`${name}: a lost approval is still looked for, and how much it was is gone`, async () => {
+    void sendKept({ api: {} as never, qc: new QueryClient(), what: { id: 'p_5a7e', accountKey: 'acct-a', kind: 'transfer', amountUsdc: '50000000', preparedAt: Date.now() }, send: () => Promise.reject(new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })) }).catch(() => undefined)
     await new Promise((r) => setTimeout(r, 1))
     expect(lostSends.checking('acct-a', 'transfer')).toBe(true)
     await leave(new QueryClient())
-    expect(lostSends.get('acct-a')).toEqual([])
+    expect(lostSends.checking('acct-a', 'transfer')).toBe(true)
+    expect(lostSends.get('acct-a')[0]!.amountUsdc).toBeUndefined()
+    lostSends.only([])
   })
 
 // The purges the app has (a lock in this tab, a lock or unlock from another tab, a sign-out and a sign-in with another account) remove the

@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys, useOps } from '../api/queries.ts'
-import { historyBefore, lostLine, NotSent, sendKept, useLostSends, useSaidHere } from './lost-answer.ts'
+import { historyBefore, lostLine, lostSends, NotSent, sendKept, useLostSends, useSaidHere } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
@@ -93,10 +93,12 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   const lostMonad = useLostSends(monadKey)
   const lostBase = useLostSends(baseKey)
   const lostOf = useCallback((kind: LeaveKind) => (kind === 'renew' ? lostBase : lostMonad).find((l) => l.kind === SENT_AS[kind]), [lostBase, lostMonad])
+  const keyOf = useCallback((kind: LeaveKind) => (kind === 'renew' ? baseKey : monadKey), [baseKey, monadKey])
+  // One that this screen is sending is `signing`; one that it sent before it was closed is not.
   const isChecking = useCallback((kind: LeaveKind): boolean => {
     const l = lostOf(kind)
-    return !!l && !l.gone
-  }, [lostOf])
+    return signing === kind ? !!l && !l.gone : lostSends.checking(keyOf(kind), SENT_AS[kind])
+  }, [keyOf, lostOf, signing])
   useSaidHere(open ? steps.map((s) => lostOf(s.kind)?.id) : [])
   const asking = useRef(new Set<LeaveKind>())
   const monadOps = useOps(monadKey, open).data?.ops
@@ -156,6 +158,9 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
     async (kind: LeaveKind) => {
       const cur = held[kind]
       if (signing || cur?.preparing || sent[kind] || isChecking(kind)) return
+      const accountKey = keyOf(kind)
+      // Read by who taps: a step is also prepared by itself, which takes nothing away.
+      lostSends.dropGone(accountKey, SENT_AS[kind])
       if (!cur?.tx) return void prepare(kind)
       if (expired(cur.tx)) {
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))
@@ -164,7 +169,6 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
         return
       }
       setSigning(kind)
-      const accountKey = kind === 'renew' ? baseKey : monadKey
       const before = historyBefore(api, qc, accountKey)
       try {
         const sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(baseKey)))
@@ -184,7 +188,7 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
         refresh()
       }
     },
-    [api, baseKey, held, isChecking, monadKey, prepare, qc, refresh, sent, signing],
+    [api, baseKey, held, isChecking, keyOf, monadKey, prepare, qc, refresh, sent, signing],
   )
 
   const total = steps.length

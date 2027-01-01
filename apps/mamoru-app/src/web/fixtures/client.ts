@@ -593,13 +593,13 @@ if (wtop === 'flight' || wtop === 'done') {
 
 // ?lost=landed|failed|never (dev only, otto/mamoru#680): the answer to what the owner approved never comes. `landed`: it was taken, and
 // the history has it 6 s later, also for a page that is loaded again or another tab; `failed`: so, and it did not go through; `never`:
-// it did not arrive. &olderoperator: its history does not say which approval an operation came from. ?sent=failed: answered, and it did
+// it did not arrive. &slowly: that it never comes is known after a minute. &olderoperator: its history does not say which approval an operation came from. ?sent=failed: answered, and it did
 // not go through.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
 const nameOf = (prepareId: string) => (answerAs?.has('olderoperator') ? {} : { prepareId })
 const LATER_MS = 6_000
-const unanswered = <T>(): Promise<T> => later(null, 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
+const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
 function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, ...nameOf(prepareId), kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }
