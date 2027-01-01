@@ -87,7 +87,8 @@ approval and runs in the same batch when the deposit lands (`start-cost.ts`).
 | Most in all | 3 USDC | `START_COST_MAX_USDC` |
 | Least to start | 1 USDC after the cost | `startMinimum`, `funding.deployMinUsdc` |
 
-At 0.006 gwei and 2,700 USD/ETH that is 1.53 USDC: 0.18 of network fees and 1.35 that the account keeps as ETH. The
+On 1 Jan 2027 (0.007 gwei, 1,615 USD/ETH) that is 0.94 USDC: 0.13 of network fees and 0.81 that the account keeps as ETH. At
+2,700 USD/ETH and 0.006 gwei, 1.53. `bun run e2e:all start-cost` runs a whole sign-up on a fork and measures its gas. The
 figure is fixed by the signature: what the network fee or ETH do before the deposit is Mamoru's, either way.
 
 - The Worker decides, by the account's environment (`beta`, `prod` or `*` in the flag's scope), and says so in the

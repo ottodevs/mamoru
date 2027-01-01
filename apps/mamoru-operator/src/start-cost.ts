@@ -13,7 +13,7 @@ import { usdcForWeiAtTick } from './self-reserve.ts'
  * charge). What the network fee or the price does between the signature and the deposit is Mamoru's, either way.
  */
 
-/** Gas of creating the Safe and running its activation: ten activations of Dec 2026 used ~10.27M each, plus the Safe's creation. What it uses, not the limits it is sent with. */
+/** Gas of creating the Safe and running its activation: ten activations of Dec 2026 used ~10.27M each. On a fork (test/e2e-start-cost.ts) a whole sign-up used 9.85M: 0.54M to create the Safe, 0.03M for its reserve, 9.29M for the activation. What it uses, not the limits it is sent with. */
 export const START_GAS = 10_700_000n
 /** The most gas a sign-up is charged for (the relayer's own bound for one, ACTIVATION_GAS_WEI): a fee spike is Mamoru's cost. */
 export const START_GAS_MAX_WEI = 200_000_000_000_000n
