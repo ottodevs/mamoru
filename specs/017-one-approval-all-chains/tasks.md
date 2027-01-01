@@ -27,29 +27,32 @@ reviewer per round, recorded with `bun run verdict`.
   (spec open question 1), how the registry answers `attest` for a record the Safe already attested, and that the
   module's set-engine postcondition covers what `MamoruMigrationCheck.assertMigrated` checks.
   Must not: add the module to any package outside `contracts/owner-ops/test`.
-- **T2 Module.** OA-01 to OA-13, OA-23 to OA-28. OAS-04 to OAS-16, OAS-20 to OAS-29. `contracts/owner-ops/src/MamoruOwnerOps.sol`
-  and its unit and fork tests. Under 12 KB runtime; CREATE2 deploy script with chain-independent init code and an
-  `EXPECTED` address check. Must not: add an owner, admin, pause, upgrade or any call target outside OA-10.
-- **T3 Stop and set engine on forks.** OA-12, OA-13, OA-25, OA-25a, OA-27, OA-28. OAS-25 to OAS-25c, OAS-26,
-  OAS-26c, OAS-26d. With a real V4 session and a signed, unsent
-  ENABLE payload. Must not: change V4.
+- **T2 Validator on forks.** Done: `results/t2-validator-forks.md`. OA-01 to OA-08, OA-11, OA-13, OA-20, OA-33, OA-34.
+  `contracts/owner-ops/src/Safe7579MultiChainValidator.sol`, its fork tests on the three chains and the ERC-7562 trace.
+  It replaces r1's `MamoruOwnerOps`, which is not written. Left for T2b: the CREATE2 deploy script with an `EXPECTED`
+  address check and a pinned build. Must not: add storage, an owner or a pause to the validator, or deploy it.
+- **T3 Set engine and recovery through an approval, on forks.** OA-12, OA-13, OA-27, OA-28. OAS-24, OAS-25, OAS-25c,
+  OAS-26, OAS-26c. Today's Start, Stop and cancel-recovery batches as an operation's calls, with a real V4 session and a
+  signed, unsent ENABLE payload. T2 covers removing one session only. Must not: change V4.
 
 ## Product
 
-- **T4 Account package.** OA-03 to OA-06, OA-22. OAS-48. `packages/account/owner-ops`: typed data, digest, legs,
-  export format, and parity tests against Solidity. Must not: import any new dependency.
-- **T5 Wallet checks.** OA-21. OAS-80, OAS-81, recorded in `results/`. Must not: enable wallet owners on the module
+- **T4 Account package.** OA-03 to OA-06, OA-22, OA-32. OAS-48. `packages/account/owner-ops`: leaves, tree, typed data,
+  digest, export format, and parity tests against Solidity. Must not: import any new dependency.
+- **T4b Install.** OA-20. OAS-44, OAS-45. The batch for existing accounts and the setup contract for new ones, with the
+  address of a new account computed and checked on forks. Must not: change the address or setup of an existing account.
+- **T5 Wallet checks.** OA-21. OAS-80, OAS-81, recorded in `results/`. Must not: enable wallet owners on the validator
   before MetaMask and Rabby pass; Coinbase Wallet stays on per-chain transactions until it passes.
 - **T6 App, Worker and operator.** OA-15, OA-17 to OA-20, OA-28 to OA-31. OAS-26b, OAS-40 to OAS-47. The owner-operation
-  flow, the D1 tables, `checkOwnerOp`, per-chain leg submission and verification, Stop on every chain (module legs and
-  per-chain transactions for V4 remotes), the module nonce in every ordinary Stop, export and
+  flow, the D1 tables, `checkOwnerOp`, per-chain leg submission and verification, Stop on every chain (legs and
+  per-chain transactions for V4 remotes), `incrementNonce` in every ordinary Stop and owner change, export and
   `scripts/walkaway/owner-ops-submit.html`, the sibling rule for changed owners, and `optionalChains` widened to the
   account's chains for the per-chain fallback. Behind an `/ops` flag, off by default. New screens or copy need the owner's and the product lead's OK before
   merge. Must not: remove today's per-chain flows (they stay the fallback, OA-20), or enable the flag for any account.
-- **T7 Review and audit.** Two independent reviews of T2 and T3 at the high-stakes level, then an external audit of
-  the module before any mainnet deploy. Must not: deploy before the audit report and the owner's GO.
+- **T7 Review and audit.** Two independent reviews of T2, T3 and T4b at the high-stakes level, then an external audit of
+  the validator and the setup contract before any mainnet deploy. Candide's audit covers the original, not this port. Must not: deploy before the audit report and the owner's GO.
 
-## Debt and hygiene (independent of the module)
+## Debt and hygiene (independent of the validator)
 
 - **T8 CI runs contract tests.** Foundry unit tests of `contracts/action-policy`, `contracts/v4-policy` and
   `contracts/owner-ops` in `.github/workflows/ci.yml`; fork tests on a pinned block. Must not: need a secret RPC.
@@ -61,6 +64,6 @@ reviewer per round, recorded with `bun run verdict`.
 
 ## Findings (own tickets, not this spec)
 
-- Stop on every chain before the module (spec finding 1): one leg per chain, one prompt each, read-back rule.
+- Stop on every chain before the validator (spec finding 1): one leg per chain, one prompt each, read-back rule.
 - Recovery on every chain (finding 2).
 - A screen for adopting V4 and later versions (finding 3).

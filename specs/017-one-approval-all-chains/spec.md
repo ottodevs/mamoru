@@ -4,7 +4,9 @@ Ticket: otto/mamoru#598 (milestone "One authorization"). Related: #604 (approval
 (session grants inside the Safe setup, one ceremony at sign-up), #494 (owner set consistent across chains), #498
 (audit gate for owner changes), #508 (owner-move of V4 remotes), #496 (second passkey), #512 (recovery module), #333
 and #361 (one approval in the UI), spec 010 (V4, invariant I4), spec 014 (two-step owner flow).
-Status: draft r1, 18 Dec 2026. Fork spike not run yet (tasks T1 to T3).
+Status: draft r2, 1 Jan 2027. The approval is now checked by an ERC-7579 validator, proven on forks
+([`results/t2-validator-forks.md`](results/t2-validator-forks.md)); r1's closed-list Safe module is not built. Nothing is
+deployed, and an external audit comes before any mainnet deploy (T7).
 
 Files: this spec, [`plan.md`](plan.md) (how, and what changes in today's code), [`dependencies.md`](dependencies.md)
 (what we depend on, and the risk each piece carries), [`threats.md`](threats.md), [`scenarios.md`](scenarios.md),
@@ -38,22 +40,45 @@ follower Safe, so one more prompt to every owner operation.
 
 ## Decision
 
-**One sentence:** the owner approves one operation once; on each listed chain an immutable Mamoru module checks that
-approval against that Safe's own owners and then runs only a fixed list of owner calls.
+**One sentence:** the owner approves one list of operations once; on each chain a validator installed in the account
+checks that approval against that Safe's own owners, and the EntryPoint runs that chain's operation.
 
-- The approval is an EIP-712 signature over a domain without a chain id. The message lists one leg per chain (chain id,
-  Safe, module nonce). Each chain runs only its own leg.
-- The module verifies with `Safe.checkSignatures`, the Safe's own owner check. Passkeys, security keys, wallets and any
-  threshold work as they do today. No second owner registry.
-- The module is a Safe module beside Safe7579. Safe7579 stays the fallback handler and keeps running sessions and the
-  ordinary owner path. Nothing in the Safe7579 or SmartSession setup changes (closed decision of the constitution).
-- Anyone may submit a leg. The Mamoru relayer does it by default and pays the gas; the owner can do it from any wallet
-  when Mamoru is down.
-- The module never moves tokens or native value. Withdrawals stay ordinary Safe transactions.
+- Each chain's work is an ordinary ERC-4337 user operation of the account. The owners sign the root of a Merkle tree of
+  their `userOpHash`es and a time window, as EIP-712 typed data whose domain has no chain id.
+- `Safe7579MultiChainValidator` (`contracts/owner-ops/src`) rebuilds the root from the operation and its proof and calls
+  `Safe.checkSignatures`, the Safe's own owner check. Passkeys, security keys, wallets and any threshold work as they do
+  today. No second owner registry, no storage, no admin.
+- It is a validator of Safe7579, beside SmartSession. Safe7579 stays the fallback handler. The Safe stack is unchanged;
+  the account gets one more installed module.
+- Anyone may submit an operation with `EntryPoint.handleOps`. The operation carries no fee, so the account pays nothing:
+  the Mamoru relayer pays by default, and the owner can do it from any wallet when Mamoru is down.
 
-Prior art: Candide's `Safe4337MultiChainSignatureModule` (one root signature checked by `checkSignatures` over a domain
-without a chain id) and Coinbase Smart Wallet's allowlisted owner calls. We take the signing idea, not the contract:
-Candide's contract wants the fallback-handler slot, which Safe7579 holds.
+The check is a port of Candide's `Safe4337MultiChainSignatureModule` (LGPL-3.0-only, audited by Nethermind, NM-0874).
+Candide's contract cannot be used as it is: it wants the fallback-handler slot, which Safe7579 holds. The port has a
+generic name and no Mamoru address in it, so any Safe7579 account can use it.
+
+### What r2 replaces, and why
+
+r1 was a new Safe module with one nonce per Safe that ran only a closed list of owner calls, each typed in the signed
+message.
+
+| | r1, closed-list module | r2, validator |
+|---|---|---|
+| New code that guards every account | target under 12 KB: nonce, legs, nine actions, engine rules, postconditions | 3.5 KB: proof, window, signature layout |
+| Replay, execution, re-entry | ours | EntryPoint v0.7 and Safe7579, already in every session |
+| What one approval can do | the listed owner calls | any call of the account (given up, below) |
+| `prevOwner`, owner lists that differ between chains | every chain must start from the same owners | each chain has its own calldata, so each may differ |
+| A chain where the account does not exist yet | not possible | the same approval creates it, when the validator is in its setup |
+
+What r2 gives up, on purpose:
+
+1. **No bound on the action.** One approval can authorize any call on every chain, a transfer included. r1's list held
+   "add an owner", which is already full control, so the list limited mistakes, not an attacker.
+2. **A wallet shows a root and a window**, not the action. The app must rebuild every leaf before it asks (OA-32).
+3. **The owner state is not in the message.** An approval by an owner who stays an owner outlives a change made by
+   another path, until its window or its nonce ends (OA-04b).
+4. **A failed execution spends the approval.** The nonce moves although nothing changed (OA-07), and that chain needs a
+   new approval. The relayer simulates first.
 
 ### Target approvals
 
@@ -71,16 +96,16 @@ Candide's contract wants the fallback-handler slot, which Safe7579 holds.
 | Withdraw | 1 | 1 | the engine first brings money home, no approval |
 
 F no longer appears in the target column. R is the number of V4 remotes with a session: a V4 remote never carries the
-module (plan, "V4 and owner changes"), so stopping it stays one owner transaction until the next policy version. Each
+validator (plan, "V4 and owner changes"), so stopping it stays one owner transaction until the next policy version. Each
 extra signer of a higher threshold adds one approval per operation, never per chain.
 
-## Findings outside the module
+## Findings outside the validator
 
 Read while counting. They stand on their own and get their own tickets; this spec only makes them cheaper to fix.
 
 1. **Stop reaches Base only.** No code removes the session of the Ethereum sibling or of the Monad remote when the
    home account stops (#604 item 6 confirmed; #320 carries the spec 010 task). Spec 010's "Stop means every chain"
-   and its read-back rule have no code yet. Until the module ships, Stop must prepare one leg per chain, one prompt each.
+   and its read-back rule have no code yet. Until the validator ships, Stop must prepare one leg per chain, one prompt each.
 2. **Recovery runs on Base only.** The app's recovery routes and the cancel pin Base. Whether the Ethereum sibling or
    a design-C Safe keeps the old owners after a recovery is not confirmed in code. A V4 remote follows through
    owner-move. The guardian of a V4 remote has Worker routes but no client.
@@ -90,88 +115,77 @@ Read while counting. They stand on their own and get their own tickets; this spe
 
 ## Requirements
 
+r2 keeps r1's numbers. A number missing here belonged to the closed-list module and is dropped: OA-04, OA-04a, OA-05a,
+OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
+
 ### Authorization
 
-- **OA-01** One signed authorization covers every leg of one operation. The number of prompts never depends on the
-  number of chains.
-- **OA-02** The module checks owners with `Safe.checkSignatures(digest, preimage, signatures)` on the Safe named by
-  the leg.
-- **OA-02a** Only the first `threshold` 65-byte signature slots are read for their `v`: 0 (a contract owner: the shared
-  signer or a passkey signer) or 27/28 (a wallet over the typed data). Approved hashes (`v` 1), `eth_sign` (`v` above
-  30) and every other value are refused. The bytes after the slots are contract-signature payloads and are not read
-  as slots.
-- **OA-03** The EIP-712 domain is `name` "Mamoru Owner Ops", `version` "1" and `verifyingContract` (the module), with no
-  `chainId`, in both the domain object and the `EIP712Domain` type. Legs are sorted by chain id with no duplicates. A
-  leg runs only where `block.chainid` and the Safe match it.
-- **OA-04** The operation names the owner state it starts from, with V4's `ownersHash` formula (owners in `getOwners()`
-  order, threshold, and the shared signer's x, y and verifiers while it is an owner). A leg runs only if the Safe's
-  current owner state hashes to it.
-- **OA-04a** Every leg starts from the same owner state, so an owner operation leaves the same owners, in the same
-  order, on every chain. A Safe whose owners differ gets a per-chain fix before it joins an operation.
-- **OA-04b** Any owner change by any path (a Safe transaction, a recovery) voids every authorization signed before it.
-- **OA-05** The operation's typed arguments are the same on every leg. A leg holds only chain id, Safe, module nonce
-  and the engine fields; `prevOwner` and `prevGuardian` are found on chain.
-- **OA-05a** Every field a kind does not use must be zero or empty, or the leg is refused.
-- **OA-06** The Worker sets `issuedAt` 60 seconds in the past and `validUntil` one hour later. The module refuses
-  `validUntil < issuedAt`, a window over 24 hours, `issuedAt` in the future and `validUntil` in the past.
-- **OA-07** A leg consumes the Safe's module nonce before any call; any failure reverts the whole leg, nonce included.
-- **OA-08** The Safe itself can raise its module nonce, which voids every pending authorization on that chain.
-- **OA-23** After its calls, a leg reads back what its kind changed: owners and threshold, guardians and guardian
-  threshold, that no recovery waits, or the live session ids.
-- **OA-24** `execute` cannot be re-entered, so a policy contract or a Safe guard called during a leg cannot start
-  another leg.
+- **OA-01** One approval covers every operation in its tree. The number of prompts never depends on the number of chains.
+- **OA-02** The validator checks owners with `Safe.checkSignatures(digest, preimage, signatures)` on the operation's
+  account, which is also its caller.
+- **OA-02a** The signature bytes have one layout: `threshold` slots of 65 bytes with `v` 0 (a contract owner), 27 or 28 (a
+  wallet over the typed data), then the contract signatures in slot order, and nothing else. Approved hashes (`v` 1) and
+  `eth_sign` (`v` above 30) are refused.
+- **OA-03** The EIP-712 domain is `name` "Safe Multichain Approval", `version` "1" and `verifyingContract` (the
+  validator), with no `chainId` in the domain object or the `EIP712Domain` type. The message is
+  `MultiChainApproval(bytes32 merkleTreeRoot,uint48 validAfter,uint48 validUntil)`.
+- **OA-03a** A leaf is the EntryPoint v0.7 `userOpHash`: account, nonce, init code, calls, gas limits, fees, paymaster,
+  EntryPoint and chain id. Nothing of an operation is outside the approval. Pairs are hashed in ascending order; the
+  tree is at most 10 deep.
+- **OA-04b** An approval is checked against the owners of the moment it lands: an owner removed by any path can no longer
+  approve, and its pending approvals are void. An ordinary Safe transaction that changes owners also calls
+  `EntryPoint.incrementNonce` for the validator's lane (OA-08), so no other owner's pending approval outlives it. A
+  recovery cannot do that; there the window is the limit.
+- **OA-05** The app builds each chain's calldata from the same typed arguments and that chain's state (`prevOwner`
+  included).
+- **OA-06** The Worker sets `validAfter` 60 seconds in the past and `validUntil` one hour later. The validator refuses a
+  window over 24 hours, one that ends before it starts, and `validUntil` 0 ("forever" in ERC-4337). The EntryPoint
+  enforces the window.
+- **OA-07** Replay is the EntryPoint's nonce. Only lane 0 of the validator is accepted, so an account's approvals run in
+  one order, and one that lands voids every other with its nonce. An operation that validates and then fails has spent
+  its nonce.
+- **OA-08** The Safe raises that nonce with `EntryPoint.incrementNonce`, which voids every pending approval on that
+  chain.
+- **OA-23** After an operation lands, the app reads back what it changed on each chain before it reports it: owners and
+  threshold, guardians, that no recovery waits, or the live session ids.
+- **OA-32** Before the app asks for an approval, and before the Worker stores it, each rebuilds every leaf from the typed
+  arguments and its own reads of the chains, and compares the root. A chain sees only its own leaf, so a harmful one for
+  another chain shows nowhere else.
+- **OA-33** The validator never signs a message for the account: its ERC-1271 path always refuses.
 
-### What the module may do
+### The validator
 
-- **OA-09** Only these operations, named by a string from a closed list in the typed data and built by the module from
-  typed arguments, never from calldata the signer or the submitter passes:
-  - add an owner with a threshold;
-  - remove an owner with a threshold;
-  - swap an owner;
-  - change the threshold;
-  - add a guardian with a guardian threshold, enabling the pinned recovery module first when it is not enabled;
-  - remove a guardian with a guardian threshold (0 only for the last guardian);
-  - cancel a recovery, on the chains where one waits (a leg where none waits succeeds with no call);
-  - set the engine (OA-12, OA-25);
-  - stop the engine (OA-13).
-- **OA-10** Calls go out as `CALL` with zero value through `execTransactionFromModule`. Never `DELEGATECALL`. Targets
-  are only: the Safe itself (the owner functions above and `enableModule` of the pinned recovery module), the pinned
-  SmartSession, the pinned ERC-7484 registry (OA-27) and the pinned recovery module.
-- **OA-11** The module has no owner, admin, pause or upgrade. It is deployed with CREATE2 through the canonical
-  deterministic deployer (`0x4e59b44847b379578588920cA78FbF26c0B4956C`) with chain-independent init code, so one
-  address means one code on Base, Monad and Ethereum.
+- **OA-11** No owner, admin, pause, upgrade or storage. It is deployed with CREATE2 through the canonical deterministic
+  deployer (`0x4e59b44847b379578588920cA78FbF26c0B4956C`) with no constructor arguments, so one address means one code
+  on Base, Monad and Ethereum.
+- **OA-34** Validation follows ERC-7562 for an unstaked account, so a public bundler can take an operation that pays its
+  own fee.
 
 ### Engine operations
 
-- **OA-12** Set engine leaves exactly the listed sessions live on that chain: every session live before the leg
-  (SmartSession `getPermissionIDs`) has its ENABLE signatures revoked and is removed, in the same leg as the enable.
-- **OA-25** The engine fields are typed in the signed message: the session keys and the policy contracts of every
-  session to enable, and the hash of their canonical `abi.encode`.
-- **OA-25a** The module refuses a session that is not the pinned OwnableValidator with exactly one signer from the
-  signed keys and threshold 1, that names a policy outside the signed list in any of its policy arrays, or whose id is
-  live before the leg or repeated in the same leg. A new session therefore always has a fresh salt.
-- **OA-27** Set engine's registry calls are the Safe's self-attestation only: `trustAttesters(1, [the Safe])`, and
-  `attest` for each listed policy and for the pinned OwnableValidator (module type 7) that has no live attestation by
-  the Safe, with `data` set to the operation's digest. They replace any trust in another attester. Live means attested
-  and not revoked; the registry refuses a second live attestation of a module by the same attester whatever its data
-  (`AlreadyAttested`). After the trust change, every listed policy and the validator with type 7 must pass the
-  registry's check for the Safe, or the leg reverts.
-- **OA-13** Stop revokes ENABLE signatures and removes every live session in one leg, on every chain where the
-  account has a session.
-- **OA-29** A Safe without the module (a V4 remote) is stopped by its own owner transaction, listed on the same screen.
-- **OA-30** The operator pauses the account as soon as a Stop authorization arrives.
+Start, a policy change and Stop are today's batches, carried as an operation's calls. What the batch may hold is checked
+off chain, as today.
+
+- **OA-12** Set engine leaves exactly the listed sessions live on that chain: every session live before it has its ENABLE
+  signatures revoked and is removed, in the same batch as the enable.
+- **OA-27** Set engine's registry calls are the Safe's self-attestation only, and replace any trust in another attester.
+  T1 has the registry's rules.
+- **OA-13** Stop revokes ENABLE signatures and removes every live session, on every chain where the account has one, with
+  one approval.
+- **OA-29** A Safe without the validator (a V4 remote) is stopped by its own owner transaction, listed on the same screen.
+- **OA-30** The operator pauses the account as soon as a Stop approval arrives.
 - **OA-31** The app reports the account stopped only when every chain reads back no live session (spec 010).
-- **OA-28** A Stop sent as an ordinary Safe transaction (today's path, or by the owner with Mamoru off) also raises
-  the module nonce, so no pending set-engine authorization can start the engine again.
+- **OA-28** A Stop sent as an ordinary Safe transaction (today's path, or by the owner with Mamoru off) also raises the
+  nonce (OA-08), so no pending approval can start the engine again.
 
 ### Signers
 
 - **OA-14** A second passkey or a security key is a `SafeWebAuthnSignerFactory` signer. Its address depends only on
   the key, the verifiers and the factory, so it is the same on every chain once the factory and its singleton match.
-  The relayer deploys the signer on each chain (permissionless) before the add leg runs.
+  The relayer deploys the signer on each chain (permissionless) before the operation that adds it.
 - **OA-15** The app refuses a key that is already an owner, under either signer kind. The two-method rule counts
   distinct keys, not owner addresses.
-- **OA-16** Replacing the first passkey adds a factory signer and removes the shared signer. The module never
+- **OA-16** Replacing the first passkey adds a factory signer and removes the shared signer. The app never
   reconfigures the shared signer, because that takes a `DELEGATECALL`. The shared signer's stored key stays in the
   Safe's storage, but `ownersHash` reads it only while the shared signer is an owner (`MamoruActionPolicyV4.sol:642`),
   so it leaves no trace in the owner state.
@@ -186,22 +200,22 @@ Read while counting. They stand on their own and get their own tickets; this spe
   included; only a drained V4 remote that owner-move has replaced is excluded.
 - **OA-19** After an owner operation is verified on every chain, readiness is restored with no approval: a sibling
   gets a new `announceReady`; a V4 remote is renewed by owner-move, as today (plan, "V4 and owner changes").
-- **OA-20** New accounts get the module in their Safe setup. An existing account enables it once per chain, in the next
-  owner transaction it signs there anyway, or in a migration step of its own.
+- **OA-20** New accounts get the validator in their Safe setup. An existing account installs it once per chain, in the
+  next owner transaction it signs there anyway, or in a migration step of its own (plan, "Installing the validator").
 
 ### Wallets and walkaway
 
 - **OA-21** A wallet owner signs the same typed data, whatever chain it is connected to.
-- **OA-22** Walkaway (constitution X): the app exports a signed authorization as a file holding, per leg, the target,
-  the calldata and the chain. Anyone can submit it with any wallet, `cast`, or a self-contained HTML page kept in the
-  repo and opened locally, with Mamoru, the Worker and the operator off.
+- **OA-22** Walkaway (constitution X): the app exports a signed approval as a file holding, per chain, the EntryPoint, the
+  `handleOps` calldata and the chain id. Anyone can submit it with any wallet, `cast`, or a self-contained HTML page kept
+  in the repo and opened locally, with Mamoru, the Worker and the operator off. It needs no bundler.
 
 ## Out of scope
 
-- Moving money. Withdrawals stay one Safe transaction on the chain that holds the money.
+- Moving money. Withdrawals stay one Safe transaction on the chain that holds the money. The validator could carry one;
+  the app does not build it.
 - Spending permissions to an external address with no approval.
-- One ceremony at sign-up (#116). This spec keeps the module ready for it: the module goes into the setup of new
-  accounts.
+- One ceremony at sign-up (#116). This spec keeps the way open: the validator goes into the setup of new accounts.
 - Email as a signer, keystore rollups, EIP-7702.
 - Intents (next section).
 
@@ -227,8 +241,7 @@ They do not solve this problem, and they do not enter the account.
 1. Answered by T1 on forks of the three chains (`results/t1-owner-check.md`): the Safe hands contract owners the
    preimage and EOAs the digest, the passkey signers verify over `keccak256(preimage)`, so the WebAuthn challenge is the
    digest. A challenge over the same struct with a chain id in the domain, or over the struct hash alone, is refused
-   (GS024). The module must pass a preimage whose hash is the digest it gives the Safe; Safe 1.4.1 does not compare
-   them.
+   (GS024). The validator builds both, because Safe 1.4.1 does not compare them.
 2. Coinbase Wallet with a domain without `chainId`: untested. Until T5 passes, a wallet owner on Coinbase Wallet falls
    back to today's per-chain Safe transactions.
 3. The next policy version and V4 remotes: does it fix the remote's identity at registration, or do new chains get
