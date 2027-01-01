@@ -59,6 +59,12 @@ type Opts = {
 /** What the operators pulled of /ops: everything a set-up needs is on, for everybody. */
 type Flag = 'guardian_recovery' | 'second_passkey_live' | 'approve_any_passkey' | 'team_guardian'
 
+/** otto/mamoru#674: an operator that a test resumed looks at the chain every 15 s until it is shut down. */
+const started: Operator[] = []
+afterEach(() => {
+  for (const op of started.splice(0)) op.shutdown()
+})
+
 function account(o: Opts = {}) {
   const held = (g?: Address[]) => ({ ...(g ? { held: { [RECOVERY_MODULE]: { ...holding, guardians: g } } } : { on: [] }), ...(o.teams ? { teams: o.teams } : {}) })
   const flags: Record<Flag, boolean> = { guardian_recovery: true, second_passkey_live: true, approve_any_passkey: true, team_guardian: true }
@@ -82,7 +88,11 @@ function account(o: Opts = {}) {
     }
     const relayer = { address: `0x${'7'.repeat(40)}`, send: (tx: { to: Address; data: Hex }, _sent: unknown, _sending: unknown, onSigned?: (hash: Hex, nonce: number) => void, _only?: unknown, turn?: () => Promise<void>) => c.send(tx, onSigned, turn) } as unknown as Relayer
     const cfg = { chainId, registry: chainId === 143 ? monadRegistry : baseRegistry, ...(chainId === 143 ? { chainWrites: [143] } : {}), blockTimeMs: 200, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, opsFlags: () => flags, opsScopedFlags: () => scopes, ...(c.teams ? { teamSafe: c.teams } : {}), ...over } as unknown as OperatorConfig
-    const start = () => new Operator(cfg, c.client, relayer, { state, save } as unknown as StateStore)
+    const start = () => {
+      const op = new Operator(cfg, c.client, relayer, { state, save } as unknown as StateStore)
+      started.push(op)
+      return op
+    }
     const op = start()
     const c0 = chainId === 143 ? monadCtx : ctx
     const acc: AccountState = { accountKey: c0.accountKey, ctx: c0, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }

@@ -12114,7 +12114,7 @@ export class Operator {
         return await this.client.getTransactionReceipt({ hash })
       } catch (e) {
         logErr(`[reconcile] receipt ${hash.slice(0, 10)}, retry ${attempt + 1}:`, e)
-        await Bun.sleep(1_500)
+        await this.pause(1_500)
       }
     }
     return null
