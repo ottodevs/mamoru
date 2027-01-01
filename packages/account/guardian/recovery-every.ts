@@ -23,8 +23,8 @@ import { addressOrNull, RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
  */
 export const RECOVERS_EVERY_SAFE = false
 
-/** Why a Safe is left out of a recovery. */
-export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed'
+/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians, with another one that Mamoru did not add, so it is not recovered by the file alone. */
+export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians'
 /** A Safe the file recovers, with what its request is signed for: the module it has on, its wait and its nonce now. */
 export type RecoveryTarget = { chainId: SafeChainId; safe: Address; module: Address; waitSeconds: number; recoveryNonce: string }
 /** `hasMoney`: it holds some, or nobody could say that it does not. */
@@ -32,7 +32,7 @@ export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: Lef
 /** The home first in `targets`: it is always one of them. */
 export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeftOut[] }
 
-const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed']
+const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed', 'other-guardians']
 
 /** One target as it travels. Null: not a recovery module of that network, not the wait that it has, or no nonce. */
 export function recoveryTargetAt(at: { chainId: SafeChainId; safe: Address }, x: Record<string, unknown> | null): RecoveryTarget | null {
@@ -46,7 +46,8 @@ export function recoveryTargetAt(at: { chainId: SafeChainId; safe: Address }, x:
  * The list as it travels, for whoever gives it on or signs from it: null when it is not one. The home is the first target and is the
  * account; the Safe on Ethereum has the account's address; an account has one Safe of its own on a network, so none is named twice; each
  * module is a recovery module of its network and has the wait that is said beside it. Whose the one on Monad is cannot be told from its
- * address: the Worker compares it with the one it keeps for the account (routes.ts), and the browser relies on that.
+ * address: the Worker compares it with the one it keeps for the account (routes.ts), and the browser relies on that. It asks each network
+ * itself whether the file is a guardian of that Safe and which nonce comes next (recovery-nodes.ts).
  */
 export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTargets | null {
   const r = raw as { targets?: unknown; leftOut?: unknown } | null | undefined

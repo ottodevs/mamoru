@@ -44,8 +44,14 @@ test.beforeEach(async ({ page, context }) => {
   await context.route('**/*', async (route) => {
     const req = route.request()
     const url = new URL(req.url())
-    if (!['beta.mamoru.lol', 'app.mamoru.lol'].includes(url.host)) return route.abort()
     const body = req.postDataBuffer()
+    // The two nodes of Base that the browser asks itself.
+    const node = ['mainnet.base.org', 'base-rpc.publicnode.com'].indexOf(url.host) + 1
+    if (node) {
+      const said = await fetch(`${base}/__node/${node}`, { method: 'POST', body: new Uint8Array(body!) })
+      return route.fulfill({ status: said.status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: await said.text() })
+    }
+    if (!['beta.mamoru.lol', 'app.mamoru.lol'].includes(url.host)) return route.abort()
     const res = await fetch(`${base}${url.pathname}${url.search}`, { method: req.method(), headers: await req.allHeaders().then((h) => ({ ...Object.fromEntries(Object.entries(h).filter(([k]) => !k.startsWith(':') && k !== 'host')), 'x-test-host': url.host })), ...(body ? { body: new Uint8Array(body) } : {}) })
     return route.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: Buffer.from(await res.arrayBuffer()) })
   })
@@ -208,6 +214,19 @@ test('an account with a Safe elsewhere, or with a recovery that waits: said, and
   await page.getByTestId('recover-start').click()
   await expect(problem(page)).toHaveText('A recovery of this account already waits, with another passkey. If it is not yours, whoever still has a signer of the account signs in and cancels it, in Home or in Security, before the wait ends.')
   expect((await state()).requests).toBe(0)
+})
+
+test('Base itself says that another request comes next, or one of its nodes does not answer: nothing is signed, and the passkey is kept', async ({ page }) => {
+  await toStart(page, first.named, first.file)
+  for (const [node, text] of [[1, 'so the request was not signed'], [null, 'The account could not be read, so nothing was sent.']] as const) {
+    await tell({ node })
+    await page.getByTestId('recover-start').click()
+    await expect(problem(page)).toContainText(text, { timeout: 30_000 })
+    expect((await state()).requests).toBe(0)
+  }
+  await tell({ node: 0 })
+  await page.getByTestId('recover-start').click()
+  await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
 })
 
 test('the answer to the request is lost: starting again finds the same recovery, and asks for no second one', async ({ page }) => {

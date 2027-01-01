@@ -59,6 +59,18 @@ async function listed(w: World) {
   expect((await w.post('/alone', await shown(c))).status).toBe(200)
   return c
 }
+/** What is warned of meanwhile, and nothing printed. */
+async function told<T>(run: () => Promise<T>): Promise<[T, string[]]> {
+  const [warned, noted] = [spyOn(console, 'warn').mockImplementation(() => {}), spyOn(console, 'log').mockImplementation(() => {})]
+  try {
+    const said = await run()
+    return [said, warned.mock.calls.map((l) => l.map(String).join(' '))]
+  } finally {
+    warned.mockRestore()
+    noted.mockRestore()
+  }
+}
+const quietly = async <T>(run: () => Promise<T>) => (await told(run))[0]
 const starts = (w: World) => w.seen.filter((s) => s.path.endsWith('/alone/start'))
 
 describe('one Safe that was left behind, recovered alone (#613)', () => {
@@ -194,7 +206,14 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     // Another Safe holds the same file: it is of the account only when its row says so, and until then the operator is not asked of it.
     w.chain.there[143] = onMonad()
     const before = w.seen.length
-    expect([...(await ask(monad)), w.seen.length - before]).toEqual([502, 'BUILD_MISMATCH', false, 1, 0])
+    // By what was asked alone: it is on record, and nobody is called for it.
+    const notes = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect([...(await ask(monad)), w.seen.length - before]).toEqual([502, 'BUILD_MISMATCH', false, 0, 0])
+      expect(notes.mock.calls).toEqual([[`guardian-recovery alone: ${w.acc.accountKey.slice(0, 8)}: no Safe of the account on chain 143 was asked for`]])
+    } finally {
+      notes.mockRestore()
+    }
     monadRow(w, MONAD)
     expect(await ask(monad)).toEqual([200, undefined, true, 0])
     w.chain.there[143] = onMonad({ nonce: 3n })
@@ -203,7 +222,7 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     // Another one in that row, or one that follows its home: that one is never recovered alone (RC-35).
     for (const [safe, policy] of [[NOBODY, undefined], [MONAD, ONE_AUTH_V4_REMOTE]] as const) {
       monadRow(w, safe, policy)
-      expect(await ask(monad)).toEqual([502, 'BUILD_MISMATCH', false, 1])
+      expect(await quietly(() => ask(monad))).toEqual([502, 'BUILD_MISMATCH', false, 0])
     }
   })
 
@@ -217,11 +236,12 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       return r
     }
     // In any order.
-    expect(await ask({ ...alone, owners: [K2, owner] })).toEqual([200, undefined, true])
-    for (const other of [{ owners: [owner] }, { owners: [owner, NOBODY] }, { threshold: 2 }]) expect(await ask({ ...alone, ...other })).toEqual([503, 'RECOVERY_OWNERS_DIFFER', false])
+    expect(await told(() => ask({ ...alone, owners: [K2, owner] }))).toEqual([[200, undefined, true], []])
+    const others = [`guardian-recovery alone: ${w.acc.accountKey.slice(0, 8)}: the operator names other owners than its home has now`]
+    for (const other of [{ owners: [owner] }, { owners: [owner, NOBODY] }, { threshold: 2 }]) expect(await told(() => ask({ ...alone, ...other }))).toEqual([[503, 'RECOVERY_OWNERS_DIFFER', false], others])
     // The home changed since the final block that the operator read, and then that one has it too.
     w.chain.needs = 2
-    expect(await ask()).toEqual([503, 'RECOVERY_OWNERS_DIFFER', false])
+    expect(await told(() => ask())).toEqual([[503, 'RECOVERY_OWNERS_DIFFER', false], others])
     expect(await ask({ ...alone, threshold: 2 })).toEqual([200, undefined, true])
     // The two of them differ on how many sign, and on nothing else.
     w.chain.otherNeeds = 1
@@ -313,10 +333,10 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       gone(w, c.nonce)
       return r
     }
-    const refused = [503, 'RECOVERY_OWNERS_DIFFER', 0]
-    expect(await start(() => (w.chain.needs = 2))).toEqual(refused)
+    const refused = [[503, 'RECOVERY_OWNERS_DIFFER', 0], [`guardian-recovery alone: ${w.acc.accountKey.slice(0, 8)}: the operator names other owners than its home has now`]]
+    expect(await told(() => start(() => (w.chain.needs = 2)))).toEqual(refused as never)
     w.chain.needs = 1
-    expect(await start(() => (w.chain.owners = [owner]))).toEqual(refused)
+    expect(await told(() => start(() => (w.chain.owners = [owner])))).toEqual(refused as never)
     w.chain.owners = [owner, K2]
     // One of the two providers says so: nobody knows.
     expect(await start(() => (w.chain.otherNeeds = 2))).toEqual([503, 'CHAIN_UNREADABLE', 0])
@@ -381,7 +401,8 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     const { w, alone } = await split()
     const one = await listed(w)
     const message = fileProofMessage(said(one))
-    expect(await answer(await w.post('/start', { account: one.account, nonce: one.nonce, newPasskey: { ...NEW, assertion: await newAssertion(one.nonce) }, proof: { message, signature: await file.signMessage({ message }) }, requests: [] }))).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
+    const ofAll = async () => w.post('/start', { account: one.account, nonce: one.nonce, newPasskey: { ...NEW, assertion: await newAssertion(one.nonce) }, proof: { message, signature: await file.signMessage({ message }) }, requests: [] })
+    expect(await answer(await ofAll())).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
     w.answers.targets = () => ({ status: 200, body: { targets: [{ chainId: 8453, safe: one.account, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }], leftOut: [] } })
     const all = await challenge(w)
     expect((await w.post('/targets', await shown(all))).status).toBe(200)
@@ -390,6 +411,11 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     // Neither is used up by it: each is still good for its own.
     expect([one, all].map((c) => rowOf(w, c.nonce).used_at)).toEqual([null, null])
     expect((await w.post('/alone/start', await asked(one, alone))).status).toBe(200)
+    // otto/mamoru#642: used by its own start, it is still none of the other kind: nothing of that kind may be under way.
+    w.h.db.raw.query('UPDATE guardian_recovery_challenges SET used_at = 1 WHERE nonce = ?').run(all.nonce)
+    expect(await answer(await ofAll())).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
+    expect(await answer(await w.post('/alone/start', await asked(all, alone)))).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
+    expect(await answer(await w.post('/alone/start', await asked(one, alone)))).toEqual([504, 'RECOVERY_UNKNOWN'])
   })
 
   test('the file is out of the home since it was shown, or the home is not read: nothing is asked for', async () => {

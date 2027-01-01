@@ -215,6 +215,9 @@ const HOME_CHAIN = 8453
 /** The one answer while something has the account: who asks has not proved that they hold the file yet, and is not told what goes on there. */
 const BUSY = 'this account is being updated or a recovery already waits, try again later'
 const netOf = (chainId: number) => SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`
+/** Why nothing can start on a Safe that holds the file, in the code and the words of a refusal. */
+const cannotStart = (why: 'waits' | 'guardians', net: string): [code: string, message: string] =>
+  why === 'waits' ? ['RECOVERY_PENDING', `a recovery is already waiting on ${net}`] : ['RECOVERY_OTHER_GUARDIANS', `your account on ${net} has another recovery method beside this file: nothing was sent`]
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 const isOver = (on: { chainId: number }[]) => `its request on ${on.map((t) => netOf(t.chainId)).join(', ')} is over`
 
@@ -278,13 +281,13 @@ export class RecoveryAttempts {
 
   /**
    * RC-22: the Safes a recovery by `guardian` covers now, and those it leaves out, each asked of its chain. Refused while one was not
-   * read, and while one that holds the file cannot be recovered: that network is named.
+   * read, while something waits on one that holds the file, and while the home has another guardian: that network is named.
    */
   async targets(acc: AccountState, guardian: Address): Promise<RecoveryTargets> {
     const [first, ...others] = this.safes(acc)
     const may = (s: SafeForRecovery): SafeForRecovery => {
       if (s.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${netOf(s.chainId)} could not be read just now: nothing was sent, try again in a minute`)
-      if (s.kind === 'refused') return refuse(409, s.why === 'waits' ? 'RECOVERY_PENDING' : 'RECOVERY_TARGET_REFUSED', s.why === 'waits' ? `a recovery is already waiting on ${netOf(s.chainId)}` : `your account on ${netOf(s.chainId)} has another recovery method beside this file: nothing was sent`)
+      if (s.kind === 'refused') return refuse(409, ...cannotStart(s.why, netOf(s.chainId)))
       return s
     }
     // A file that is not the home's is refused before any other network is asked, or what the account holds.
@@ -1099,8 +1102,9 @@ export class RecoveryAttempts {
     const known = parseList(passkeys ?? [], (raw) => this.keyOf(raw), MOST_OWNERS).filter((k) => k !== null)
     const s = await this.standing(acc, at, guardian)
     if (s.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${net} could not be read just now: nothing was sent, try again in a minute`)
+    if (s.kind === 'left-out' && s.reason === 'other-guardians') return refuse(409, ...cannotStart('guardians', net))
     if (s.kind === 'left-out') return refuse(409, s.reason === 'no-file' ? 'RECOVERY_NOT_GUARDIAN' : 'RECOVERY_TARGET_REFUSED', s.reason === 'no-file' ? `this recovery file is not on your account on ${net}: only its owners can change it` : `your account on ${net} cannot be recovered now`)
-    if (s.kind === 'refused') return refuse(409, s.why === 'waits' ? 'RECOVERY_PENDING' : 'RECOVERY_TARGET_REFUSED', s.why === 'waits' ? `a recovery is already waiting on ${net}` : `your account on ${net} has another recovery method beside this file: nothing was sent`)
+    if (s.kind === 'refused') return refuse(409, ...cannotStart(s.why, net))
     const { kind: _kind, ...target } = s
     let set: HomeOwners
     let keys: { x: string; y: string }[]

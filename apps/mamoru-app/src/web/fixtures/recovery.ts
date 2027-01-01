@@ -4,7 +4,7 @@
 // the passkey prompt is closed the first time with `&nopasskey`. One network alone will have two signers with `&two`.
 import type { Address } from '@mamoru/domain'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
-import type { RecoveryClient, RecoveryProgress, RecoveryTarget } from '../lib/recovery-flow.ts'
+import { stillOut, type RecoveryClient, type RecoveryProgress, type RecoveryTarget } from '../lib/recovery-flow.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 
 export const RECOVERY_CASES = ['flow', 'staging', 'unsettled', 'waiting', 'day9', 'home_ready', 'split', 'held', 'closed', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread'] as const
@@ -43,6 +43,8 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
     if (password === 'wrong') throw failed('wrong-password')
     if (password === 'other') throw failed('RECOVERY_NOT_OFFERED')
     if (password === 'signer') throw failed('RECOVERY_ALREADY_OWNER')
+    // The same, with a request of before that can still arrive.
+    if (password === 'signer-out') throw stillOut(failed('RECOVERY_ALREADY_OWNER'))
     if (password === 'refused') throw failed('RECOVERY_PASSKEY_REFUSED')
   }
   return {

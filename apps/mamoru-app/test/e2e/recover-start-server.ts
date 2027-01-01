@@ -8,11 +8,13 @@ import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { safeAbi } from '@mamoru/registry'
+import { recoveryModuleCode } from '../../../../packages/scenarios/recovery-module/index.ts'
 import { endedStands, recoveryStands } from '../../../mamoru-operator/src/recovery-progress.ts'
 import type { RecoveryRecord } from '../../../mamoru-operator/src/guardian-recovery.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 import { harness, PASSKEY_A, PASSKEY_B, register } from '../api/helpers.ts'
 import { modulesAnswer } from '../api/recovery-modules.ts'
+import { nodeSays } from '../web/nodes.ts'
 
 /** The site a request was for, as the spec says: beta, or app. */
 const HOST = 'x-test-host'
@@ -23,8 +25,8 @@ const PASSWORD = 'a long password for the file'
 const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 
-/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare, and `then` what changes with it. `lose`: the answer to the request is lost, and the request too with 'all'. */
-const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false, then: null as object | null }
+/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare, and `then` what changes with it. `node`: the next nonce of the module, as the two public nodes say that the browser asks itself; null, the second one does not answer. `lose`: the answer to the request is lost, and the request too with 'all'. */
+const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false, then: null as object | null, node: 0 as number | null }
 let record: RecoveryRecord | null = null
 let requests = 0
 const bodies: string[] = []
@@ -66,9 +68,13 @@ const operatorFetch = async (url: string, init?: RequestInit) => {
 let held: Pick<RecoveryRecord, 'owner' | 'x' | 'y' | 'guardian' | 'challenge'> | null = null
 
 const chainFetch = async (_url: string, init: RequestInit) => {
-  const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data: Hex }] }
+  const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [Address | { data: Hex }] }
+  const [to] = req.params
+  // How long a recovery waits is read from the module's own code.
+  if (req.method === 'eth_getCode') return Response.json({ jsonrpc: '2.0', id: req.id, result: recoveryModuleCode(to as Address) ?? '0x' })
   if (req.method !== 'eth_call') return new Response('down', { status: 503 })
-  const result = modulesAnswer(req.params[0].data, { [RECOVERY_MODULE.toLowerCase()]: { guardians: [file.address] } }) ?? encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [file.address] })
+  const { data } = to as { data: Hex }
+  const result = modulesAnswer(data, { [RECOVERY_MODULE.toLowerCase()]: { guardians: [file.address] } }) ?? encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: [file.address] })
   return Response.json({ jsonrpc: '2.0', id: req.id, result })
 }
 
@@ -91,7 +97,7 @@ const server = Bun.serve({
         const change = (await req.json()) as { reset?: true; bound?: true } & Partial<typeof at>
         const { reset, bound, ...rest } = change
         if (reset) {
-          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false, then: null })
+          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false, then: null, node: 0 })
           record = null
           requests = 0
           bodies.length = 0
@@ -102,6 +108,10 @@ const server = Bun.serve({
         Object.assign(at, rest)
       }
       return Response.json({ named, unnamed, password: PASSWORD, file: file.keystore, other: other.keystore, record, requests, bodies })
+    }
+    if (url.pathname.startsWith('/__node/')) {
+      const says = at.node === null && url.pathname.endsWith('/2') ? null : nodeSays(await req.json(), { module: RECOVERY_MODULE, guardian: file.address, nonce: BigInt(at.node ?? 0) })
+      return says ?? new Response('down', { status: 503 })
     }
     if (url.pathname.startsWith('/api/')) {
       const body = req.method === 'GET' ? undefined : await req.text()

@@ -25,6 +25,8 @@ const start = (w: World, body: unknown) => quietly(async () => {
   await quiet(w)
   return said
 })
+/** The same, or the code of its refusal. */
+const listed = (w: World) => list(w).catch((e: HttpError) => ({ targets: [], leftOut: [], refused: e.code }) as RecoveryTargets)
 const code = (p: Promise<unknown>) => p.then(() => 'OK', (e: unknown) => (e instanceof HttpError ? `${e.status} ${e.code}` : Promise.reject(e)))
 const refusal = async (w: World, body: unknown) => {
   const said = await start(w, body).then(() => 'OK', (e: HttpError) => `${e.code}: ${e.message}`)
@@ -96,12 +98,18 @@ describe('which Safes a recovery is about (RC-22)', () => {
       seen.add(`${what.includes('own') || what === 'another module'} ${[...said.targets, ...said.leftOut].some((x) => x.chainId === 143)}`)
     }
     expect([...seen].sort()).toEqual(['false false', 'true true'])
-    // The Worker takes no Safe where the file alone is not enough. Nothing is listed then, of the other ones neither.
+    // Where the file is not enough by itself: nothing is listed when it is the home, and any other is left out.
     for (const net of ['base', 'eth', 'monad'] as const) {
       for (const two of [{ threshold: 2n }, { guardians: [FILE, other.address] }, { guardians: [FILE, other.address], threshold: 2n }]) {
         const w = world()
         Object.assign(w[net].n, two)
-        expect([net, await code(list(w))]).toEqual([net, '409 RECOVERY_TARGET_REFUSED'])
+        if (net === 'base') {
+          expect(await list(w).catch((e: HttpError) => [e.status, e.code, e.message])).toEqual([409, 'RECOVERY_OTHER_GUARDIANS', 'your account on Base has another recovery method beside this file: nothing was sent'])
+          continue
+        }
+        const said = JSON.parse(JSON.stringify(await listed(w))) as RecoveryTargets
+        const [chainId, safe, rest] = net === 'eth' ? [1, HOME, [8453, 143]] : [143, REMOTE, [8453, 1]]
+        expect([said.targets.map((t) => t.chainId), said.leftOut, recoveryTargetsOf(said, HOME)]).toEqual([rest, [{ chainId, safe, reason: 'other-guardians', hasMoney: false }], said] as never)
       }
     }
   })
@@ -132,7 +140,7 @@ describe('which Safes a recovery is about (RC-22)', () => {
     expect(await quietly(() => code(list(world({ monadEvery: false }))))).toBe('503 RECOVERY_READ_UNAVAILABLE')
   })
 
-  test('a file that is not the home\'s starts nothing; one that waits, or has a guardian nobody knows, on any Safe that holds the file refuses it by its network', async () => {
+  test('a file that is not the home\'s starts nothing; one that waits on any Safe that holds the file refuses it by its network', async () => {
     const w = world()
     // Said before any other network is asked, or what the account has.
     const money = spyOn(w.base.client, 'getBalance')
@@ -142,15 +150,35 @@ describe('which Safes a recovery is about (RC-22)', () => {
     w.monad.n.request = { newOwners: [K3], executeAfter: 9n }
     expect(await list(w).catch((e: HttpError) => [e.code, e.message])).toEqual(['RECOVERY_PENDING', 'a recovery is already waiting on Monad'])
     w.monad.n.request = null
-    w.eth.n.guardians = [FILE, other.address]
-    expect(await list(w).catch((e: HttpError) => [e.code, e.message])).toEqual(['RECOVERY_TARGET_REFUSED', 'your account on Ethereum has another recovery method beside this file: nothing was sent'])
-    w.eth.n.guardians = [FILE]
-    w.eth.n.threshold = 2n
-    expect(await code(list(w))).toBe('409 RECOVERY_TARGET_REFUSED')
-    // Two recovery modules on is nothing Mamoru did.
-    w.eth.n.threshold = 1n
-    w.eth.n.modules = [RECOVERY_MODULE, LONG]
-    expect(await code(list(w))).toBe('409 RECOVERY_TARGET_REFUSED')
+    // At home it is said before the guardian that nobody knows.
+    w.base.n.request = { newOwners: [K3], executeAfter: 9n }
+    w.base.n.guardians = [FILE, other.address]
+    expect(await code(list(w))).toBe('409 RECOVERY_PENDING')
+  })
+
+  // otto/mamoru#642: refused, it held back the recovery of the home for good.
+  test('one that has a guardian nobody knows beside the file is left out, whatever waits on it, and the home is recovered without it', async () => {
+    for (const net of ['eth', 'monad'] as const) {
+      const w = world()
+      const out = { ...(net === 'eth' ? { chainId: 1, safe: HOME } : { chainId: 143, safe: REMOTE }), reason: 'other-guardians', hasMoney: false }
+      const leaves = async () => (await listed(w)).leftOut as unknown[]
+      w[net].n.guardians = [FILE, other.address]
+      expect([net, await leaves()]).toEqual([net, [out]])
+      // That one asks for a recovery there, and for another after it.
+      w[net].n.request = { newOwners: [K3], executeAfter: 9n }
+      w[net].n.money = 1n
+      expect([net, await leaves()]).toEqual([net, [{ ...out, hasMoney: true }]])
+      const said = await start(w, await asks(await list(w)))
+      expect([net, said.progress.leftOut]).toEqual([net, [{ chainId: out.chainId, safe: out.safe }]] as never)
+      await pass(w)
+      expect([net, w.slots()]).toEqual([net, net === 'eth' ? ['waiting', undefined, 'waiting'] : ['waiting', 'waiting', undefined]])
+    }
+    // Two recovery modules on is nothing Mamoru did either, whichever holds the file.
+    const two = world()
+    two.eth.n.modules = [RECOVERY_MODULE, LONG]
+    expect((await listed(two)).leftOut as unknown[]).toEqual([{ chainId: 1, safe: HOME, reason: 'other-guardians', hasMoney: false }])
+    two.base.n.modules = [RECOVERY_MODULE, LONG]
+    expect(await code(list(two))).toBe('409 RECOVERY_OTHER_GUARDIANS')
   })
 
   test('with the switch or the flag off, or for a Safe that is not a home, it is not offered', async () => {
@@ -1969,10 +1997,11 @@ describe('ops', () => {
   test('an answer of the other operator that is not one of its own is no answer', async () => {
     const says = (body: unknown) => new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => Response.json(body))
     const target = { kind: 'left-out', chainId: 143, safe: REMOTE, reason: 'no-file', hasMoney: false }
+    const others = { ...target, reason: 'other-guardians' }
     const covers = { kind: 'target', chainId: 143, safe: REMOTE, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }
     const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
     for (const bad of bads) await expect(says(bad).recoverySafe(monadCtx, FILE)).rejects.toThrow('did not say')
-    for (const good of [target, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE)).toEqual(good as never)
+    for (const good of [target, others, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE)).toEqual(good as never)
     // What it says of its request is shown to the person, and its date is compared with the others'.
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])

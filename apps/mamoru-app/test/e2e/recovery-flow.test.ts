@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -47,10 +47,10 @@ describe('what went wrong', () => {
     expect([now!.signsIn, now!.anew, out!.signsIn, out!.anew]).toEqual([true, undefined, true, undefined])
     expect(now!.text).toBe('This passkey already signs for your account, so nothing was sent. Sign in with it. If you cannot, create another one.')
     // The one from before can be what made it a signer: no other one is spoken of.
-    expect(out!.text).toBe(`This passkey already signs for your account. Sign in with it. ${recoveryCopy.stillOut}`)
+    expect(out!.text).toBe(`This passkey already signs for your account. Sign in with it. If you cannot, try again in a few minutes. ${recoveryCopy.stillOut}`)
     for (const c of ['RECOVERY_PASSKEY_REFUSED', 'RECOVERY_PENDING', 'RECOVERY_UNBOUND']) expect(recoveryProblem(coded(c), true).signsIn).toBeUndefined()
   })
-  test('the signers that Mamoru names are others: nothing was signed, and when to try again after a change', () => {
+  test('Mamoru named other signers than the account has: nothing was sent, and when to try again after a change', () => {
     const { at, text } = recoveryProblem(coded('RECOVERY_OWNERS_DIFFER'), false)
     expect([at, text]).toEqual(['passkey', 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour. If it happens again, contact support.'])
   })
@@ -60,7 +60,7 @@ describe('what went wrong', () => {
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
   })
   test('the message of an error is never shown: it may carry what it was given', () => {
-    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED']) {
+    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS']) {
       const { text } = recoveryProblem(coded(code, 'hunter2'), false)
       expect(text).not.toContain('hunter2')
       expect(text).not.toBe('The recovery could not be started. Try again.')
@@ -68,7 +68,7 @@ describe('what went wrong', () => {
     for (const e of [new Error('bad password hunter2'), coded('EIO', 'hunter2'), coded('RECOVERY_DECRYPT_FAILED', 'hunter2'), coded('PASSKEY_ODD', 'hunter2'), 'hunter2', null]) expect(recoveryProblem(e, false).text).toBe('The recovery could not be started. Try again.')
   })
   test('with an earlier request that can still arrive, no failure says that nothing was sent, and each says to keep the passkey', () => {
-    const codes = ['wrong-password', 'not-a-keystore', 'RECOVERY_NOT_OFFERED', 'RECOVERY_NOT_GUARDIAN', 'RECOVERY_LEFT_OUT', 'PASSKEY_CANCELLED', 'PASSKEY_UNSUPPORTED', 'PASSKEY_FAILED', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'OPERATOR_UNAVAILABLE', 'RECOVERY_EXPIRED', 'RECOVERY_CHALLENGE_EXPIRED', 'BUILD_MISMATCH', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNBOUND', 'RECOVERY_BUSY', 'CHAIN_UNREADABLE', 'RECOVERY_READ_UNAVAILABLE', 'ANYTHING_ELSE']
+    const codes = ['wrong-password', 'not-a-keystore', 'RECOVERY_NOT_OFFERED', 'RECOVERY_NOT_GUARDIAN', 'RECOVERY_LEFT_OUT', 'PASSKEY_CANCELLED', 'PASSKEY_UNSUPPORTED', 'PASSKEY_FAILED', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'OPERATOR_UNAVAILABLE', 'RECOVERY_EXPIRED', 'RECOVERY_CHALLENGE_EXPIRED', 'BUILD_MISMATCH', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_NOT_OFFERED_MULTICHAIN', 'RECOVERY_UNBOUND', 'RECOVERY_BUSY', 'CHAIN_UNREADABLE', 'RECOVERY_READ_UNAVAILABLE', 'ANYTHING_ELSE']
     for (const code of codes) {
       const [first, retry] = [recoveryProblem(coded(code), true), recoveryProblem(coded(code), true, true)]
       expect([code, first.text.includes(recoveryCopy.stillOut), retry.at]).toEqual([code, false, first.at])
@@ -192,7 +192,8 @@ describe('the wait', () => {
       return s && [s.state, s.text, s.risk]
     }
     expect(says('waiting', false)).toBeNull()
-    expect(says('waiting', true)).toEqual(['Still waiting', recoveryCopy.stillWaitingText, true])
+    expect(says('waiting', true)).toEqual(['Still waiting', `Mamoru will not finish it, but from ${dayText(t!.executeAfter!)} anyone can, until a signer cancels it here too.`, true])
+    expect(networkSays({ ...t!, state: 'waiting', executeAfter: null }, true)!.text).toBe('Mamoru will not finish it, but anyone can, until a signer cancels it here too.')
     expect(says('open', true)).toEqual([undefined, recoveryCopy.openText, false])
     for (const ended of [true, false]) {
       expect(says('waiting', ended, true)).toEqual(['Cancelled', recoveryCopy.confirmingText, false])
@@ -205,7 +206,7 @@ describe('the wait', () => {
     expect([networkSays(held, false), networkSays({ ...held, confirming: true }, false)?.state, networkSays(held, true)?.state]).toEqual([{ state: 'On hold', text: recoveryCopy.heldText(t!.network), risk: true }, 'Cancelled', 'Still waiting'])
     // One that a signer closed, of a recovery that goes on: the same as of one that is over.
     const closed = { ...t!, held: 'closed' } as const
-    expect([networkSays(closed, false), networkSays({ ...closed, confirming: true }, false)?.state]).toEqual([{ state: 'Still waiting', text: recoveryCopy.stillWaitingText, risk: true }, 'Cancelled'])
+    expect([networkSays(closed, false), networkSays({ ...closed, confirming: true }, false)?.state]).toEqual([{ state: 'Still waiting', text: recoveryCopy.stillWaitingText(dayText(t!.executeAfter!)), risk: true }, 'Cancelled'])
     // What it says is for who cancelled, and it is not over yet: the page goes on asking.
     expect(isEnd({ ...progressFixture('ended', NOW), targets: [{ ...t!, confirming: true }] })).toBe(false)
   })

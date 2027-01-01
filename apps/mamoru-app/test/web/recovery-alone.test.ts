@@ -10,6 +10,7 @@ import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 import { recoveryProblem, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
 import { knownOwners } from '../../src/web/lib/recovery-owners.ts'
+import { nodeSays } from './nodes.ts'
 
 // otto/mamoru#613 (spec 018 RC-37): the browser side of one Safe recovered alone. What is signed is for the owners that the browser read
 // from Base itself (RCS-59): with any other, nothing is.
@@ -33,6 +34,8 @@ describe('one Safe recovered alone, browser (#613)', () => {
     let home: OwnerSet | Error = { owners: [NEW, K2], threshold: 1 }
     let yes = true
     const asked: OwnerSet[] = []
+    const read: unknown[] = []
+    let says: boolean | Error = true
     const go = (over: Partial<Parameters<typeof recoverOneSafe>[0]> = {}) =>
       recoverOneSafe({
         account: SAFE,
@@ -53,13 +56,19 @@ describe('one Safe recovered alone, browser (#613)', () => {
           if (home instanceof Error) throw home
           return home
         },
+        chain: async (safes, guardian) => {
+          steps.push('networks')
+          read.push([safes, guardian])
+          if (says instanceof Error) throw says
+          return says
+        },
         preparing: () => void steps.push('used'),
         owners: async (set) => (steps.push('owners?'), asked.push(set), yes),
         ...over,
       })
     expect(await go()).toEqual({ attempt: 'f'.repeat(43), progress } as never)
     // The time of the challenge does not run while somebody reads the owners.
-    const order = ['read true', 'owners?', 'challenge', 'used', 'alone', 'alone/start']
+    const order = ['read true', 'owners?', 'challenge', 'used', 'alone', 'networks', 'alone/start']
     expect(steps).toEqual(order)
     // Nor of one that the page brings.
     steps.length = asked.length = 0
@@ -89,6 +98,14 @@ describe('one Safe recovered alone, browser (#613)', () => {
       home = other
       expect(await again()).toEqual(['RECOVERY_OWNERS_DIFFER', 'alone'])
     }
+    // otto/mamoru#642: the network of that Safe says something else of it than Mamoru, or nobody knows. Nothing of it is signed.
+    home = { owners: [NEW, K2], threshold: 1 }
+    expect(read.at(-1)).toEqual([[alone.target], f.address])
+    for (const [other, want] of [[false, 'BUILD_MISMATCH'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+      says = other
+      expect(await again()).toEqual([want, 'networks'])
+    }
+    says = true
     // Base is not read, or there are too many of them: the file is not opened, and Mamoru is asked nothing.
     for (const [e, want] of [[new Error('down'), 'CHAIN_UNREADABLE'], [Object.assign(new Error('11 owners'), { code: 'RECOVERY_TOO_MANY_OWNERS' }), 'RECOVERY_TOO_MANY_OWNERS']] as const) {
       home = e
@@ -158,7 +175,7 @@ describe('the client of the screens', () => {
     const device = new Map<string, string>()
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => device.get(k) ?? null, setItem: (k: string, v: string) => void device.set(k, v), removeItem: (k: string) => void device.delete(k) } })
     Object.defineProperty(globalThis, 'location', { configurable: true, value: { host: 'app.mamoru.lol', hostname: 'app.mamoru.lol' } })
-    const file = (await createRecoveryFile(PASSWORD, { n: 2 ** 10 })).keystore
+    const { keystore: file, address: guardian } = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
     const first = { account: SAFE, attempt: 'f'.repeat(43) }
     saveAttempt(first)
     const paths: string[] = []
@@ -166,10 +183,13 @@ describe('the client of the screens', () => {
     let last = () => Response.json({ ...first, progress })
     let nonces = 0
     globalThis.fetch = (async (url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body)) as { method?: string; id?: number; params?: [{ data: Hex }] }
+      const body = JSON.parse(String(init.body)) as { method?: string; id?: number; params?: [{ to: Address; data: Hex }] }
       // Base, asked by the browser itself.
       if (url.startsWith('https://')) {
         nodes.add(new URL(url).hostname)
+        // And Ethereum, of the Safe that is recovered there.
+        const there = nodeSays(body, { module: LONG, guardian, nonce: 2n })
+        if (there) return there
         const word = (n: bigint) => n.toString(16).padStart(64, '0')
         const owners = [NEW, K2].map((o) => word(BigInt(o))).join('')
         const result = body.method === 'eth_getBlockByNumber' ? { number: '0x4d', hash: `0x${'ab'.repeat(32)}`, transactions: [] } : body.params![0].data.startsWith('0xa0e67e2b') ? `0x${word(32n)}${word(2n)}${owners}` : `0x${word(1n)}`
@@ -181,7 +201,7 @@ describe('the client of the screens', () => {
     }) as unknown as typeof fetch
     const one = () => recoveryClient.one({ account: SAFE, target: { chainId: 1, safe: SAFE }, file, password: PASSWORD, owners: async (set) => set.owners.length === 2 })
     expect(await one()).toEqual({ attempt: first.attempt, progress } as never)
-    expect([paths, savedAttempt(), nodes.size]).toEqual([['challenge', 'alone', 'alone/start'], first, 2])
+    expect([paths, savedAttempt(), nodes.size]).toEqual([['challenge', 'alone', 'alone/start'], first, 4])
     paths.length = 0
     last = () => new Response('', { status: 502 })
     const lost = await one().catch((e: unknown) => e)

@@ -157,13 +157,18 @@ which can then do everything the first passkey did.
   per Safe, all for the same new owner. The key leaves memory after that. The new passkey is made before the password
   opens the file (none is made in RC-37). It signs only for the Safes where it is a guardian at that moment: a
   signature for one that does not have it yet would become good the day it is set up there, and the list of RC-14
-  would not refuse it.
+  would not refuse it. Before anything of a Safe is signed the browser asks its network itself, by two nodes of
+  different operators, that the module is on, that the file is a guardian there and which nonce comes next. It signs
+  nothing when a node does not answer, when they differ, or when they say other than the list: by the Worker's word
+  alone the file could sign for a later nonce, good long after this recovery is over.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
   of the home builds the list from its own records and those it asks the other operators for, never from the Worker,
   and starts nothing while one does not answer. It refuses a signed text that lacks a Safe of that list, unless the
-  text names it as left out and the chain shows it does not hold the file. A Safe that holds money and not the file
+  text names it as left out and the chain shows it does not hold the file, or holds beside it a guardian that Mamoru
+  did not add. That one is left out, whatever waits on it: a refusal would keep the home from being recovered for as
+  long as that guardian is there. At home such a guardian refuses the start. A Safe that holds money and not the file
   stops the start until the person leaves it out by name. No Safe is added to the account while an attempt is open. The
   recovery of one Safe alone (RC-37) has its own check instead of this list.
 - **RC-23** Nothing is sent until every target passes its check (the file is its guardian, the module is on, no request
@@ -248,12 +253,16 @@ which can then do everything the first passkey did.
   reads them from the chain itself, not from the Worker, and shows them. The operator accepts only that one Safe of the
   account, only if it does not show the home's set yet, and only for the home's set. It is done when that Safe shows
   it. The Worker compares the operator's owners and threshold with its own read of the home, before the file signs and
-  again before the signed request leaves.
+  again before the signed request leaves. The browser reads that Safe too, as in RC-20, before the file signs for it.
   Accepted: the browser cannot tell whose a Safe on Monad is. A Worker that lies could name the Safe of another account
   that has the same file, and the file would sign for it. This rests on one file being of one account: each file is
   made with its own random key (`secp256k1.utils.randomPrivateKey()` in `createRecoveryFile`,
   `apps/mamoru-app/src/web/lib/recovery-file.ts`), and a set-up always makes a new file. The whole address of the Safe
-  is on the screen before the file signs.
+  is on the screen before the file is opened to sign.
+  One file is of two accounts only when the owners of the second one add it there as a guardian by hand, outside
+  Mamoru. Then a Worker that lies can have a recovery of the first one signed for the second one's Safe on Monad, with
+  the owners that the first one gets. The owners of the second one bear that: no one else can have added the file, and
+  whoever holds it could already recover that Safe without Mamoru. They can cancel until its wait ends.
 - **RC-38** Owners that are not the ones asked for (`taken`): the nonce is read before the owners, so a cancel followed
   by an owner change is not mistaken for it. If an approving signer of the account is among them the lock is released;
   otherwise the account shows as held by others and an alert goes out.

@@ -5,6 +5,7 @@
 import { getAddress, isAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
+import type { LeftOutWhy } from '@mamoru/account/guardian/recovery-every'
 import type { NewPasskey } from './guardian-recovery.ts'
 
 export type RecoveryTarget = {
@@ -32,7 +33,7 @@ export type RecoveryProgress = {
   leftOut: { chainId: number; network: string; safe: Address }[]
 }
 
-export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: 'no-file' | 'no-passkey-signer' | 'not-deployed'; hasMoney: boolean }
+export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean }
 
 export type RecoveryStart = { attempt: string; progress: RecoveryProgress }
 
@@ -109,7 +110,7 @@ export const recoveryCopy = {
   notYours: 'If it is not yours, whoever still has a signer of the account signs in and cancels it, in Home or in Security, before the wait ends.',
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
-  leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.' },
+  leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Your account has a recovery method there that Mamoru did not add.' } satisfies Record<LeftOutWhy, string>,
   /** More than one network, each for its own reason. */
   leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
   leaveMoney: (names: string) => `You have money on ${names}. This recovery does not reach it.`,
@@ -144,7 +145,8 @@ export const recoveryCopy = {
   stopped: 'Stopped',
   stoppedWhy: 'A signer of this account cancelled the recovery. Mamoru sends nothing more for it.',
   stillWaiting: 'Still waiting',
-  stillWaitingText: 'Mamoru will not finish it, but anyone still can until a signer cancels it here too.',
+  /** `day`: when its wait ends. */
+  stillWaitingText: (day: string | null) => `Mamoru will not finish it, but ${day ? `from ${day} ` : ''}anyone can, until a signer cancels it here too.`,
   closed: 'Closed',
   confirmingText: 'The network is confirming it, which can take half an hour. Nothing else to do here.',
   openText: 'The signed request stays valid until a signer closes it. Closing it also cancels a recovery that another recovery method of the account started there.',
@@ -204,10 +206,11 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'PASSKEY_FAILED') return { at: 'passkey', text: made ? say('The new passkey could not sign, so nothing was started. Try again.', 'The new passkey could not sign. Try again.') : 'The new passkey could not be made. Try again.' }
   if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: say('Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.', 'Mamoru prepared something other than this recovery, so this try was not signed. Reload the page and try again.') }
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: say('One network could not take the request, so nothing was sent. Try again later.', 'One network could not take the request. Try again later.') }
+  if (code === 'RECOVERY_OTHER_GUARDIANS') return { at: 'passkey', text: say('This account has a recovery method that Mamoru did not add, so your file alone cannot recover it here. Nothing was sent. Contact support.', 'This account has a recovery method that Mamoru did not add, so your file alone cannot recover it here. Contact support.') }
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: `${say('A recovery of this account already waits, with another passkey.', 'A recovery of this account already waits, and it may be with another passkey.')} ${recoveryCopy.notYours}` }
   if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }
-  if (code === 'RECOVERY_ALREADY_OWNER') return { at: 'passkey', signsIn: true, text: say('This passkey already signs for your account, so nothing was sent. Sign in with it. If you cannot, create another one.', 'This passkey already signs for your account. Sign in with it.') }
+  if (code === 'RECOVERY_ALREADY_OWNER') return { at: 'passkey', signsIn: true, text: say('This passkey already signs for your account, so nothing was sent. Sign in with it. If you cannot, create another one.', 'This passkey already signs for your account. Sign in with it. If you cannot, try again in a few minutes.') }
   if (code === 'RECOVERY_PASSKEY_REFUSED') return { at: 'passkey', anew: true, text: say('Mamoru cannot use this passkey for a recovery, so nothing was sent. Create a new one.', 'Mamoru cannot use this passkey for another request.') }
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
   if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
@@ -238,10 +241,13 @@ export function accountOfKit(json: unknown): Address | 'recovery-file' | null {
   return typeof k.chainId === 'number' && typeof k.setup === 'object' && typeof k.address === 'string' ? accountOf(k.address) : null
 }
 
+/** The day of a date of a recovery, unix seconds. */
+export const dayText = (unix: string) => new Date(Number(unix) * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })
+
 /** What the line of a network says beside its name when the state alone does not say it. `risk`: a signer, or the file, has something to do. */
 export function networkSays(t: RecoveryTarget, ended: boolean): { state?: string; text: string; risk: boolean } | null {
   if (t.confirming) return { state: t.state === 'open' ? recoveryCopy.closed : recoveryCopy.net.cancelled, text: recoveryCopy.confirmingText, risk: false }
-  if ((ended && t.state === 'waiting') || t.held === 'closed') return { state: recoveryCopy.stillWaiting, text: recoveryCopy.stillWaitingText, risk: true }
+  if ((ended && t.state === 'waiting') || t.held === 'closed') return { state: recoveryCopy.stillWaiting, text: recoveryCopy.stillWaitingText(t.executeAfter ? dayText(t.executeAfter) : null), risk: true }
   if (t.held) return { state: recoveryCopy.held, text: recoveryCopy.heldText(t.network), risk: true }
   if (t.state === 'open') return { text: recoveryCopy.openText, risk: false }
   return t.state === 'left-behind' ? { text: recoveryCopy.behind(Math.round(t.waitSeconds / 86_400)), risk: true } : null

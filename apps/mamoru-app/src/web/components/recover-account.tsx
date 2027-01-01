@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { knownOwners } from '../lib/recovery-owners.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
@@ -22,7 +22,6 @@ const FULL: Record<Exclude<Screen, 'wait'>, [number, number, number, number]> = 
 const POLL_MS = 60_000
 
 const whole = { day: 'numeric', month: 'long' } as const
-const dayText = (unix: string) => new Date(Number(unix) * 1000).toLocaleDateString('en-GB', whole)
 const whenText = (unix: string) => new Date(Number(unix) * 1000).toLocaleString('en-GB', { ...whole, hour: '2-digit', minute: '2-digit' })
 
 type Picked = { name: string; json: unknown }
@@ -494,7 +493,11 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
         <ul className="rc-nets" aria-label="Signers">
           {knownOwners(leave.set.owners, kept).map((o) => (
             <li key={o.address}>
-              {o.mine ? <b>{copy.yourPasskey}</b> : null}
+              {o.mine ? (
+                <>
+                  <b>{copy.yourPasskey}</b>{' '}
+                </>
+              ) : null}
               <code>{o.address}</code>
             </li>
           ))}
@@ -593,8 +596,12 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
                 <button type="button" className="ink-act" onClick={onSignIn} data-testid="recover-signin">
                   {copy.signIn}
                 </button>
-                {/* A request with this one can still arrive: it is the one to keep. */}
-                {out ? null : (
+                {/* A request with this one can still arrive: it is the one to keep, and the next try says what became of it. */}
+                {out ? (
+                  <button type="button" className="ink-alt" onClick={() => void start()} data-testid="recover-start-again">
+                    {copy.tryAgain}
+                  </button>
+                ) : (
                   <button type="button" className="ink-alt" onClick={() => void create()} data-testid="recover-create-other">
                     {copy.createOther}
                   </button>

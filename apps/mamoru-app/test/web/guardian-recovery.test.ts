@@ -6,6 +6,7 @@ import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { everyRecoveryMessage, fileProofMessage, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { assertNewPasskey, checkPrepared, RecoveryRequestError, startEveryRecovery, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
+import type { SignedFor } from '../../src/web/lib/recovery-nodes.ts'
 
 // otto/mamoru#497: the browser side of a recovery with the recovery file. The file is opened once; the request text and
 // the module's EIP-712 request are signed with its key only after what Mamoru prepared is checked to be that request.
@@ -27,7 +28,14 @@ describe('recovery with the recovery file, browser (#497)', () => {
       if (path.endsWith('/prepare')) return prepared(body as Record<string, unknown>)
       return { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1765447200' }
     }
-    const done = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })
+    const read: unknown[] = []
+    let says: boolean | Error = true
+    const chain = async (safes: readonly SignedFor[], guardian: Address) => {
+      read.push([safes, guardian])
+      if (says instanceof Error) throw says
+      return says
+    }
+    const done = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })
     expect(done.state).toBe('requested')
     expect(calls.map((x) => x.path)).toEqual(['/api/recovery/challenge', '/api/recovery/prepare', '/api/recovery/request'])
     expect((calls[1]!.body.newPasskey as { assertion: unknown }).assertion).toEqual({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
@@ -36,6 +44,15 @@ describe('recovery with the recovery file, browser (#497)', () => {
     expect(await recoverMessageAddress({ message: proof.message, signature: proof.signature })).toBe(f.address)
     const sig = calls[2]!.body.signature as Hex
     expect(await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n, module: RECOVERY_MODULE }), signature: sig })).toBe(f.address)
+
+    // otto/mamoru#642: Base says itself that this is the next request of this file there. When it does not, or nobody knows, nothing is signed.
+    expect(read).toEqual([[[{ chainId: 8453, safe: SAFE, module: RECOVERY_MODULE, recoveryNonce: '2' }], f.address]])
+    for (const [other, code] of [[false, 'BUILD_MISMATCH'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+      calls.length = 0
+      says = other
+      const e = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) }).catch((x: unknown) => x)
+      expect([(e as RecoveryRequestError).code, calls.map((x) => x.path)]).toEqual([code, ['/api/recovery/challenge', '/api/recovery/prepare']])
+    }
 
     // A prepare for another owner: nothing is signed, no request is sent.
     calls.length = 0
@@ -77,6 +94,8 @@ describe('recovery with the recovery file, browser (#497)', () => {
     }
     const asked: unknown[] = []
     let answer = true
+    const read: unknown[] = []
+    let says: boolean | Error = true
     const go = () =>
       startEveryRecovery({
         account: SAFE,
@@ -91,6 +110,12 @@ describe('recovery with the recovery file, browser (#497)', () => {
         },
         preparing: () => void steps.push('used'),
         sending: (attempt) => void steps.push(`sending ${attempt === c.nonce}`),
+        chain: async (safes, guardian) => {
+          steps.push('networks')
+          read.push([safes, guardian])
+          if (says instanceof Error) throw says
+          return says
+        },
         leaveOut: async (safes) => {
           steps.push('left out?')
           asked.push(safes)
@@ -98,7 +123,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
         },
       })
     expect(await go()).toEqual({ attempt: c.nonce, progress } as never)
-    expect(steps).toEqual(['challenge', 'passkey', 'used', 'targets', 'left out?', 'sending true', 'start'])
+    expect(steps).toEqual(['challenge', 'passkey', 'used', 'targets', 'networks', 'left out?', 'sending true', 'start'])
     expect(asked).toEqual([[{ chainId: 143, network: 'Monad', safe: MONAD, reason: 'no-file', hasMoney: true }]])
     const said = { domain: c.domain, account: SAFE, guardian: f.address, nonce: c.nonce, issuedAt: c.issuedAt }
     const signer = async (p: unknown) => recoverMessageAddress(p as { message: string; signature: Hex })
@@ -114,6 +139,9 @@ describe('recovery with the recovery file, browser (#497)', () => {
       expect(await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: t.chainId, safe: t.safe, newOwners: [owner], nonce: BigInt(t.recoveryNonce), module: t.module }), signature })).toBe(f.address)
     }
 
+    // Every one that is signed for, and for this file.
+    expect(read).toEqual([[list.targets, f.address]])
+
     // No: nothing is signed or sent.
     const again = async () => {
       steps.length = asked.length = 0
@@ -121,6 +149,14 @@ describe('recovery with the recovery file, browser (#497)', () => {
     }
     answer = false
     expect([await again(), steps.at(-1)]).toEqual(['RECOVERY_LEFT_OUT', 'left out?'])
+    // otto/mamoru#642: a network says something else of a Safe than Mamoru, or nobody knows. Nobody is asked anything, and nothing is signed.
+    answer = true
+    for (const [other, code] of [[false, 'BUILD_MISMATCH'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+      says = other
+      expect([await again(), steps.at(-1)]).toEqual([code, 'networks'])
+    }
+    says = true
+    answer = false
     // Nothing is left out, or nothing with money in it: nothing is asked, and the text says it all the same.
     const [out] = list.leftOut
     for (const leftOut of [[], [{ ...out!, hasMoney: false }]]) {

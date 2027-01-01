@@ -363,7 +363,7 @@ export type KeptEnd = 'landed' | 'unsent' | RecoveryStop
 export type SafeForRecovery =
   | ({ kind: 'target' } & RecoveryTarget)
   | ({ kind: 'left-out' } & RecoveryLeftOut)
-  /** It holds the file, and no recovery can start there now: neither a target nor one to leave out. */
+  /** It holds the file, and no recovery can start there now: neither a target nor one to leave out. `guardians`: of the home alone, which has another one that Mamoru did not add. */
   | { kind: 'refused'; chainId: SafeChainId; safe: Address; why: 'waits' | 'guardians' }
   | { kind: 'unread'; chainId: SafeChainId; safe: Address }
 
@@ -608,7 +608,8 @@ export class GuardianRecoveryRelay {
   /**
    * RC-22: what this Safe is to a recovery by `guardian`. A target holds the file, alone or beside the team's Safe, waits for nothing
    * and can have a new passkey as its owner; it carries what its request is signed for. One that does not hold the file, or where no new
-   * passkey can sign, is left out. `home`: nothing starts without it, so nobody asks if it has money when it would be left out.
+   * passkey can sign, is left out. So is one that has another guardian beside it, which Mamoru did not add: refused, it would hold back the
+   * home's recovery for good. `home`: nothing starts without it, so nobody asks if it has money when it would be left out.
    */
   async standing(safe: Address, guardian: Address, home = false): Promise<SafeForRecovery> {
     const at = { chainId: this.deps.chainId as SafeChainId, safe }
@@ -619,10 +620,13 @@ export class GuardianRecoveryRelay {
       if (r.kind === 'none') return await out('not-deployed')
       if (!factory) return await out('no-passkey-signer')
       // Two of them on is nothing Mamoru did, and the file can be a guardian on either.
-      if (r.recoveryModulesOn.length > 1) return { kind: 'refused', ...at, why: 'guardians' }
+      const others = async (): Promise<SafeForRecovery> => (home ? { kind: 'refused', ...at, why: 'guardians' } : await out('other-guardians'))
+      if (r.recoveryModulesOn.length > 1) return await others()
       if (!r.moduleEnabled || !r.guardians.some((g) => isAddressEqual(g, guardian))) return await out('no-file')
+      // Before what waits there: the other guardian can ask for one after another, and the home would wait for each of them.
+      if (!home && !this.recovers(r, guardian)) return await others()
       if (r.requests.length) return { kind: 'refused', ...at, why: 'waits' }
-      if (!this.recovers(r, guardian)) return { kind: 'refused', ...at, why: 'guardians' }
+      if (!this.recovers(r, guardian)) return await others()
       return { kind: 'target', ...at, module: r.module, waitSeconds: await this.wait(r.module), recoveryNonce: r.recoveryNonce.toString() }
     } catch (e) {
       logErr(`[guardian-recovery] ${shortAddress(safe)} on chain ${this.deps.chainId} was not read:`, firstLine(e))

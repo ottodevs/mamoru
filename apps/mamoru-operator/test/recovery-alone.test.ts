@@ -252,7 +252,7 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     expect(await code(asked(w, 'eth'))).toBe('409 RECOVERY_TARGET_REFUSED')
     w.eth.n.factory = true
     w.eth.n.guardians = [FILE, WALLET]
-    expect(await code(asked(w, 'eth'))).toBe('409 RECOVERY_TARGET_REFUSED')
+    expect(await code(asked(w, 'eth'))).toBe('409 RECOVERY_OTHER_GUARDIANS')
     w.eth.n.guardians = [FILE]
     w.eth.n.request = { newOwners: [WALLET], executeAfter: 1n }
     expect(await code(asked(w, 'eth'))).toBe('409 RECOVERY_PENDING')

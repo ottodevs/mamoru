@@ -133,7 +133,7 @@ test('of the signers that one network will have, the passkey that this device ma
   await page.getByTestId('recover-password').fill('the right one')
   await page.getByTestId('recover-use-file').click()
   await expect(page.getByTestId('recover-owners')).toContainText('2 of them sign together.')
-  await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveText([/^Your new passkey0x\w{40}$/, /^0x\w{40}$/])
+  await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveText([/^Your new passkey 0x\w{40}$/, /^0x\w{40}$/])
 })
 
 test('one that Mamoru does not finish, since the account has other signers now, says so and what to do', async ({ page }) => {
@@ -206,6 +206,19 @@ test('a passkey that signs already is kept: sign in with it, or make another one
   await expect(page.getByTestId('recover-error')).toContainText('already signs for your account')
   await page.getByTestId('recover-signin').click()
   await expect(sheet(page)).toHaveCount(0)
+})
+
+test('a passkey that signs already, with a request that can still arrive: sign in with it, or try again; no other is made', async ({ page }) => {
+  await open(page)
+  await toPasskey(page, 'signer-out')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-error')).toContainText('If you cannot, try again in a few minutes.')
+  await expect(page.getByTestId('recover-create-other')).toHaveCount(0)
+  await expect(page.getByTestId('recover-signin')).toBeVisible()
+  await page.getByTestId('recover-start-again').click()
+  await expect(page.getByTestId('recover-start-again')).toHaveCount(0)
+  await expect(page.getByTestId('recover-start-again')).toBeVisible()
 })
 
 test('a passkey that cannot be used is let go, and the way on is a new one', async ({ page }) => {

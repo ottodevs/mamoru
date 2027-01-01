@@ -13,7 +13,7 @@ type Stands = PeerStands
 /** What a request can be, by the operator that has it. A state that the type has and this has not does not compile. */
 const STANDS: Record<Stands['state'], true> = { staged: true, sending: true, unsettled: true, waiting: true, done: true, cancelled: true, 'left-behind': true, taken: true, open: true }
 type Of<K extends SafeForRecovery['kind']> = Extract<SafeForRecovery, { kind: K }>
-const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true }
+const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true, 'other-guardians': true }
 const REFUSED: Record<Of<'refused'>['why'], true> = { waits: true, guardians: true }
 const isOne = (of: Record<string, true>, x: unknown) => typeof x === 'string' && Object.hasOwn(of, x)
 const isSafe = (x: unknown): x is Address => typeof x === 'string' && isAddress(x, { strict: false })
