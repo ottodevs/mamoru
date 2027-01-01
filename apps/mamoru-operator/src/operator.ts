@@ -71,7 +71,7 @@ import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWe
 import { Lock } from './lock.ts'
 import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, shortAddress, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
 import type { Relayer } from './relayer.ts'
-import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
+import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM, type VaultFeeInput, type YieldFee } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
 import { OWNER_NONCE_KEY } from '@mamoru/account/userop'
 import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage } from './session-usage.ts'
@@ -6706,6 +6706,7 @@ export class Operator {
         return { id: x.id, amount: x.amount.toString(), ...(block !== undefined ? { block: block.toString() } : {}), ...(x.tx ? { tx: x.tx } : {}), ...(used === false ? { notLandedAt: r.block.toString() } : {}), ...(x.owner ? { owner: x.owner } : {}) }
       }),
     )
+    const fee = acc && this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID ? this.feeOf(acc) : undefined
     return {
       chainId: this.cfg.chainId,
       address: safe.toLowerCase(),
@@ -6717,7 +6718,7 @@ export class Operator {
       ...(returns?.ids.length ? { returns: returns.ids } : {}),
       ...(homeCap !== undefined ? { capUsdc: homeCap.toString() } : {}),
       // otto/mamoru#391: a remote chain tells the home what this Safe's ops collected that owes the fee.
-      ...(acc && this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID ? { feeCollectedUsdc: yieldFee(acc.ops).collectedUsdc.toString() } : {}),
+      ...(fee ? { feeCollectedUsdc: fee.collectedUsdc.toString() } : {}),
     }
   }
 
@@ -7210,11 +7211,35 @@ export class Operator {
 
   /** otto/mamoru#433: a vault left out of the fee because its history does not reconcile: one log line per account, vault and reason an hour. */
   private noteVaultFeeSkip(accountKey: string, vault: string, why: string): void {
-    const key = `${accountKey}|${vault}|${why}`
-    const now = Date.now()
-    if (now - (this.vaultFeeSkipLogged.get(key) ?? 0) < 3_600_000) return
-    this.vaultFeeSkipLogged.set(key, now)
+    if (this.feeSaid(`${accountKey}|${vault}|${why}`)) return
     console.log(`[fee] vault growth not charged for ${accountKey}${vault ? ` (${vault})` : ''}: ${why}`)
+  }
+
+  /** Whether this was said within the last hour. */
+  private feeSaid(key: string): boolean {
+    const now = Date.now()
+    if (now - (this.vaultFeeSkipLogged.get(key) ?? 0) < 3_600_000) return true
+    this.vaultFeeSkipLogged.set(key, now)
+    return false
+  }
+
+  /**
+   * What the account owes of the yield fee. Never throws (otto/mamoru#646): an owner's exit does not depend on our books. A
+   * row that cannot be read is left out of it (yieldFee), and one that none of this expects leaves the whole fee for the next
+   * withdrawal. An alert names the account and the row; nothing is let go.
+   */
+  private feeOf(acc: AccountState, remoteUsdc = 0n, vault?: VaultFeeInput): YieldFee | undefined {
+    const say = (what: string) => {
+      if (!this.feeSaid(`${acc.accountKey}|${what}`)) logErr(`[alert] ${acc.accountKey.slice(0, 8)} yield fee: ${what}; it is charged once that is repaired`, undefined)
+    }
+    try {
+      const fee = yieldFee(acc.ops, YIELD_FEE_BPS, YIELD_FEE_FROM, remoteUsdc, vault)
+      for (const id of fee.unread) say(`${id} cannot be read and is left out`)
+      return fee
+    } catch (e) {
+      say(`it cannot be worked out: ${thrownSummary(e)}`)
+      return undefined
+    }
   }
 
   /** otto/mamoru#371: whether the yield fee applies to this account now (the scoped `yield_fee` flag); yield-receipts marks facts with it. */
@@ -9567,7 +9592,7 @@ export class Operator {
     // told what they receive; a withdrawal no larger than the fee pays no fee (it is owed on the next one).
     // otto/mamoru#391: the home charges the fee its remote Safes owe too (their money comes home to be withdrawn here); a
     // remote chain charges none, so nothing is charged twice.
-    const owed = this.inScope(acc, 'yield_fee') && this.cfg.chainId !== BRIDGE_MONAD_CHAIN_ID ? yieldFee(acc.ops, YIELD_FEE_BPS, YIELD_FEE_FROM, await this.remoteFeeBase(acc), this.store.state.vaultFeeFrom ? { from: this.store.state.vaultFeeFrom, now: (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })), onSkip: (vault, why) => this.noteVaultFeeSkip(acc.accountKey, vault, why) } : undefined) : null
+    const owed = this.inScope(acc, 'yield_fee') && this.cfg.chainId !== BRIDGE_MONAD_CHAIN_ID ? this.feeOf(acc, await this.remoteFeeBase(acc), this.store.state.vaultFeeFrom ? { from: this.store.state.vaultFeeFrom, now: (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })), onSkip: (vault, why) => this.noteVaultFeeSkip(acc.accountKey, vault, why) } : undefined) : null
     let fee = owed?.owedUsdc ?? 0n
     let pay = amount
     // otto/mamoru#618: null for every policy that holds no token, and then nothing below changes.

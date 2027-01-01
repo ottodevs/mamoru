@@ -61,7 +61,7 @@ describe('yieldFee (otto/mamoru#371)', () => {
 
   test('10 % of the priced yield collected since the fee started; nothing before', () => {
     const f = yieldFee([harvest('2026-11-04T23:59:59.000Z', '5000000'), harvest('2026-11-05T10:00:00.000Z', '2000000', '1000000')])
-    expect(f).toEqual({ collectedUsdc: 3_000_000n, vaultGrowthUsdc: 0n, unpriced: 0, feeUsdc: 300_000n, chargedUsdc: 0n, owedUsdc: 300_000n, owedVaultUsdc: 0n })
+    expect(f).toEqual({ collectedUsdc: 3_000_000n, vaultGrowthUsdc: 0n, unpriced: 0, feeUsdc: 300_000n, chargedUsdc: 0n, owedUsdc: 300_000n, owedVaultUsdc: 0n, unread: [] })
   })
 
   test('an unpriced fee is counted as pending, not owed yet', () => {
@@ -172,6 +172,105 @@ describe('a withdrawal pays the yield fee (otto/mamoru#371)', () => {
     expect(plan.receive).toMatchObject({ quoted: '800000' })
     expect(plan.fee).toEqual({ feeUsdc: '200000', requestedUsdc: '1000000', sentUsdc: '800000' })
     expect(plan.ownerTx.summary.some((l: string) => l.includes('The fee comes out of this withdrawal'))).toBe(true)
+  })
+})
+
+describe('a row that cannot be read stops no exit (otto/mamoru#646)', () => {
+  const at = '2026-11-10T00:00:00.000Z'
+  const BAD = 'eng-1798599372285-3-op-12-harvest'
+  type Facts = Record<string, unknown>
+  /** One that collected 2 USDC, with its facts changed by hand. */
+  const row = (x: Facts, op: object = {}) => ({ ...harvest(at, '2000000'), opId: BAD, txHash: '0xbad', ...op, facts: { ...harvest(at, '2000000').facts!, ...x } }) as unknown as StoredOp
+  const good = harvest('2026-11-11T00:00:00.000Z', '3000000')
+  const flow = (x: object) => ({ vaultFlows: [{ vault: 'v', kind: 'deposit', assets: '1', shares: '1', logIndex: 1, ...x }] })
+  const shapes: [string, StoredOp][] = [
+    ['no list of fees', row({ fees: undefined })],
+    ['fees that are no list', row({ fees: {} })],
+    ['a fee that is nothing', row({ fees: [null] })],
+    ...(['x', '', '1.5', '-1', null, 7] as unknown[]).map((usdc) => [`a value of ${JSON.stringify(usdc)}`, row({ fees: [{ ...fee(), usdc }] })] as [string, StoredOp]),
+    ['no time', row({ at: undefined })],
+    ['a vault flow whose shares are no number', row(flow({ shares: 'x' }))],
+    ['a vault flow with no assets', row(flow({ assets: undefined }))],
+  ]
+  test('it is left out and named, the others count, and it counts again once repaired', () => {
+    for (const [name, bad] of shapes) {
+      const f = yieldFee([bad, good])
+      expect([name, f.collectedUsdc, f.owedUsdc, f.unread]).toEqual([name, 3_000_000n, 300_000n, [BAD]])
+      // The next withdrawal paid what was owed then: what is left is that of the row.
+      expect(yieldFee([row({}), good, withdrawal('confirmed', '300000', '0x01')])).toMatchObject({ owedUsdc: 200_000n, unread: [] })
+    }
+  })
+  test('with every copy of its transaction: one of them can say that it is not to be charged', () => {
+    const copy = row({}, { opId: 'eng-copy', txHash: '0xBAD' })
+    expect(yieldFee([row({ fees: undefined }, {}), copy, good])).toMatchObject({ collectedUsdc: 3_000_000n, unread: [BAD] })
+    // Rows with no transaction are no copies of each other.
+    expect(yieldFee([row({ fees: undefined }, { txHash: undefined }), row({}, { opId: 'eng-copy', txHash: undefined }), good]).collectedUsdc).toBe(5_000_000n)
+  })
+  test('what a withdrawal paid still counts when its own facts cannot be read; when it is what it paid, nothing is owed', () => {
+    const paid = (x: object) => ({ ...withdrawal('confirmed', '100000', '0x01'), opId: 'own-w', ...x }) as unknown as StoredOp
+    expect(yieldFee([good, paid({ facts: { at, gasWei: '1' } })])).toMatchObject({ chargedUsdc: 100_000n, owedUsdc: 200_000n, unread: ['own-w'] })
+    for (const x of [{ feeUsdc: 'x' }, { feeUsdc: '' }, { feeUsdc: 'x', facts: { at, gasWei: '1' } }, { feeVaultUsdc: '1.5' }]) {
+      expect(yieldFee([good, paid(x)])).toMatchObject({ owedUsdc: 0n, owedVaultUsdc: 0n, unread: ['own-w'] })
+    }
+    // One that failed paid nothing, whatever it says.
+    expect(yieldFee([good, paid({ state: 'failed', feeUsdc: 'x' })])).toMatchObject({ owedUsdc: 300_000n, unread: [] })
+  })
+  const at2 = '2026-11-12T00:00:00.000Z'
+  const deposit = (id: string, shares: string) => ({ opId: id, kind: 'enter', state: 'confirmed', updatedAt: at2, txHash: `0x${id}`, facts: { txHash: `0x${id}`, v: 2, block: '1', at: at2, gasWei: '1', fees: [], feeable: true, vaultFlows: [{ vault: 'v', kind: 'deposit', assets: '1000000', shares, logIndex: 1 }] } }) as unknown as StoredOp
+  test('a vault whose shares only that row explains is not charged', () => {
+    const skipped: string[] = []
+    const vault = (shares: bigint) => ({ from: YIELD_FEE_FROM, now: [{ name: 'v', shares, assets: 9_000_000n }], onSkip: (v: string, why: string) => void skipped.push(`${v} ${why}`) })
+    expect(yieldFee([deposit('eng-1', '10'), deposit('eng-2', '10')], undefined, undefined, 0n, vault(20n))).toMatchObject({ vaultGrowthUsdc: 7_000_000n, unread: [] })
+    expect(skipped).toEqual([])
+    expect(yieldFee([deposit('eng-1', '10'), deposit('eng-2', 'x')], undefined, undefined, 0n, vault(20n))).toMatchObject({ vaultGrowthUsdc: 0n, unread: ['eng-2'] })
+    expect(skipped).toEqual(['v unexplained_shares'])
+  })
+
+  /** An account in the fee's scope with these ops, and what its owner signs. */
+  const owner = (ops: StoredOp[], chainId?: number) => {
+    const w = world(5_000_000n, { opsFlags: () => ({ yield_fee: true }), opsScopedFlags: () => ({ yield_fee: null }), ...(chainId ? { chainId } : {}) })
+    w.chain.deployed = true
+    const { acc } = (w.op as unknown as { account: (c: typeof ctx) => { acc: { ops: unknown[] } } }).account(ctx)
+    acc.ops.push(...structuredClone(ops))
+    return { w, acc }
+  }
+  const whole = row({}, { txHash: 7 })
+  test('the withdrawal goes, with the fee of the others, and an alert names the account and the row', async () => {
+    for (const [name, bad, feeUsdc, says] of [...shapes.map(([n, o]) => [n, o, '300000', `${BAD} cannot be read and is left out`] as const), ['a transaction that is no text', whole, undefined, 'it cannot be worked out'] as const]) {
+      const { w, acc } = owner([bad, good])
+      const { out: plan, logged } = await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' }))
+      expect([name, plan.fee?.feeUsdc]).toEqual([name, feeUsdc])
+      const alerts = logged.filter((l) => l.includes('[alert]') && l.includes('yield fee'))
+      expect(alerts).toEqual([expect.stringContaining(says)])
+      expect(alerts[0]).toContain(ctx.accountKey.slice(0, 8))
+      await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx)))
+      expect(transfers(String(w.sent.at(-1)?.data ?? ''))[0]).toEqual({ to: TO.toLowerCase(), amount: 1_000_000n })
+      expect((acc.ops as StoredOp[]).find((o) => o.kind === 'transfer')?.feeUsdc).toBe(feeUsdc)
+      // Said once an hour, however often it is prepared.
+      expect((await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' }))).logged.filter((l) => l.includes('yield fee'))).toEqual([])
+    }
+  })
+  test('the others count with the remote Safes and the vaults, and each row left out is named', async () => {
+    const read = { ...good, facts: { ...good.facts!, txHash: good.txHash!, v: 2 } } as StoredOp
+    const { w } = owner([row({ fees: undefined }), row({ fees: {} }, { opId: 'eng-worse', txHash: '0x02' }), read, deposit('eng-1', '10'), deposit('eng-2', '10')])
+    const op = w.op as unknown as { remoteFeeBase: () => Promise<bigint>; readOf: (...a: unknown[]) => Promise<object> }
+    const readOf = op.readOf.bind(op)
+    op.readOf = async (...a) => ({ ...(await readOf(...a)), vaults: [{ name: 'v', shares: 20n, assets: 9_000_000n, maxWithdraw: 0n, maxDeposit: 0n, maxRedeem: 0n }] })
+    op.remoteFeeBase = async () => 10_000_000n
+    Object.assign(w.state, { vaultFeeFrom: YIELD_FEE_FROM })
+    const { out: plan, logged } = await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' }))
+    // A tenth of 3 collected, 10 collected elsewhere and 7 of growth.
+    expect(plan.fee?.feeUsdc).toBe('2000000')
+    expect(logged.filter((l) => l.includes('yield fee')).map((l) => /fee: (\S+)/.exec(l)?.[1])).toEqual([BAD, 'eng-worse'])
+  })
+  test('the stop goes, the same as with good rows', async () => {
+    const stop = async (bad: StoredOp) => {
+      const { w } = owner([bad, good])
+      w.knobs.idle = { cbBTC: 5_000_000n }
+      return (await quiet(() => w.op.prepareStop(ctx))).out.summary
+    }
+    const expected = await stop(row({}))
+    for (const [name, bad] of [...shapes, ['a transaction that is no text', whole] as const]) expect([name, await stop(bad)]).toEqual([name, expected])
   })
 })
 

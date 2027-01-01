@@ -384,7 +384,7 @@ export type DayReceiptWire = {
  * otto/mamoru#423: several stored ops can carry facts of the same transaction (retries stored apart, an op stored without
  * its userOp hash, facts of an older layout next to a re-read). Each collect counts once, from its best copy.
  */
-const txOf = (op: StoredOp): string | undefined => (op.facts?.txHash ?? op.txHash)?.toLowerCase()
+export const txOf = (op: StoredOp): string | undefined => (op.facts?.txHash ?? op.txHash)?.toLowerCase()
 
 /** `feeable`: every copy of the transaction was read in the yield fee's scope (#371): when in doubt, the owner is not charged. */
 export type CountedFee = { op: StoredOp; facts: OpFacts; fee: FeeFact; feeable: boolean }
