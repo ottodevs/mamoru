@@ -15,7 +15,8 @@ import { useScrollLock } from '../lib/scroll-lock.ts'
 import { PasskeyMark } from '../components/ui.tsx'
 import { isPending } from '../lib/second-method.ts'
 import { SecondWayIn } from './second-way-in.tsx'
-import { activateLine, activateNever, signatureCopy, signedStartCost } from '../lib/signature.ts'
+import { usd } from '../lib/money.ts'
+import { activateLine, activateNever, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
 
 /** otto/mamoru#520: the way back from a visitor's card to the page. */
@@ -51,12 +52,11 @@ export type CreatePhase = 'idle' | 'creating' | 'authorizing' | 'retry'
  * otto/mamoru#294 (Rowan, v4): the only account-creation screen. One button runs both ceremonies, the passkey and then
  * the authorization, with the progress said in place. The signed lines stay behind "What you sign" (#41).
  */
-export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = null, kitNote = '', startCostMaxUsdc }: { /** otto/mamoru#667: this account will pay its own sign-up, at most this much (config.startCostMaxUsdc). */ startCostMaxUsdc?: string; phase: CreatePhase; error: string | null; summary: string[] | null; onStart: () => void; onSignIn: () => void; kit?: { saved: boolean; pending: boolean; onSave: () => void } | null; /** otto/mamoru#490 (recovery_kit_copy): what the kit is and is not, under its link. */ kitNote?: string }) {
+export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = null, kitNote = '', startCostMaxUsdc, startCostUsdc }: { /** otto/mamoru#667: what the prepared approval pays for it (OwnerTxToSign.startCostUsdc). */ startCostUsdc?: string; /** otto/mamoru#667: this account will pay its own sign-up, at most this much (config.startCostMaxUsdc). */ startCostMaxUsdc?: string; phase: CreatePhase; error: string | null; summary: string[] | null; onStart: () => void; onSignIn: () => void; kit?: { saved: boolean; pending: boolean; onSave: () => void } | null; /** otto/mamoru#490 (recovery_kit_copy): what the kit is and is not, under its link. */ kitNote?: string }) {
   const copy = signatureCopy.create
   const busy = phase === 'creating' || phase === 'authorizing'
-  // Before the signed lines exist, the most it can be; with them, what they say: a figure, or nothing to pay.
-  const exact = summary ? signedStartCost(summary) : null
-  const cost = exact ? copy.cost(exact) : !summary && startCostMaxUsdc ? copy.costUpTo(startCostMaxUsdc) : null
+  // Before the approval is prepared, the most it can be; then what it pays: a figure, or nothing.
+  const cost = startCostUsdc ? copy.cost(usd(startCostUsdc)) : !summary && startCostMaxUsdc ? copy.costUpTo(startCostMaxUsdc) : null
   const label = phase === 'creating' ? copy.creating : phase === 'authorizing' ? copy.authorizing : phase === 'retry' ? copy.retry : copy.action
   return (
     <div className="enter">
@@ -85,7 +85,7 @@ export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = 
         <div className="mt-2 grid gap-2 text-[0.88rem] leading-[1.45] [overflow-wrap:anywhere]">
           <p className="m-0">{copy.signs}</p>
           <p className="m-0">
-            {summary ? activateLine(summary) : `${signatureCopy.activate.body} ${signatureCopy.activate.setup}`} <strong>{activateNever(summary)}</strong>
+            {summary ? activateLine(summary, startCostUsdc) : `${signatureCopy.activate.body} ${signatureCopy.activate.setup}`} <strong>{activateNever(startCostUsdc)}</strong>
           </p>
           {summary ? (
             <ul className="m-0 grid list-disc gap-1 pl-5">
@@ -276,7 +276,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
 
   return (
     <CardFrame label="Create your Mamoru account" testId="onboarding" onClose={created || owner.isPending ? undefined : onClose}>
-      <CreateAccount startCostMaxUsdc={config.data?.startCostMaxUsdc} phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} kitNote={kitCopy.note ?? ''} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
+      <CreateAccount startCostMaxUsdc={config.data?.startCostMaxUsdc} startCostUsdc={prepared?.tx.startCostUsdc} phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} kitNote={kitCopy.note ?? ''} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
     </CardFrame>
   )
 }

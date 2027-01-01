@@ -1,5 +1,5 @@
 import { signedFacts } from '../components/approval-dialog.tsx'
-import { usdPlain } from './money.ts'
+import { usd, usdPlain } from './money.ts'
 
 /**
  * otto/mamoru#19: every passkey prompt is preceded by one plain line saying what that signature does and what it
@@ -66,23 +66,13 @@ function withdraw(asset: string, also: { create?: boolean; fromPool?: boolean } 
   return `This signature ${said}. Only your passkey can do this.`
 }
 
-/** What the activation signature allows, what it sets up and, when the signed lines say it, for how long. */
-export function activateLine(summary: string[]): string {
+/** What the activation signature allows, what it sets up, what it pays (otto/mamoru#667) and, when the signed lines say it, for how long. */
+export function activateLine(summary: string[], startCostUsdc?: string): string {
   const days = signedFacts(summary).days
-  const cost = signedStartCost(summary)
-  return [signatureCopy.activate.body, signatureCopy.activate.setup, ...(days !== null ? [signatureCopy.activate.days(days)] : []), ...(cost ? [signatureCopy.activate.cost(cost)] : [])].join(' ')
+  return [signatureCopy.activate.body, signatureCopy.activate.setup, ...(days !== null ? [signatureCopy.activate.days(days)] : []), ...(startCostUsdc ? [signatureCopy.activate.cost(usd(startCostUsdc))] : [])].join(' ')
 }
 
-/** otto/mamoru#667: the USDC the signed lines pay for the sign-up, as they write it ("1.53"); null when they pay none. */
-export function signedStartCost(summary: readonly string[]): string | null {
-  for (const l of summary) {
-    const m = l.match(/^Pay ([\d.,]+) USDC from your (?:first )?deposit to Mamoru's relayer 0x/)
-    if (m) return m[1]!
-  }
-  return null
-}
-
-/** What the activation can never do, true of the lines it signs: a sign-up it pays for is the one exception. */
-export function activateNever(summary: readonly string[] | null): string {
-  return summary && signedStartCost(summary) ? signatureCopy.activate.neverElse : signatureCopy.activate.never
+/** What the activation can never do, true of what it signs: a sign-up it pays for is the one exception. */
+export function activateNever(startCostUsdc?: string): string {
+  return startCostUsdc ? signatureCopy.activate.neverElse : signatureCopy.activate.never
 }

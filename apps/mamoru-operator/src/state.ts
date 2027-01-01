@@ -27,6 +27,8 @@ import type { AnnounceRecord } from './readiness.ts'
 
 /** An op as GET /ops serves it, plus what the operator keeps: repeat count of an identical failure, and for a confirmed engine op the session and calls it used (ledger replay on restart). */
 export type StoredOp = OpView & {
+  /** otto/mamoru#667, activate: the Safe's ETH when the reserve its owner pays for was first about to be added: a retry adds only what is missing of it. */
+  startEthWei?: string
   /**
    * otto/mamoru#371: the account was in the yield fee's scope when this op was recorded (before its transaction). Its
    * facts are the fee's base only if it is also in scope when they are read (yield-receipts `feeable`): any disagreement
@@ -197,6 +199,8 @@ export type ArmedActivation = {
   /** otto/mamoru#667: USDC the signed batch pays the relayer for the sign-up (it waits for a deposit that covers it), and the part that is the Safe's ETH reserve. */
   startCostUsdc?: string
   startReserveUsdc?: string
+  /** otto/mamoru#667: the wei that part pays for. */
+  startReserveWei?: string
 }
 
 /**

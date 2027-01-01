@@ -601,6 +601,10 @@ export type OwnerTxToSign = {
   summary: string[]        // human lines shown before signing
   expiresAt: string
   prepareId: string
+  // activate (otto/mamoru#667): the USDC the signed batch pays for the sign-up, and the part of it kept in the account as its
+  // ETH reserve. Absent: it pays none. What the screens say of the cost comes from here, not from `summary`.
+  startCostUsdc?: string
+  startReserveUsdc?: string
   policyId?: string        // renew (otto/mamoru#151): the policy the summary describes; the row shows it only while it is still the offered one
   move?: boolean           // renew: it moves the account to another policy (true) or renews the account's own (false)
   // otto/mamoru#251: this approval also provisions the account's own Safe on another chain, at `address`, whose setup

@@ -1730,7 +1730,7 @@ function StartDialog({ accountKey, s, open, onClose }: { accountKey: string; s: 
             </div>
           </div>
         ) : flow.prepared ? (
-          <Review scope={<ActivateScope summary={flow.prepared.tx.summary} />} lines={flow.prepared.tx.summary} busy={flow.busy} error={flow.error} onApprove={() => void flow.approve()} />
+          <Review scope={<ActivateScope summary={flow.prepared.tx.summary} startCostUsdc={flow.prepared.tx.startCostUsdc} />} lines={flow.prepared.tx.summary} busy={flow.busy} error={flow.error} onApprove={() => void flow.approve()} />
         ) : (
           <>
             {flow.error ? <p className="err mb-3">{flow.error}</p> : null}
@@ -2005,10 +2005,10 @@ function MonadUpgradeDialog({ accountKey, approval, open, onClose, onDone }: { a
 }
 
 /** The activation line, with the one thing it never does in bold. */
-export function ActivateScope({ summary }: { summary: string[] }) {
+export function ActivateScope({ summary, startCostUsdc }: { summary: string[]; startCostUsdc?: string }) {
   return (
     <>
-      {activateLine(summary)} <strong>{activateNever(summary)}</strong>
+      {activateLine(summary, startCostUsdc)} <strong>{activateNever(startCostUsdc)}</strong>
     </>
   )
 }
@@ -2054,7 +2054,7 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
         <>
           {flow.prepared ? (
             <span className="block" data-testid="sign-scope">
-              <ActivateScope summary={flow.prepared.tx.summary} />
+              <ActivateScope summary={flow.prepared.tx.summary} startCostUsdc={flow.prepared.tx.startCostUsdc} />
             </span>
           ) : null}
           {flow.error ? <span className="err mt-1 block">{flow.error}</span> : null}

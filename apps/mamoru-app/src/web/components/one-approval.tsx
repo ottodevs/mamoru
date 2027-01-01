@@ -41,7 +41,7 @@ function PartBlock({ p, current }: { p: PreparedPart; current: boolean }) {
       </span>
       {p.part === 'base' ? (
         <span className="text-[0.95rem]" data-testid="sign-scope">
-          {activateLine(p.tx.summary)} <strong>{activateNever(p.tx.summary)}</strong>
+          {activateLine(p.tx.summary, p.tx.startCostUsdc)} <strong>{activateNever(p.tx.startCostUsdc)}</strong>
         </span>
       ) : (
         <ul className="m-0 grid gap-1 pl-5 text-[0.92rem]">

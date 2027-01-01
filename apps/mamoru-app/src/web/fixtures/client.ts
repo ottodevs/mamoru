@@ -769,11 +769,10 @@ export const fixtureClient: ApiClient = {
   ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) }),
   ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
-    delay(
-      fixtureTx(
-        ['Deploy your Safe on Base', 'Enable the engine session for up to 20 USDC', 'Top up gas reserve to 0.0003 ETH'],
-      ),
-    ),
+    delay({
+      ...fixtureTx(['Deploy your Safe on Base', 'Enable the engine session for up to 20 USDC', 'Top up gas reserve to 0.0003 ETH']),
+      ...(startCostOn ? { startCostUsdc: startCostState.startCostUsdc, startReserveUsdc: startCostState.startReserveUsdc } : {}),
+    }),
   activate: (k) => {
     if (fresh && BigInt(liveState.funding.usdc) === 0n) {
       liveState.n += 1

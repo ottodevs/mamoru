@@ -2,9 +2,10 @@
 // exactly on the deposit screen, and in the history once paid; with the flag off every screen reads as before.
 import { describe, expect, test } from 'bun:test'
 import type { OpView } from '@mamoru/domain'
-import { activateLine, activateNever, signatureCopy, signedStartCost } from '../../src/web/lib/signature.ts'
+import { activateLine, activateNever, signatureCopy } from '../../src/web/lib/signature.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
 import { addCopy, DepositDetails } from '../../src/web/routes/add-money.tsx'
+import { ActivateScope } from '../../src/web/routes/home.tsx'
 import { CreateAccount } from '../../src/web/routes/onboarding.tsx'
 import { render } from './render.ts'
 
@@ -27,7 +28,7 @@ describe('the create card', () => {
   })
 
   test('with the lines to sign, the exact figure, and the promise is about the rest', () => {
-    const { text } = create({ phase: 'retry', startCostMaxUsdc: '3000000', summary: PAID })
+    const { text } = create({ phase: 'retry', startCostMaxUsdc: '3000000', summary: PAID, startCostUsdc: '1530000' })
     expect(text).toContain(signatureCopy.create.cost('1.53'))
     expect(text).not.toContain('up to 3 USDC')
     expect(text).toContain(signatureCopy.activate.neverElse)
@@ -42,14 +43,19 @@ describe('the create card', () => {
   })
 })
 
-describe('the signed lines', () => {
-  test('the cost is read from its own line only', () => {
-    expect(signedStartCost(PAID)).toBe('1.53')
-    expect(signedStartCost([`Pay 0.18 USDC from your deposit to Mamoru's relayer ${RELAYER}, once: 0.18 USDC for the network fees of creating your account`])).toBe('0.18')
-    expect(signedStartCost([`Pay back network fees: 1.20 USDC to Mamoru's relayer ${RELAYER}`])).toBeNull()
-    expect(activateLine(PAID)).toContain(signatureCopy.activate.cost('1.53'))
-    expect(activateNever(PAID)).toBe(signatureCopy.activate.neverElse)
-    expect(activateNever(null)).toBe(signatureCopy.activate.never)
+describe('what the approval pays', () => {
+  test('comes from the prepared approval, never read out of its prose', () => {
+    expect(activateLine(PAID, '1530000')).toContain(signatureCopy.activate.cost('1.53'))
+    expect(activateLine(PAID)).not.toContain(signatureCopy.activate.cost('1.53'))
+    expect(activateNever('1530000')).toBe(signatureCopy.activate.neverElse)
+    expect(activateNever()).toBe(signatureCopy.activate.never)
+  })
+
+  test('a start from the Portfolio says it too', () => {
+    const { text } = render(<ActivateScope summary={PAID} startCostUsdc="1530000" />)
+    expect(text).toContain(signatureCopy.activate.cost('1.53'))
+    expect(text).toContain(signatureCopy.activate.neverElse)
+    expect(text).not.toContain(signatureCopy.activate.never)
   })
 })
 

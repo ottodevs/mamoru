@@ -1347,6 +1347,8 @@ type Prepared = {
   /** activate (otto/mamoru#667): USDC the batch pays the relayer for the sign-up, and the part of it that is the Safe's ETH reserve (start-cost.ts). */
   startCostUsdc?: string
   startReserveUsdc?: string
+  /** activate (otto/mamoru#667): the wei of ETH that part pays for: the relayer puts it in the Safe whatever the Safe holds by then. */
+  startReserveWei?: string
   /**
    * activate (part2 #7): a session key generated for this prepare, for an account that has none yet. It is written
    * to the account only once the owner's signature over these grants is proven.
@@ -8112,7 +8114,7 @@ export class Operator {
     // otto/mamoru#151: a renewal's grants are all of one policy, the one its summary was built from (renewPolicyOf).
     const policyId = kind === 'renew' ? renewPolicyOf(extra.grants ?? []) : undefined
     this.prepared.set(prepareId, { prepareId, accountKey: acc.accountKey, kind, tx, safeTxHash, expires, ...extra, ...(policyId ? { policyId } : {}), safe, ...(fee.sponsorKind ? { sponsorKind: fee.sponsorKind } : {}), ...(fee.feeWei ? { feeWei: fee.feeWei.toString() } : {}) })
-    return { safe: live.safe, chainId: this.cfg.chainId, safeTxHash, summary: fee.line ? [...summary, fee.line] : summary, expiresAt: new Date(expires).toISOString(), prepareId, ...(policyId ? { policyId } : {}), ...(kind === 'renew' ? { move: extra.move === true } : {}), ...(extra.remote ? { remote: { chainId: extra.remote.chainId, address: extra.remote.address, spec: extra.remote.spec } } : {}), ...(kind === 'migrate-v4' ? { ...migrateFields(tx, extra.step ?? 0, movedTo(calls)), ...(extra.built ? { input: extra.built.input } : {}) } : {}), ...(kind === 'activate' && extra.built ? { input: extra.built.input } : {}), ...(extra.returnHome ? { returnHome: extra.returnHome.input } : {}), ...(extra.monadSell ? { monadSell: extra.monadSell.input } : {}), ...(stopInput ? { stop: stopInput } : {}), ...(extra.strategyMove ? { strategyMove: extra.strategyMove } : {}) }
+    return { safe: live.safe, chainId: this.cfg.chainId, safeTxHash, summary: fee.line ? [...summary, fee.line] : summary, expiresAt: new Date(expires).toISOString(), prepareId, ...(policyId ? { policyId } : {}), ...(kind === 'renew' ? { move: extra.move === true } : {}), ...(extra.remote ? { remote: { chainId: extra.remote.chainId, address: extra.remote.address, spec: extra.remote.spec } } : {}), ...(kind === 'migrate-v4' ? { ...migrateFields(tx, extra.step ?? 0, movedTo(calls)), ...(extra.built ? { input: extra.built.input } : {}) } : {}), ...(kind === 'activate' ? startCostFields(extra) : {}), ...(kind === 'activate' && extra.built ? { input: extra.built.input } : {}), ...(extra.returnHome ? { returnHome: extra.returnHome.input } : {}), ...(extra.monadSell ? { monadSell: extra.monadSell.input } : {}), ...(stopInput ? { stop: stopInput } : {}), ...(extra.strategyMove ? { strategyMove: extra.strategyMove } : {}) }
   }
 
   /** The policy a renewal of `acc` targets now: the move's target when one is offered, else the account's own. */
@@ -9409,7 +9411,7 @@ export class Operator {
     const reserveLine = self ? [`Convert ${fmtUnitsExact(self.reserve.amountIn, 6)} USDC to at least ${fmtUnits(self.reserve.amountOutMinimum, 18)} ETH on ${self.route}, kept in your Safe as its gas reserve`] : []
     const own = {
       ...(reserve ? { reserveWei: reserve.amountOutMinimum.toString(), reserveDeadline: reserve.deadline.toString() } : {}),
-      ...(cost ? { startCostUsdc: cost.usdc.toString(), ...(cost.reserveUsdc > 0n ? { startReserveUsdc: cost.reserveUsdc.toString() } : {}) } : {}),
+      ...(cost ? { startCostUsdc: cost.usdc.toString(), ...(cost.reserveUsdc > 0n ? { startReserveUsdc: cost.reserveUsdc.toString(), startReserveWei: cost.reserveWei.toString() } : {}) } : {}),
     }
     if (isV4(policy)) {
       // Spec 007 T7 (c): a v4 Start enables what fits one Base transaction; the rest follows as one more approval each.
@@ -9490,13 +9492,14 @@ export class Operator {
    * otto/mamoru#667: what this sign-up costs in USDC (start-cost.ts), or null when it cannot be priced: then nothing is
    * charged and the relayer pays, as it always did. `bought`: the wei the batch's own swap puts in the Safe.
    */
-  private async startCostOf(safe: Address, r: SafeRead, bought: bigint): Promise<StartCost | null> {
+  private async startCostOf(safe: Address, r: SafeRead, bought: bigint): Promise<(StartCost & { reserveWei: bigint }) | null> {
     if (this.offBase()) return null
     const missing = this.cfg.policy.gasReserveWei + TOP_UP_MARGIN_WEI - r.eth - bought
+    const reserveWei = missing > 0n ? missing : 0n
     const pool = nativePricePool(this.cfg.registry)
     try {
       const [tick, gasPrice] = await Promise.all([twapTickAt(this.client, address(pool, this.cfg.registry), SELF_RESERVE_TWAP_SECONDS, r.block), this.gasPrice()])
-      return startCost({ gasPrice, reserveWei: missing > 0n ? missing : 0n, tick, wethIsToken0: entry(pool, this.cfg.registry).token0 === 'WETH' })
+      return { ...startCost({ gasPrice, reserveWei, tick, wethIsToken0: entry(pool, this.cfg.registry).token0 === 'WETH' }), reserveWei }
     } catch (e) {
       logErr(`[activate] ${safe} no price for its sign-up, nothing charged:`, thrownSummary(e))
       return null
@@ -11106,7 +11109,7 @@ export class Operator {
     const op = this.newOp(acc, 'activate')
     op.code = 'ARMED'
     this.stash(acc, op, p)
-    acc.armed = { opId: op.opId, tx: p.tx, safeTxHash: p.safeTxHash, signature, ...(p.signer ? { signer: p.signer } : {}), grants: p.grants ?? [], ...(p.remote ? { remote: p.remote } : {}), armedAt: now(), ...(p.capUsdc ? { capUsdc: p.capUsdc } : {}), ...(p.gen !== undefined ? { gen: p.gen } : {}), ...(p.reserveWei ? { reserveWei: p.reserveWei, reserveDeadline: p.reserveDeadline } : {}), ...startCostFields(p) }
+    acc.armed = { opId: op.opId, tx: p.tx, safeTxHash: p.safeTxHash, signature, ...(p.signer ? { signer: p.signer } : {}), grants: p.grants ?? [], ...(p.remote ? { remote: p.remote } : {}), armedAt: now(), ...(p.capUsdc ? { capUsdc: p.capUsdc } : {}), ...(p.gen !== undefined ? { gen: p.gen } : {}), ...(p.reserveWei ? { reserveWei: p.reserveWei, reserveDeadline: p.reserveDeadline } : {}), ...startCostFields(p), ...(p.startReserveWei ? { startReserveWei: p.startReserveWei } : {}) }
     this.store.save()
     console.log(`[armed] ${acc.accountKey} ${op.opId} armed for ${acc.ctx.address} at Safe nonce ${p.tx.nonce}`)
     return { ...op }
@@ -11122,7 +11125,7 @@ export class Operator {
     const current = acc.ops.find((o) => o.opId === op.opId)
     if (current?.txHash) return this.failOwner(acc, op, 'OWNER_TX_ERROR')
     if (acc.active || acc.armed) return this.patchOp(acc, op.opId, { state: 'failed', code: 'ARMED_SUPERSEDED' })
-    acc.armed = { opId: op.opId, tx: p.tx, safeTxHash: p.safeTxHash, signature, ...(p.signer ? { signer: p.signer } : {}), grants: p.grants ?? [], ...(p.remote ? { remote: p.remote } : {}), armedAt: now(), ...(p.capUsdc ? { capUsdc: p.capUsdc } : {}), ...(p.gen !== undefined ? { gen: p.gen } : {}), ...(p.reserveWei ? { reserveWei: p.reserveWei, reserveDeadline: p.reserveDeadline } : {}), ...startCostFields(p), ...(tries || this.execTried.has(opKey(acc, op)) ? { tries, retryAt: retryAt(tries, this.execTried.has(opKey(acc, op))) } : {}), ...(this.execTried.has(opKey(acc, op)) ? { execSent: true } : {}) }
+    acc.armed = { opId: op.opId, tx: p.tx, safeTxHash: p.safeTxHash, signature, ...(p.signer ? { signer: p.signer } : {}), grants: p.grants ?? [], ...(p.remote ? { remote: p.remote } : {}), armedAt: now(), ...(p.capUsdc ? { capUsdc: p.capUsdc } : {}), ...(p.gen !== undefined ? { gen: p.gen } : {}), ...(p.reserveWei ? { reserveWei: p.reserveWei, reserveDeadline: p.reserveDeadline } : {}), ...startCostFields(p), ...(p.startReserveWei ? { startReserveWei: p.startReserveWei } : {}), ...(tries || this.execTried.has(opKey(acc, op)) ? { tries, retryAt: retryAt(tries, this.execTried.has(opKey(acc, op))) } : {}), ...(this.execTried.has(opKey(acc, op)) ? { execSent: true } : {}) }
     this.armHold.delete(acc.accountKey)
     this.patchOp(acc, op.opId, { state: 'proposed', code: 'ARMED' })
     this.execTried.delete(opKey(acc, op))
@@ -11401,7 +11404,7 @@ export class Operator {
     // cleared when the account starts, or when the attempt ends in a failure that is final.
     this.patchOp(acc, a.opId, { code: undefined })
     console.log(`[armed] ${acc.accountKey} ${a.opId} deposit ${usdc} landed, executing`)
-    const p: Prepared = { prepareId: `armed-${a.opId}`, accountKey: acc.accountKey, kind: 'activate', tx: a.tx, safeTxHash: a.safeTxHash, expires: Number.MAX_SAFE_INTEGER, ...(a.signer ? { signer: a.signer } : {}), grants: a.grants, ...(a.remote ? { remote: a.remote } : {}), ...(a.capUsdc ? { capUsdc: a.capUsdc } : {}), ...(a.gen !== undefined ? { gen: a.gen } : {}), ...(a.reserveWei ? { reserveWei: a.reserveWei, reserveDeadline: a.reserveDeadline } : {}), ...startCostFields(a) }
+    const p: Prepared = { prepareId: `armed-${a.opId}`, accountKey: acc.accountKey, kind: 'activate', tx: a.tx, safeTxHash: a.safeTxHash, expires: Number.MAX_SAFE_INTEGER, ...(a.signer ? { signer: a.signer } : {}), grants: a.grants, ...(a.remote ? { remote: a.remote } : {}), ...(a.capUsdc ? { capUsdc: a.capUsdc } : {}), ...(a.gen !== undefined ? { gen: a.gen } : {}), ...(a.reserveWei ? { reserveWei: a.reserveWei, reserveDeadline: a.reserveDeadline } : {}), ...startCostFields(a), ...(a.startReserveWei ? { startReserveWei: a.startReserveWei } : {}) }
     const op = acc.ops.find((o) => o.opId === a.opId)!
     if (a.execSent) this.retried.add(opKey(acc, op))
     try {
@@ -11602,7 +11605,9 @@ export class Operator {
       // reverts) counts as held: a self-funded activation reserves only its deploy and exec gas, never a top-up.
       const eth = (await this.client.getBalance({ address: live.safe })) + BigInt(p.reserveWei ?? 0)
       const target = this.cfg.policy.gasReserveWei + (await this.topUpMarginWei())
-      const reserved = this.chargeActivation(acc, op.opId, ((deployed ? 0n : DEPLOY_GAS) + signerGas + ACTIVATE_TX_GAS) * price + (eth < target ? target - eth : 0n))
+      // otto/mamoru#667: the reserve its owner pays for is added in full, whatever the Safe holds.
+      const topUp = maxOf(target - eth, BigInt(p.startReserveWei ?? 0))
+      const reserved = this.chargeActivation(acc, op.opId, ((deployed ? 0n : DEPLOY_GAS) + signerGas + ACTIVATE_TX_GAS) * price + (topUp > 0n ? topUp : 0n))
       if ('code' in reserved) return this.failOwner(acc, op, reserved.code)
       activation = reserved
     }
@@ -11736,11 +11741,21 @@ export class Operator {
       const own = BigInt(p.reserveWei ?? 0)
       if (own > 0n) console.log(`[owner] ${op.opId} the batch buys the gas reserve: at least ${own} wei into ${safe}`)
       const eth = (await this.client.getBalance({ address: safe })) + own
-      if (eth < target) {
-        const { hash, receipt } = await this.relayer.send({ to: safe, value: target - eth, gas: 50_000n }, undefined, () => {
+      // otto/mamoru#667: a reserve its owner pays for is added in full, even when ETH reached the Safe since it was signed.
+      // Counted from what the Safe held at the first attempt, so a retry never adds it twice.
+      const paid = BigInt(p.startReserveWei ?? 0)
+      const o = op as StoredOp
+      if (paid > 0n && o.startEthWei === undefined) {
+        o.startEthWei = eth.toString()
+        this.store.save()
+      }
+      const goal = paid > 0n ? maxOf(target, BigInt(o.startEthWei!) + paid) : target
+      if (eth < goal) {
+        const { hash, receipt } = await this.relayer.send({ to: safe, value: goal - eth, gas: 50_000n }, undefined, () => {
           spent.any = true
         })
-        console.log(`[owner] top-up ${safe} +${target - eth} wei tx ${hash} ${receipt.status}`)
+        console.log(`[owner] top-up ${safe} +${goal - eth} wei tx ${hash} ${receipt.status}`)
+        if (paid > 0n && receipt.status !== 'success') throw new Error(`the reserve paid for by ${op.opId} did not reach ${safe}: ${hash}`)
       }
     }
     const data = execData(p.tx, signature)
@@ -15853,6 +15868,10 @@ function capCheckUnavailable(): HttpError {
 
 function belowDeployMinimum(usdc: bigint, chain = 'Base', min = MIN_DEPLOY_USDC): HttpError {
   return new HttpError(409, 'BELOW_DEPLOY_MINIMUM', `this account holds ${fmtUsdc(usdc)} USDC; Mamoru creates the account on ${chain} from ${fmtUsdc(min)} USDC`)
+}
+
+function maxOf(a: bigint, b: bigint): bigint {
+  return a > b ? a : b
 }
 
 /** otto/mamoru#667: the least USDC an activation that pays `cost` for its sign-up runs with: the cost, and the minimum left after it. */

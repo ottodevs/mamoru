@@ -39,6 +39,14 @@ describe('V4 activation of a never-activated account (#309 a)', () => {
     expect(t.summary.some((l) => l.startsWith('Removes'))).toBe(false)
   })
 
+  test('otto/mamoru#667: it never pays for its sign-up, whatever the Worker says: what it signs is the builder\'s alone', async () => {
+    const w = world(0n, scoped)
+    inactive(w)
+    const t = await w.op.prepareActivate({ ...ctx, startCost: true })
+    expect(t.startCostUsdc).toBeUndefined()
+    expect(t.summary.some((l) => l.startsWith('Pay '))).toBe(false)
+  })
+
   test('out of the scope it stays the old activation (nothing changes for other accounts)', async () => {
     const w = world(0n, { ...scoped, opsScopedFlags: () => ({ one_auth_v4: [] }) })
     inactive(w)

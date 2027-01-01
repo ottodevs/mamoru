@@ -4,9 +4,9 @@ import { describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { encodeFunctionData, type Hex } from 'viem'
 import { address, baseRegistry, erc20Abi, swapRouter02Abi } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
-import type { OpView } from '@mamoru/domain'
+import { START_COST_MAX_USDC, type OpView } from '@mamoru/domain'
 import type { Operator } from '../src/operator.ts'
-import { usdcForWeiAtTick } from '../src/self-reserve.ts'
+import { SELF_RESERVE_MAX_USDC, SELF_RESERVE_MIN_USDC, usdcForWeiAtTick } from '../src/self-reserve.ts'
 import { START_GAS, START_GAS_MAX_WEI, startCost } from '../src/start-cost.ts'
 import type { AccountState } from '../src/state.ts'
 import { dayReceipts } from '../src/yield-receipts.ts'
@@ -185,7 +185,70 @@ describe('a sign-up that pays for itself', () => {
     expect(payLines((await w.op.prepareActivate(ctx)).summary)).toEqual([])
   })
 
-  test('an approval put back to wait keeps what it pays', async () => {
+  test('ETH reaches the Safe after the signature: the reserve its owner paid for is added all the same, once', async () => {
+    const w = costWorld(0n)
+    const tx = await w.op.prepareActivate(on)
+    expect(tx).toMatchObject({ startCostUsdc: COST.toString(), startReserveUsdc: '1350000' })
+    await quiet(() => w.op.submit(ctx, 'activate', sign(tx)))
+    Object.assign(w.chain, { usdc: MIN, safeEth: TARGET })
+    const send = w.op.relayer.send.bind(w.op.relayer)
+    let first = true
+    w.op.relayer.send = (async (...x: Parameters<typeof send>) => {
+      const r = await send(...x)
+      if (x[0].data) return r
+      w.chain.safeEth += x[0].value ?? 0n
+      // The first attempt ends right after the reserve: the next one must not add it again.
+      if (first) {
+        first = false
+        throw new Error('timeout')
+      }
+      return r
+    }) as typeof send
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(acc(w).armed).toMatchObject({ startReserveWei: TARGET.toString() })
+    delete acc(w).armed!.retryAt
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(acc(w).active).toBe(true)
+    expect(topUps(w)).toMatchObject([{ value: TARGET }])
+  })
+
+  test('the reserve that did not go in: the activation that pays for it does not leave', async () => {
+    const w = costWorld(0n)
+    await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))
+    w.chain.usdc = MIN
+    const send = w.op.relayer.send.bind(w.op.relayer)
+    w.op.relayer.send = (async (...x: Parameters<typeof send>) => {
+      const r = await send(...x)
+      return x[0].data ? r : { ...r, receipt: { ...r.receipt, status: 'reverted' } }
+    }) as typeof send
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(topUps(w)).toHaveLength(1)
+    expect(execs(w)).toHaveLength(0)
+    expect(acc(w).armed).toBeDefined()
+  })
+
+  test('a deposit big enough to buy its own reserve always covers the cost and the minimum too', () => {
+    expect(SELF_RESERVE_MIN_USDC).toBeGreaterThanOrEqual(SELF_RESERVE_MAX_USDC + START_COST_MAX_USDC + 1_000_000n)
+  })
+
+  test('the relayer runs dry in the middle: the approval goes back to wait with what it pays', async () => {
+    const w = costWorld(MIN)
+    const tx = await w.op.prepareActivate(on)
+    const send = w.op.relayer.send.bind(w.op.relayer)
+    w.op.relayer.send = (async () => {
+      throw new Error('insufficient funds for gas * price + value')
+    }) as typeof send
+    await quiet(() => w.op.submit(ctx, 'activate', sign(tx)))
+    expect(last(w)).toMatchObject({ state: 'proposed', code: 'ARMED' })
+    expect(acc(w).armed).toMatchObject({ startCostUsdc: COST.toString(), startReserveUsdc: '1350000', startReserveWei: TARGET.toString() })
+    w.op.relayer.send = send
+    priv(w.op).relayerBalanceCache = null
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(acc(w).active).toBe(true)
+    expect(pays(w, COST)).toBe(true)
+  })
+
+  test('an approval that waits for the relayer from the start keeps what it pays', async () => {
     const w = costWorld(20_000_000n)
     w.knobs.relayerWei = 0n
     expect((await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))).out).toMatchObject({ code: 'ARMED' })
