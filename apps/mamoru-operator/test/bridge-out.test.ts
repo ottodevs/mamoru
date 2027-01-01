@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, dropsExclusivity, MAX_QUOTE_AHEAD_SEC, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -106,6 +106,28 @@ describe('bridge-out quote check (#133)', () => {
     expect(depositIdFrom({ logs: [event(word('0x0000000000000000000000000000000000000000')) as never] }, safe, d)).toBe('7')
     // the same event with the relayer the quote named is not the deposit that was signed
     expect(depositIdFrom({ logs: [event(word(relayer)) as never] }, safe, d)).toBeNull()
+  })
+
+  test('a quote dated ahead of now is refused past a few seconds; the age limit holds on the other side (#684)', () => {
+    // depositV3 reverts when the block's time is before the quote's timestamp
+    expect(MAX_QUOTE_AHEAD_SEC).toBeLessThan(12)
+    expect(refused(good({ timestamp: String(NOW + MAX_QUOTE_AHEAD_SEC) }))).toBe('accepted')
+    expect(refused(good({ timestamp: String(NOW + MAX_QUOTE_AHEAD_SEC + 1) }))).toContain('future')
+    expect(refused(good({ timestamp: String(NOW + 600) }))).toContain('future')
+    expect(refused(good({ timestamp: String(NOW - 600) }))).toBe('accepted')
+    expect(refused(good({ timestamp: String(NOW - 601) }))).toContain('stale')
+  })
+
+  test('a dropped exclusivity leaves no estimate of the fill time, a kept one keeps it (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0'
+    const keptQ = good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 300, estimatedFillTimeSec: 9 })
+    const droppedQ = good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600, estimatedFillTimeSec: 9 })
+    expect(dropsExclusivity(keptQ, NOW)).toBe(false)
+    expect(checkQuote(keptQ, AMOUNT, NOW).fillSec).toBe(9)
+    expect(dropsExclusivity(droppedQ, NOW)).toBe(true)
+    expect(checkQuote(droppedQ, AMOUNT, NOW).fillSec).toBe(0)
+    expect(dropsExclusivity(good({ estimatedFillTimeSec: 9 }), NOW)).toBe(false)
+    expect(checkQuote(good({ estimatedFillTimeSec: 9 }), AMOUNT, NOW).fillSec).toBe(9)
   })
 
   test('refuses a stale quote, a close fill deadline, malformed fields, and an amount Across calls too low', () => {
@@ -239,7 +261,7 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
   const attest = async (m: Hex) => ({ message: m, attestation: await attester.sign({ hash: keccak256(m) }) })
   const day = (d: string) => Date.parse(`${d}Z`)
 
-  const make = (o: { iris: Record<string, { message: Hex; attestation: Hex }[]>; used?: Set<string>; now: () => number; send?: (onSending: (w: bigint, p: bigint) => void) => Promise<void>; journal?: object; l1Fee?: unknown }) => {
+  const make = (o: { across?: (over: object) => object; acrossAt?: () => void; noCctp?: boolean; iris: Record<string, { message: Hex; attestation: Hex }[]>; used?: Set<string>; now: () => number; send?: (onSending: (w: bigint, p: bigint) => void) => Promise<void>; journal?: object; l1Fee?: unknown }) => {
     const dir = mkdtempSync(join(tmpdir(), 'mamoru-mint-'))
     if (o.journal) writeFileSync(join(dir, 'bridge-out.json'), JSON.stringify({ routes: {}, spent: { day: '', wei: '0' }, moves: {}, ...o.journal }))
     const used = o.used ?? new Set<string>()
@@ -271,12 +293,16 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
     const fetcher = async (url: string) => {
       const tx = new URL(url).searchParams.get('transactionHash')
       if (tx) return new Response(JSON.stringify({ messages: (o.iris[tx] ?? []).map((a) => ({ status: 'complete', ...a })) }))
-      if (url.includes('/v2/burn/USDC/fees/')) return new Response(JSON.stringify([{ finalityThreshold: 2000, minimumFee: 0 }]))
+      if (url.includes('/suggested-fees') && o.across) {
+        o.acrossAt?.()
+        return new Response(JSON.stringify(o.across({})))
+      }
+      if (url.includes('/v2/burn/USDC/fees/') && !o.noCctp) return new Response(JSON.stringify([{ finalityThreshold: 2000, minimumFee: 0 }]))
       return new Response('no', { status: 500 })
     }
     const bo = new BridgeOut({} as import('viem').PublicClient, { address: relayer.address, send: async () => Promise.reject(new Error('unused')) }, dir, fetcher as typeof fetch, o.now, undefined, () => true, null, { client, relayer: relayer as unknown as BaseMinter['relayer'] })
     const j = () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8'))
-    const priv = bo as unknown as { cctpMint(k: string, r: object): Promise<void>; pickLeg(a: bigint, now: number, k: string): Promise<{ bridge: string; burn?: { maxFee: bigint } }> }
+    const priv = bo as unknown as { cctpMint(k: string, r: object): Promise<void>; pickLeg(a: bigint, k: string): Promise<{ bridge: string; dropped?: boolean; burn?: { maxFee: bigint } }> }
     return { bo, priv, sent, j }
   }
   const route = (id: string, l1Tx: Hex, maxFee: bigint) => ({ id, safe: SAFE, safeNonce: '0', fromBlock: '0', state: 'deposited', bridge: 'cctp', amountUsdc: AMT.toString(), outputUsdc: AMT.toString(), l1Tx, cctp: { maxFee: maxFee.toString(), minFinality: 2000, message: cctpMessageKey(message(0n, maxFee)) }, at: new Date(0).toISOString() })
@@ -285,11 +311,49 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
     const all = Array.from({ length: 999 }, (_, i) => `${AMT}:${i + 1}`)
     // 998 tags used: the picker takes the one left; all 999 used: CCTP is not offered for that amount.
     const left = make({ iris: {}, now: () => day('2026-10-20T10:00:00'), journal: { cctpBurns: { a: all.filter((t) => t !== `${AMT}:417`) } } })
-    const leg = await left.priv.pickLeg(AMT, 0, 'a')
+    const leg = await left.priv.pickLeg(AMT, 'a')
     expect(leg.bridge).toBe('cctp')
     expect(leg.burn?.maxFee).toBe(417n)
     const none = make({ iris: {}, now: () => day('2026-10-20T10:00:00'), journal: { cctpBurns: { a: all } } })
-    await expect(none.priv.pickLeg(AMT, 0, 'a')).rejects.toThrow()
+    await expect(none.priv.pickLeg(AMT, 'a')).rejects.toThrow()
+  })
+
+  describe('the leg the operator picks when Across dropped the exclusivity (#684)', () => {
+    const T = 1_800_000_000
+    const RELAYER = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0'
+    // Across pays out the whole amount (no fee), better than CCTP's tagged output, so on price alone Across wins
+    const quote = (over: object, ts = T) => () => ({
+      outputAmount: AMT.toString(), totalRelayFee: { total: '0' }, timestamp: String(ts), fillDeadline: String(T + 4 * 3600),
+      exclusiveRelayer: '0x0000000000000000000000000000000000000000', exclusivityDeadline: 0, spokePoolAddress: ACROSS_SPOKE_POOL, estimatedFillTimeSec: 3, isAmountTooLow: false, ...over,
+    })
+    const pick = (over: object, o: { noCctp?: boolean; ts?: number; now?: () => number; acrossAt?: () => void } = {}) =>
+      make({ iris: {}, now: o.now ?? (() => T * 1000), noCctp: o.noCctp, acrossAt: o.acrossAt, across: quote(over, o.ts) }).priv.pickLeg(AMT, 'a')
+
+    test('no exclusivity, or one kept: Across wins on price', async () => {
+      expect((await pick({})).bridge).toBe('across')
+      const kept = await pick({ exclusiveRelayer: RELAYER, exclusivityDeadline: T + 300 })
+      expect(kept.bridge).toBe('across')
+      expect(kept.dropped).toBeUndefined()
+    })
+
+    test('a dropped exclusivity does not beat CCTP; Across is for when CCTP cannot carry the move', async () => {
+      const far = { exclusiveRelayer: RELAYER, exclusivityDeadline: T + 4 * 3600 }
+      expect((await pick(far)).bridge).toBe('cctp')
+      const only = await pick(far, { noCctp: true })
+      expect(only.bridge).toBe('across')
+      expect(only.dropped).toBe(true)
+      // a dropped offset, as Across sends some
+      expect((await pick({ exclusiveRelayer: RELAYER, exclusivityDeadline: 10 })).bridge).toBe('cctp')
+    })
+
+    test('the clock is read after the quote came: the same quote gives the same deposit here and in prepare', async () => {
+      let t = T * 1000
+      // dated 20 s after the clock at the start; the answer takes 20 s
+      const leg = await pick({}, { ts: T + 20, now: () => t, acrossAt: () => void (t += 20_000) })
+      expect(leg.bridge).toBe('across')
+      // not waited for: a quote dated 20 s ahead of the clock at the time it is read is refused (CCTP carries the move)
+      expect((await pick({}, { ts: T + 20 })).bridge).toBe('cctp')
+    })
   })
 
   test('astra P1 (b0cd2d9): an old authentic attestation, its nonce used on Base, never completes a new burn of the same account and amount', async () => {

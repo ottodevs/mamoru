@@ -131,7 +131,9 @@ try {
   // A signature from another passkey costs the relayer nothing.
   const nonce0 = await l1.getTransactionCount({ address: relayer.address })
   const p0 = await bo.prepare(ctx)
-  check(p0.chainId === 1 && p0.safe === safe && p0.summary.length === 3, `prepare: ${p0.summary.join(' | ')}`)
+  // A quote whose exclusivity was dropped (always so with E2E_ACROSS_EXCLUSIVITY=long) shows no seconds and says the move can take longer and where the money goes if it does not arrive.
+  const slow = p0.summary.some((l) => l.includes('can take longer'))
+  check(p0.chainId === 1 && p0.safe === safe && p0.summary.length === (slow ? 4 : 3) && p0.summary.some((l) => l.includes('in about')) !== slow && (process.env.E2E_ACROSS_EXCLUSIVITY !== 'long' || slow), `prepare: ${p0.summary.join(' | ')}`)
   const intruder = new SoftwarePasskey(PASSKEY_SCALARS.a2)
   check((await code(bo.submit(ctx, browserSign(p0, intruder)))) === 'BAD_SIGNATURE', 'another passkey: BAD_SIGNATURE')
   check((await code(bo.submit(ctx, browserSign(p0)))) === 'PREPARE_NOT_FOUND', 'a prepare is single use, even after a refused signature')
