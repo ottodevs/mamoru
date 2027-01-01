@@ -173,18 +173,20 @@ describe('POST /recovery-release/<key> (otto/mamoru#613): what the signed body a
   })
 })
 
-describe('otto/mamoru#667: whether a sign-up pays for itself is in the signed prepare', () => {
-  test('only the exact word of the Worker turns it on; an older Worker, or any other value, leaves it off', async () => {
-    const asked: unknown[] = []
-    const { server, base } = boot({ prepareActivate: async (_c: AccountContext, opts: unknown) => (asked.push(opts), {}) } as unknown as Operator)
+describe('otto/mamoru#667: whether a sign-up pays for itself is in the signed context', () => {
+  test('the body never decides it: a Worker from before the flag forwards what the caller wrote', async () => {
+    const asked: (true | undefined)[] = []
+    const { server, base } = boot({ prepareActivate: async (...args: [AccountContext, ...unknown[]]) => (asked.push(args[0].startCost), expect(args).toHaveLength(1), {}) } as unknown as Operator)
     try {
       const path = '/api/accounts/acc-1/activate/prepare'
-      for (const body of ['', '{}', 'null', '{"startCost":"true"}', '{"startCost":true}']) {
+      const post = async (body: string, ctx: AccountContext) => {
+        const h = Buffer.from(JSON.stringify(ctx)).toString('base64url')
         const ts = Math.floor(Date.now() / 1000).toString()
-        const res = await fetch(`${base}${path}`, { method: 'POST', body, headers: { 'x-mamoru-account': header(), 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(SECRET, 'POST', path, header(), body, ts) } })
-        expect(res.status).toBe(200)
+        return (await fetch(`${base}${path}`, { method: 'POST', body, headers: { 'x-mamoru-account': h, 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(SECRET, 'POST', path, h, body, ts) } })).status
       }
-      expect(asked).toEqual([{ startCost: false }, { startCost: false }, { startCost: false }, { startCost: false }, { startCost: true }])
+      expect(await post('{"startCost":true}', CTX)).toBe(200)
+      expect(await post('{}', { ...CTX, startCost: true })).toBe(200)
+      expect(asked).toEqual([undefined, true])
     } finally {
       server.stop(true)
     }

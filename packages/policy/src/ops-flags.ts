@@ -150,7 +150,7 @@ export const OPS_FLAGS = {
    * relayer for the network fees of creating the account and for the gas reserve the relayer puts in it, at most 3 USDC, paid
    * when the first deposit lands; the screens say so before the signature and before the deposit. Scopable by environment, not
    * by account (there is no account yet): `beta`, `prod`, or `*` for both. The Worker decides it and tells the operator with
-   * each prepare (api/accounts/operator.ts startCostGate). An approval signed while it was off is never charged; one signed
+   * each prepare, in the context it signs (AccountContext.startCost). An approval signed while it was off is never charged; one signed
    * while it was on pays what it says even if the flag is turned off before its deposit.
    */
   start_cost: {

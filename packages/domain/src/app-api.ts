@@ -940,6 +940,12 @@ export type AccountContext = {
    * Never stored. Ignored unless the account is in the /ops flag approve_any_passkey; to cancel a recovery, unless second_passkey_live is on.
    */
   approver?: { x: Hex0x; y: Hex0x }
+  /**
+   * otto/mamoru#667: on an activate prepare, the Worker's word that the /ops flag start_cost covers this account's
+   * environment (the operator cannot tell it for a new account): the sign-up is paid from the first deposit. Here and not in
+   * the body, which a Worker from before the flag forwards as the caller wrote it. Never stored. Absent: not charged.
+   */
+  startCost?: true
 }
 
 /**

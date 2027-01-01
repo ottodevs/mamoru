@@ -248,13 +248,13 @@ describe('review r2: a v2 account moves to v8 in one owner transaction', () => {
 })
 
 describe('a Start activates on v8 wherever base_v8 is in scope', () => {
-  async function start(flags: Flags, scoped: Scoped, opts: { startCost?: boolean } = {}) {
+  async function start(flags: Flags, scoped: Scoped, opts: { startCost?: true } = {}) {
     const w = world(0n, { policy: v5, ...cfg7(flags, scoped) })
     // ~2,700 USD/ETH, for the sign-up's price.
     for (const pool of ['pool:WETH/USDC/500', 'pool:WETH/USDC/3000'] as const) w.knobs.twapByPool.set(registryAddress(pool, baseRegistry).toLowerCase(), -197_311)
     w.state.accounts.k = { accountKey: 'k', ctx, active: false, trusted: false, grants: [], ops: [], revoked: [] } as unknown as AccountState
     chain(w, 0n)
-    const t = await w.op.prepareActivate(ctx, opts)
+    const t = await w.op.prepareActivate({ ...ctx, ...opts })
     const held = priv(w.op).prepared.get(t.prepareId)!
     return { t, calls: unpack(held.tx.data), relayer: w.op.relayer.address as Hex, names: held.grants!.map((g) => g.name), policyIds: new Set(held.grants!.map((g) => g.grant.policyId)) }
   }

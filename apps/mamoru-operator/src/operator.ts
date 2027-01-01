@@ -2307,9 +2307,9 @@ export class Operator {
     if (!acc) {
       const other = Object.values(this.store.state.accounts).find((a) => a.ctx.address.toLowerCase() === ctx.address.toLowerCase())
       if (other) throw new HttpError(409, 'ACCOUNT_MISMATCH', 'this Safe is already known under another accountKey')
-      // otto/mamoru#613: who approves belongs to this request, never to the stored account.
-      const { approver: _, ...stored } = ctx
-      acc = { accountKey: ctx.accountKey, ctx: 'approver' in ctx ? stored : ctx, trusted: false, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
+      // otto/mamoru#613: who approves belongs to this request, never to the stored account. #667: nor does what it is charged.
+      const { approver: _, startCost: _cost, ...stored } = ctx
+      acc = { accountKey: ctx.accountKey, ctx: 'approver' in ctx || 'startCost' in ctx ? stored : ctx, trusted: false, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
       if (!opts.readOnly) {
         this.store.state.accounts[ctx.accountKey] = acc
         this.store.save()
@@ -9359,12 +9359,11 @@ export class Operator {
     return this.hold(acc, live, 'activate', tx.calls, summary, { grants: [stored], capUsdc: cap.toString(), v4CapUsd: v4Cap.toString(), gen, ...(newKey ? { sessionKey: newKey } : {}), built: { input, safeTxHash: tx.safeTxHash } })
   }
 
-  /** `startCost` (otto/mamoru#667): the Worker's word that `start_cost` is on where this account signs up (its environment, which this operator cannot tell for a new account). */
-  prepareActivate(ctx: AccountContext, opts: { startCost?: boolean } = {}): Promise<OwnerTxToSign> {
-    return this.lock(ctx.accountKey).run(() => this.planActivate(ctx, opts.startCost === true))
+  prepareActivate(ctx: AccountContext): Promise<OwnerTxToSign> {
+    return this.lock(ctx.accountKey).run(() => this.planActivate(ctx))
   }
 
-  private async planActivate(ctx: AccountContext, charged = false): Promise<OwnerTxToSign> {
+  private async planActivate(ctx: AccountContext): Promise<OwnerTxToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     // otto/mamoru#140: what is enabled on the Safe now decides a Start (I1, I3): an engine on a revoked grant is
@@ -9400,7 +9399,7 @@ export class Operator {
     const self = r.usdc > 0n ? await this.selfReserve(live.safe, r) : null
     const reserve = self?.reserve
     // otto/mamoru#667: a new account pays back what the relayer spends on its sign-up, out of its first deposit.
-    const cost = charged && !r.deployed ? await this.startCostOf(live.safe, r, reserve?.amountOutMinimum ?? 0n) : null
+    const cost = ctx.startCost === true && !r.deployed ? await this.startCostOf(live.safe, r, reserve?.amountOutMinimum ?? 0n) : null
     if (cost && r.usdc > 0n && r.usdc < startMinimum(cost.usdc)) throw belowDeployMinimum(r.usdc, this.chainName(), startMinimum(cost.usdc))
     const pay = cost ? [{ to: address('USDC', this.cfg.registry), value: 0n, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [this.relayer.address as Address, cost.usdc] }) }] : []
     const invested = r.usdc - (reserve?.amountIn ?? 0n) - (cost?.usdc ?? 0n)
@@ -11440,6 +11439,12 @@ export class Operator {
       this.patchOp(acc, op.opId, { state: 'proposed', code: 'ARMED' })
       return this.park(acc, ARM_CAP_HOLD_MS)
     }
+    // otto/mamoru#667: the deposit that covers its sign-up was read, and then was not there: nothing of the owner's went
+    // out, so the approval waits for it as before.
+    if (ended.code === 'BELOW_DEPLOY_MINIMUM' && a.startCostUsdc && !ended.txHash) {
+      this.patchOp(acc, op.opId, { state: 'proposed', code: 'ARMED' })
+      return this.park(acc, ARM_RETRY_MS)
+    }
     // Any other failure the attempt recorded is final for this signature.
     acc.armed = undefined
     this.store.save()
@@ -11769,6 +11774,8 @@ export class Operator {
       const usdc = await this.usdcOf(safe)
       // The relayer deploys a Safe only for USDC on this chain, whatever the account holds elsewhere (otto/mamoru#212).
       if (!(await readSafeNonce(this.client, safe)).deployed && usdc < MIN_DEPLOY_USDC) return this.failOwner(acc, op, 'BELOW_DEPLOY_MINIMUM')
+      // otto/mamoru#667: and the sign-up it pays for, on a Safe that is deployed by now.
+      if (p.startCostUsdc && usdc < startMinimum(p.startCostUsdc)) return this.failOwner(acc, op, 'BELOW_DEPLOY_MINIMUM')
       const cap = this.activationCap(acc, p.capUsdc)
       // otto/mamoru#212: the total across chains; a peer that cannot be read keeps it from running now.
       const start = await this.localTotal(acc, safe).then((local) => this.startTotal(acc, local)).catch(() => null)

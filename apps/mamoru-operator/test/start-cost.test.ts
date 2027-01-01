@@ -36,7 +36,8 @@ function costWorld(usdc: bigint, cfg: Parameters<typeof world>[1] = {}) {
 }
 type W = ReturnType<typeof costWorld>
 
-const on = { startCost: true }
+/** The signed context of an account whose environment start_cost covers. */
+const on = { ...ctx, startCost: true as const }
 const topUps = (w: W) => w.sent.filter((t) => t.to.toLowerCase() === SAFE.toLowerCase() && !t.data)
 const execs = (w: W) => w.sent.filter((t) => t.to.toLowerCase() === SAFE.toLowerCase() && t.data)
 const transferOf = (w: W, usdc: bigint) => encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [priv(w.op).relayer.address, usdc] }).slice(2).toLowerCase()
@@ -79,7 +80,7 @@ describe('startCost', () => {
 describe('a sign-up that pays for itself', () => {
   test('signed before the deposit: the approval names the exact cost, waits for a deposit that covers it, and pays it once', async () => {
     const w = costWorld(0n)
-    const tx = await w.op.prepareActivate(ctx, on)
+    const tx = await w.op.prepareActivate(on)
     expect(payLines(tx.summary)).toEqual([`Pay 1.64 USDC from your first deposit to Mamoru's relayer ${priv(w.op).relayer.address}, once: 0.29 USDC for the network fees of creating your account and 1.35 USDC for the ETH it puts in your Safe as its gas reserve`])
     expect((await quiet(() => w.op.submit(ctx, 'activate', sign(tx)))).out).toMatchObject({ code: 'ARMED', startCostUsdc: COST.toString(), startReserveUsdc: '1350000' })
     expect(acc(w).armed).toMatchObject({ startCostUsdc: COST.toString(), startReserveUsdc: '1350000' })
@@ -107,7 +108,7 @@ describe('a sign-up that pays for itself', () => {
 
   test('signed with the deposit there: the batch buys its own reserve and pays the relayer only the gas', async () => {
     const w = costWorld(20_000_000n)
-    const tx = await w.op.prepareActivate(ctx, on)
+    const tx = await w.op.prepareActivate(on)
     expect(payLines(tx.summary)).toEqual([`Pay 0.29 USDC from your deposit to Mamoru's relayer ${priv(w.op).relayer.address}, once: 0.29 USDC for the network fees of creating your account`])
     // 20 - 1.364039 (the reserve swap) - 0.29.
     expect(tx.summary.some((l) => l.includes('your 18.34 USDC'))).toBe(true)
@@ -124,15 +125,15 @@ describe('a sign-up that pays for itself', () => {
 
   test('a deposit too small to pay for it is refused before anything is signed, with the figure it needs', async () => {
     const w = costWorld(MIN - 10_000n)
-    await expect(w.op.prepareActivate(ctx, on)).rejects.toMatchObject({ code: 'BELOW_DEPLOY_MINIMUM', message: expect.stringContaining('from 2.64 USDC') })
+    await expect(w.op.prepareActivate(on)).rejects.toMatchObject({ code: 'BELOW_DEPLOY_MINIMUM', message: expect.stringContaining('from 2.64 USDC') })
     const v = costWorld(MIN)
-    expect((await quiet(async () => v.op.submit(ctx, 'activate', sign(await v.op.prepareActivate(ctx, on))))).out).toMatchObject({ state: 'confirmed' })
+    expect((await quiet(async () => v.op.submit(ctx, 'activate', sign(await v.op.prepareActivate(on))))).out).toMatchObject({ state: 'confirmed' })
     expect(pays(v, COST)).toBe(true)
   })
 
   test('a small deposit that lands between the prepare and the signature: the approval waits for the rest', async () => {
     const w = costWorld(0n)
-    const tx = await w.op.prepareActivate(ctx, on)
+    const tx = await w.op.prepareActivate(on)
     w.chain.usdc = 1_500_000n
     expect((await quiet(() => w.op.submit(ctx, 'activate', sign(tx)))).out).toMatchObject({ code: 'ARMED' })
     expect(w.sent).toHaveLength(0)
@@ -140,18 +141,54 @@ describe('a sign-up that pays for itself', () => {
 
   test('the money gone by the time it is checked: nothing is sent, the Safe is not even created', async () => {
     const w = costWorld(0n)
-    await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(ctx, on))))
+    await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))
     w.chain.usdc = MIN - 1n
     // The watcher read MIN a moment ago; the check before sending reads the chain.
     await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
     expect(w.sent).toHaveLength(0)
     expect(acc(w).active).toBe(false)
+    // Nothing of the owner's went out: the approval waits, and the deposit completed runs it with no new signature.
+    expect(last(w)).toMatchObject({ state: 'proposed', code: 'ARMED' })
+    w.chain.usdc = MIN
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(acc(w).active).toBe(true)
+    expect(pays(w, COST)).toBe(true)
+  })
+
+  test('the money gone once the Safe is there: the activation does not leave, and the approval waits', async () => {
+    const w = costWorld(0n)
+    await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))
+    w.chain.usdc = MIN
+    // The relayer's top-up is the last thing sent before the activation: the balance drops with it.
+    const send = w.op.relayer.send.bind(w.op.relayer)
+    w.op.relayer.send = (async (...x: Parameters<typeof send>) => {
+      const r = await send(...x)
+      if (!x[0].data) Object.assign(w.chain, { usdc: MIN - 1n, safeEth: TARGET })
+      return r
+    }) as typeof send
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(topUps(w)).toHaveLength(1)
+    expect(execs(w)).toHaveLength(0)
+    expect(acc(w).armed).toBeDefined()
+    expect(last(w)).toMatchObject({ state: 'proposed', code: 'ARMED' })
+    w.chain.usdc = MIN
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(acc(w).active).toBe(true)
+    expect(execs(w)).toHaveLength(1)
+    expect(topUps(w)).toHaveLength(1)
+  })
+
+  test('what a request is charged is never kept with the account', async () => {
+    const w = costWorld(0n)
+    await quiet(async () => w.op.submit(on, 'activate', sign(await w.op.prepareActivate(on))))
+    expect('startCost' in acc(w).ctx).toBe(false)
+    expect(payLines((await w.op.prepareActivate(ctx)).summary)).toEqual([])
   })
 
   test('an approval put back to wait keeps what it pays', async () => {
     const w = costWorld(20_000_000n)
     w.knobs.relayerWei = 0n
-    expect((await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(ctx, on))))).out).toMatchObject({ code: 'ARMED' })
+    expect((await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))).out).toMatchObject({ code: 'ARMED' })
     expect(acc(w).armed?.startCostUsdc).toBe('290000')
     w.knobs.relayerWei = 10n ** 18n
     priv(w.op).relayerBalanceCache = null
@@ -171,7 +208,7 @@ describe('a sign-up that pays for itself', () => {
 
     const there = costWorld(20_000_000n)
     there.chain.deployed = true
-    expect(payLines((await there.op.prepareActivate(ctx, on)).summary)).toEqual([])
+    expect(payLines((await there.op.prepareActivate(on)).summary)).toEqual([])
 
     // The sign-up's price is the first TWAP read of a start with no deposit: that one fails, the rest answer.
     const blind = costWorld(0n)
@@ -179,7 +216,7 @@ describe('a sign-up that pays for itself', () => {
     const read = twap.get.bind(twap)
     let asked = 0
     twap.get = (k) => (asked++ === 0 ? null : read(k))
-    expect(payLines((await quiet(() => blind.op.prepareActivate(ctx, on))).out.summary)).toEqual([])
+    expect(payLines((await quiet(() => blind.op.prepareActivate(on))).out.summary)).toEqual([])
     expect(asked).toBeGreaterThan(1)
   })
 })

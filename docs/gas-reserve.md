@@ -91,10 +91,11 @@ At 0.006 gwei and 2,700 USD/ETH that is 1.53 USDC: 0.18 of network fees and 1.35
 figure is fixed by the signature: what the network fee or ETH do before the deposit is Mamoru's, either way.
 
 - The Worker decides, by the account's environment (`beta`, `prod` or `*` in the flag's scope), and says so in the
-  prepare it signs; what the caller says is dropped. An approval signed with the flag off is never charged. One signed
+  account context it signs (`AccountContext.startCost`), never in the body, which is the caller's. An approval signed with the flag off is never charged. One signed
   with it on pays what it says, even if the flag goes off before the deposit.
 - A deposit that does not cover the cost and the minimum waits: an armed approval is not sent, a Start with the money
-  already there is refused before anything is signed. It never reaches a batch that would revert.
+  already there is refused before anything is signed. The balance is read again before the relayer sends anything and right
+  before the activation leaves; short then, the armed approval goes back to waiting.
 - Shown before signing (the most it can be), on the deposit screen (the exact figure) and in History once paid. In the
   Portfolio's Costs only the network fees count: the reserve counts when an operation spends it.
 - Not charged: an account whose Safe exists already, a start on one approval (`one_auth_v4`, rebuilt by the Worker from
