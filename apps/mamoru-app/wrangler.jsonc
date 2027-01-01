@@ -8,7 +8,11 @@
   "compatibility_flags": ["no_nodejs_compat", "no_nodejs_compat_v2"],
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [{ "pattern": "app.mamoru.lol", "custom_domain": true }],
+  // edge.mamoru.lol: origin for the self-hosted front (otto/mamoru#465, api/edge-front.ts). EDGE_FRONT_KEY is a secret.
+  "routes": [
+    { "pattern": "app.mamoru.lol", "custom_domain": true },
+    { "pattern": "edge.mamoru.lol", "custom_domain": true }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
@@ -64,7 +68,10 @@
       "name": "mamoru-app-beta",
       "workers_dev": false,
       "preview_urls": false,
-      "routes": [{ "pattern": "beta.mamoru.lol", "custom_domain": true }],
+      "routes": [
+        { "pattern": "beta.mamoru.lol", "custom_domain": true },
+        { "pattern": "edge-beta.mamoru.lol", "custom_domain": true }
+      ],
       "assets": {
         "directory": "./dist",
         "binding": "ASSETS",
