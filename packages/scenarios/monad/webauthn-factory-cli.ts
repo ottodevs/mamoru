@@ -4,28 +4,40 @@
 //   bun run monad:deploy-webauthn-factory --execute    sign with MAMORU_MONAD_DEPLOYER_KEY and send
 //   --rpc <url>      another Monad RPC (an anvil fork of Monad for a rehearsal); its chain id must still be 143
 //   --base-rpc <url> Base RPC for the byte-for-byte runtime comparison (default https://mainnet.base.org)
+//   --version <v>    0.2.0 (default, the one Mamoru uses) or 0.2.1 (Safe's later release, replayed for the network only)
 //   --from <addr>    address to price and check the balance of in a dry run without the key
 //
 // Idempotent: a factory with Base's code is not redeployed; foreign code at the address aborts. The key is read from the
-// environment only and never printed. After it lands: pin it in packages/registry/monad.json (bun run registry:pin, as
-// for any entry) and drop it from MISSING_ON_MONAD in registry.test.ts.
-import { createPublicClient, createWalletClient, defineChain, http, type Hex, type PublicClient } from 'viem'
+// environment only and never printed. After 0.2.0 lands: pin it in packages/registry/monad.json (bun run registry:pin, as
+// for any entry) and drop it from MISSING_ON_MONAD in registry.test.ts. 0.2.1 never enters the registry.
+import { parseArgs } from 'node:util'
+import { createPublicClient, createWalletClient, defineChain, http, keccak256, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { ARACHNID_DEPLOYER, MONAD_CHAIN_ID, formatMon, gasLimitFor, monadscan } from './mainnet-policies.ts'
-import { factorySpec, observeFactory, planFactory, readSingleton } from './webauthn-factory.ts'
+import { MONAD_CHAIN_ID, formatMon, gasLimitFor, monadscan } from './mainnet-policies.ts'
+import { FACTORY_VERSIONS, factorySpec, observeFactory, planFactory, readSingleton } from './webauthn-factory.ts'
 
 const KEY_ENV = 'MAMORU_MONAD_DEPLOYER_KEY'
+const BASE_CHAIN_ID = 8453
 const EXPECTED_DEPLOYER = '0x40eDADDd19dCE5478BEAbF9b0cA12202Fb90d0F3' as Address
 
-function arg(name: string): string | undefined {
-  const i = process.argv.indexOf(name)
-  return i >= 0 ? process.argv[i + 1] : undefined
+/** Strict: an unknown, repeated or valueless flag aborts. Falling back to a default would send something else. */
+function flags() {
+  try {
+    const { values, tokens } = parseArgs({ args: process.argv.slice(2), options: { execute: { type: 'boolean' }, rpc: { type: 'string' }, 'base-rpc': { type: 'string' }, version: { type: 'string' }, from: { type: 'string' } }, strict: true, allowPositionals: false, tokens: true })
+    const names = tokens.flatMap((t) => (t.kind === 'option' ? [t.name] : []))
+    const bad = names.find((n, k) => names.indexOf(n) !== k) ?? Object.entries(values).find(([, v]) => v === '')?.[0]
+    return bad ? fail(`--${bad} is repeated or empty`) : values
+  } catch (e) {
+    return fail((e as Error).message)
+  }
 }
 
-const execute = process.argv.includes('--execute')
-const rpc = arg('--rpc') ?? 'https://rpc.monad.xyz'
-const baseRpc = arg('--base-rpc') ?? 'https://mainnet.base.org'
+const args = flags()
+const execute = args.execute ?? false
+const rpc = args.rpc ?? 'https://rpc.monad.xyz'
+const baseRpc = args['base-rpc'] ?? 'https://mainnet.base.org'
+const version = FACTORY_VERSIONS.find((v) => v === (args.version ?? '0.2.0')) ?? fail(`--version ${args.version}: expected ${FACTORY_VERSIONS.join(' or ')}`)
 
 const monadChain = defineChain({ id: MONAD_CHAIN_ID, name: 'Monad', nativeCurrency: { name: 'MON', symbol: 'MON', decimals: 18 }, rpcUrls: { default: { http: [rpc] } } })
 const client = createPublicClient({ chain: monadChain, transport: http(rpc, { timeout: 60_000 }) }) as PublicClient
@@ -60,16 +72,20 @@ async function main(): Promise<void> {
       fail(`${KEY_ENV} is not a valid private key`)
     }
   } else if (execute) fail(`--execute needs ${KEY_ENV} in the environment`)
-  const from = (account?.address ?? (arg('--from') as Address | undefined) ?? EXPECTED_DEPLOYER) as Address
+  const from = (account?.address ?? (args.from as Address | undefined) ?? EXPECTED_DEPLOYER) as Address
   console.log(`signer ${from}${account ? ' (from env key)' : ' (no key: dry run pricing only)'}${from.toLowerCase() === EXPECTED_DEPLOYER.toLowerCase() ? '' : ` — NOTE: expected deployer is ${EXPECTED_DEPLOYER}`}`)
 
-  if (((await client.getCode({ address: ARACHNID_DEPLOYER })) ?? '0x') === '0x') fail(`Arachnid CREATE2 deployer ${ARACHNID_DEPLOYER} has no code`)
-  const spec = factorySpec()
-  if (((await base.getCode({ address: spec.address })) ?? '0x') === '0x') fail(`no code on Base at ${spec.address}`)
+  const spec = factorySpec(version)
+  if (((await client.getCode({ address: spec.deployer })) ?? '0x') === '0x') fail(`CREATE2 deployer ${spec.deployer} has no code`)
+  const baseChainId = await base.getChainId()
+  if (baseChainId !== BASE_CHAIN_ID) fail(`--base-rpc is chain id ${baseChainId}, expected ${BASE_CHAIN_ID} (Base)`)
+  const baseCode = (await base.getCode({ address: spec.address })) ?? '0x'
+  if (baseCode === '0x') fail(`no code on Base at ${spec.address}`)
+  if (keccak256(baseCode) !== spec.codeHash) fail(`Base has code of hash ${keccak256(baseCode)} at ${spec.address}, pinned ${spec.codeHash}`)
 
   const plan = planFactory(spec, await observeFactory(client, spec))
-  console.log(`\n${spec.name}`)
-  console.log(`  target    ${spec.address} (CREATE2 of the Ethereum calldata ${spec.ethereumTx})`)
+  console.log(`\n${spec.name} ${spec.version}`)
+  console.log(`  target    ${spec.address} (CREATE2 of the ${spec.originChain} calldata ${spec.originTx})`)
   console.log(`  code      ${plan.deployed ? 'present, Base code hash' : 'none'}`)
   console.log(`  to do     ${plan.steps.length ? plan.steps.map((x) => x.kind).join(' + ') : 'nothing'}`)
   if (!plan.steps.length) {
@@ -106,7 +122,7 @@ async function main(): Promise<void> {
 }
 
 async function verify(): Promise<void> {
-  const spec = factorySpec()
+  const spec = factorySpec(version)
   const [m, b] = await Promise.all([client.getCode({ address: spec.address }), base.getCode({ address: spec.address })])
   const same = !!m && !!b && m.toLowerCase() === b.toLowerCase()
   console.log(`\nverify: Monad runtime ${same ? 'IDENTICAL to' : 'DIFFERENT from'} Base (${((m?.length ?? 2) - 2) / 2} bytes) ${monadscan.address(spec.address)}`)
