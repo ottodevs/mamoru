@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress } from 'viem'
+import { createPublicClient, custom, getAddress, type Hex } from 'viem'
+import { mainnet } from 'viem/chains'
 import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { address, registryFor } from '@mamoru/registry'
 import { asNamed, nodesOf, type Node, type SignedFor } from '../../src/web/lib/recovery-nodes.ts'
+import { nodeSays, read } from './nodes.ts'
 
 // otto/mamoru#642 (spec 018 RC-20): what the browser reads from a network itself before the recovery file signs for a Safe there.
 
@@ -21,11 +24,13 @@ describe('each network says itself what the file is about to sign for', () => {
   const asked: unknown[][] = []
   const node = (chainId: number, over: Partial<Says> | Error = {}): Node =>
     ({
-      readContract: async ({ address, functionName, args }: { address: Address; functionName: string; args: Address[] }) => {
+      multicall: async ({ contracts }: { contracts: { address: Address; functionName: string; args: Address[] }[] }) => {
         if (over instanceof Error) throw over
         const s = { ...good(chainId), ...over }
-        asked.push([chainId, address, functionName, ...args])
-        return functionName === 'isModuleEnabled' ? s.on : functionName === 'isGuardian' ? s.holds : s.nonce
+        return contracts.map(({ address, functionName, args }) => {
+          asked.push([chainId, address, functionName, ...args])
+          return functionName === 'isModuleEnabled' ? s.on : functionName === 'isGuardian' ? s.holds : s.nonce
+        })
       },
     }) as unknown as Node
   const said = (on: number, ...over: (Partial<Says> | Error)[]) => asNamed(list, FILE, (chainId) => (chainId === on ? over.map((o) => node(chainId, o)) : [node(chainId), node(chainId)])).catch((e: Error) => e.message)
@@ -50,11 +55,35 @@ describe('each network says itself what the file is about to sign for', () => {
     }
   })
 
-  test('the two nodes of a network are of that network, and of two names', () => {
+  // A node that is asked three times can answer the first two of one block and the third of the next: the file is a guardian, and then a recovery
+  // takes the nonce and the file is taken off. Nothing was ever so, and for that nonce the file would sign good for when it is a guardian again.
+  test('what a node says is of one block: nothing that changes between two answers of it is put together', async () => {
+    const [before, after] = [{ module: LONG, guardian: FILE, nonce: 3n }, { module: LONG, guardian: at('00'), nonce: 4n }]
+    const target = (recoveryNonce: string): SignedFor[] => [{ chainId: 1, safe: SAFE, module: LONG, recoveryNonce }]
+    for (const answers of [0, 1, 2]) {
+      const calls: number[] = []
+      const moving = () => {
+        const i = calls.push(0) - 1
+        const request = async ({ method, params }: { method: string; params: [{ to: Address; data: Hex }] }) => {
+          // The next block comes after that many answers.
+          const has = calls[i]!++ < answers ? before : after
+          const whole = nodeSays({ method, params }, has)
+          return whole ? ((await whole.json()) as { result: Hex }).result : read(params[0].to, params[0].data, has)
+        }
+        return createPublicClient({ chain: mainnet, transport: custom({ request } as never, { retryCount: 0 }) }) as unknown as Node
+      }
+      expect([answers, await asNamed(target('4'), FILE, () => [moving(), moving()])]).toEqual([answers, false])
+      expect([answers, await asNamed(target('3'), FILE, () => [moving(), moving()])]).toEqual([answers, answers > 0])
+      expect([answers, calls]).toEqual([answers, [1, 1, 1, 1]])
+    }
+  })
+
+  test('the two nodes of a network are of that network, of two names, and read in one call through the contract that the registry pins', () => {
     for (const chainId of [8453, 1, 143] as const) {
-      const nodes = nodesOf(chainId) as unknown as { chain: { id: number }; transport: { url: string } }[]
+      const nodes = nodesOf(chainId) as unknown as { chain: { id: number; contracts: { multicall3: { address: Address } } }; transport: { url: string } }[]
       const names = nodes.map((n) => new URL(n.transport.url).hostname.split('.').slice(-2).join('.'))
       expect([chainId, nodes.map((n) => n.chain.id), new Set(names).size]).toEqual([chainId, [chainId, chainId], 2])
+      expect(nodes.map((n) => getAddress(n.chain.contracts.multicall3.address))).toEqual([0, 1].map(() => address('Multicall3', registryFor(chainId)!)))
     }
   })
 })

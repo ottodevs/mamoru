@@ -96,6 +96,8 @@ describe('recovery with the recovery file, browser (#497)', () => {
     let answer = true
     const read: unknown[] = []
     let says: boolean | Error = true
+    /** What they say after the question. */
+    let then = true as boolean | Error
     const go = () =>
       startEveryRecovery({
         account: SAFE,
@@ -111,10 +113,11 @@ describe('recovery with the recovery file, browser (#497)', () => {
         preparing: () => void steps.push('used'),
         sending: (attempt) => void steps.push(`sending ${attempt === c.nonce}`),
         chain: async (safes, guardian) => {
+          const now = steps.includes('left out?') ? then : says
           steps.push('networks')
           read.push([safes, guardian])
-          if (says instanceof Error) throw says
-          return says
+          if (now instanceof Error) throw now
+          return now
         },
         leaveOut: async (safes) => {
           steps.push('left out?')
@@ -123,7 +126,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
         },
       })
     expect(await go()).toEqual({ attempt: c.nonce, progress } as never)
-    expect(steps).toEqual(['challenge', 'passkey', 'used', 'targets', 'networks', 'left out?', 'sending true', 'start'])
+    expect(steps).toEqual(['challenge', 'passkey', 'used', 'targets', 'networks', 'left out?', 'networks', 'sending true', 'start'])
     expect(asked).toEqual([[{ chainId: 143, network: 'Monad', safe: MONAD, reason: 'no-file', hasMoney: true }]])
     const said = { domain: c.domain, account: SAFE, guardian: f.address, nonce: c.nonce, issuedAt: c.issuedAt }
     const signer = async (p: unknown) => recoverMessageAddress(p as { message: string; signature: Hex })
@@ -139,8 +142,8 @@ describe('recovery with the recovery file, browser (#497)', () => {
       expect(await recoverTypedDataAddress({ ...recoveryTypedData({ chainId: t.chainId, safe: t.safe, newOwners: [owner], nonce: BigInt(t.recoveryNonce), module: t.module }), signature })).toBe(f.address)
     }
 
-    // Every one that is signed for, and for this file.
-    expect(read).toEqual([[list.targets, f.address]])
+    // Every one that is signed for, and for this file; once more after the question, which can stay open for hours.
+    expect(read).toEqual([[list.targets, f.address], [list.targets, f.address]])
 
     // No: nothing is signed or sent.
     const again = async () => {
@@ -153,9 +156,13 @@ describe('recovery with the recovery file, browser (#497)', () => {
     answer = true
     for (const [other, code] of [[false, 'BUILD_MISMATCH'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
       says = other
-      expect([await again(), steps.at(-1)]).toEqual([code, 'networks'])
+      expect([await again(), steps.at(-1), asked]).toEqual([code, 'networks', []])
+      // They change, or go, while the person reads.
+      says = true
+      then = other
+      expect([await again(), steps.slice(-3)]).toEqual([code, ['networks', 'left out?', 'networks']])
+      then = true
     }
-    says = true
     answer = false
     // Nothing is left out, or nothing with money in it: nothing is asked, and the text says it all the same.
     const [out] = list.leftOut
@@ -167,6 +174,9 @@ describe('recovery with the recovery file, browser (#497)', () => {
     // One of them has: it is asked about all.
     listed = { targets: list.targets.slice(0, 1), leftOut: [{ ...out!, chainId: 1, safe: SAFE, hasMoney: false }, out] }
     expect([await again(), (asked as { chainId: number }[][]).map((l) => l.map((s) => s.chainId))]).toEqual(['RECOVERY_LEFT_OUT', [[1, 143]]])
+    // One with another guardian, whatever it is said to hold: somebody set it up, and it can have what Mamoru does not read.
+    listed = { ...list, leftOut: [{ ...out!, reason: 'other-guardians', hasMoney: false }] }
+    expect([await again(), (asked as { reason: string }[][]).map((l) => l.map((s) => s.reason))]).toEqual(['RECOVERY_LEFT_OUT', [['other-guardians']]])
     // A list that is not of this account, or a refusal of it.
     answer = true
     for (const [bad, code] of [[{ ...list, targets: [{ ...list.targets[0], safe: MONAD }] }, 'BUILD_MISMATCH'], [null, 'BUILD_MISMATCH'], [new RecoveryRequestError('RECOVERY_NOT_OFFERED', 'no'), 'RECOVERY_NOT_OFFERED']] as const) {

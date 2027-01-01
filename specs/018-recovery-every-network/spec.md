@@ -158,9 +158,10 @@ which can then do everything the first passkey did.
   opens the file (none is made in RC-37). It signs only for the Safes where it is a guardian at that moment: a
   signature for one that does not have it yet would become good the day it is set up there, and the list of RC-14
   would not refuse it. Before anything of a Safe is signed the browser asks its network itself, by two nodes of
-  different operators, that the module is on, that the file is a guardian there and which nonce comes next. It signs
-  nothing when a node does not answer, when they differ, or when they say other than the list: by the Worker's word
-  alone the file could sign for a later nonce, good long after this recovery is over.
+  different operators, that the module is on, that the file is a guardian there and which nonce comes next. Each node
+  says the three of one block. It signs nothing when a node does not answer, when they differ, or when they say other
+  than the list: by the Worker's word alone the file could sign for a later nonce, good long after this recovery is
+  over. When the person was asked about a Safe that stays behind (RC-22), they are asked again after the answer.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
@@ -168,8 +169,9 @@ which can then do everything the first passkey did.
   and starts nothing while one does not answer. It refuses a signed text that lacks a Safe of that list, unless the
   text names it as left out and the chain shows it does not hold the file, or holds beside it a guardian that Mamoru
   did not add. That one is left out, whatever waits on it: a refusal would keep the home from being recovered for as
-  long as that guardian is there. At home such a guardian refuses the start. A Safe that holds money and not the file
-  stops the start until the person leaves it out by name. No Safe is added to the account while an attempt is open. The
+  long as that guardian is there. At home such a guardian refuses the start. A Safe that may hold
+  money and not the file stops the start until the person leaves it out by name, and so does one with another guardian,
+  whatever it holds: that can be something that Mamoru does not read. No Safe is added to the account while an attempt is open. The
   recovery of one Safe alone (RC-37) has its own check instead of this list.
 - **RC-23** Nothing is sent until every target passes its check (the file is its guardian, the module is on, no request
   waits, the nonce is the signed one, the factory has code, the call simulates) and every operator has stored its

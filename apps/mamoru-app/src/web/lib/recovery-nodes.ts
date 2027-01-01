@@ -15,7 +15,7 @@ const NODES: Record<SafeChainId, { chain: typeof base | typeof mainnet | typeof 
   143: { chain: monad, urls: ['https://rpc.monad.xyz', 'https://monad-mainnet.drpc.org'] },
 }
 
-export type Node = Pick<PublicClient, 'getBlock' | 'readContract'>
+export type Node = Pick<PublicClient, 'getBlock' | 'multicall' | 'readContract'>
 /** Asked again once: a person waits, and the file can be tried again. */
 export const nodesOf = (chainId: SafeChainId): Node[] => NODES[chainId].urls.map((u) => createPublicClient({ chain: NODES[chainId].chain, transport: http(u, { timeout: 10_000, retryCount: 1 }) }) as unknown as PublicClient)
 
@@ -38,13 +38,21 @@ export async function asNamed(safes: readonly SignedFor[], guardian: Address, of
   return all.length > 0 && !all.includes(false)
 }
 
-/** Now, as the operator reads it: the nonce of a request that was made a moment ago is in no final block yet. */
+/**
+ * Now, as the operator reads it: the nonce of a request that was made a moment ago is in no final block yet. The three in one call, so of one
+ * block: with the file as guardian of one block and the nonce of the next, where a recovery used the last one and took the file off, a node would
+ * say what never was, and the file would sign for later.
+ */
 async function stands({ safe, module }: SignedFor, guardian: Address, node: Node): Promise<string> {
   const of = { address: module, abi: socialRecoveryModuleAbi } as const
-  const [on, holds, nonce] = await Promise.all([
-    node.readContract({ address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [module] }),
-    node.readContract({ ...of, functionName: 'isGuardian', args: [safe, getAddress(guardian)] }),
-    node.readContract({ ...of, functionName: 'nonce', args: [safe] }),
-  ])
+  const [on, holds, nonce] = await node.multicall({
+    allowFailure: false,
+    batchSize: 0,
+    contracts: [
+      { address: safe, abi: safeAbi, functionName: 'isModuleEnabled', args: [module] },
+      { ...of, functionName: 'isGuardian', args: [safe, getAddress(guardian)] },
+      { ...of, functionName: 'nonce', args: [safe] },
+    ],
+  })
   return `${on} ${holds} ${nonce}`
 }

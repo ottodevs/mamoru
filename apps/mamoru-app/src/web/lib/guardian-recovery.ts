@@ -16,7 +16,7 @@ import { SAFE_NETWORKS, type SafeChainId } from '@mamoru/account/guardian/every-
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
 import { base64urlDecode, isPasskeyCancel } from './passkey-sign.ts'
 import { base64url } from './passkey.ts'
-import type { LeftOutSafe, RecoveryStart } from './recovery-flow.ts'
+import { mayHoldMoney, type LeftOutSafe, type RecoveryStart } from './recovery-flow.ts'
 import type { asNamed, SignedFor } from './recovery-nodes.ts'
 
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
@@ -197,7 +197,7 @@ export async function startRecoveryWithFile(opts: StartOptions): Promise<Recover
 /**
  * otto/mamoru#613 (spec 018 RC-20 to RC-23): the same for every Safe of the account, from one opening of the file. It signs first that
  * it is held here, and the server says which Safes it recovers and which it leaves out; `leaveOut` is asked about those
- * when one of them has money, with the file open, and false stops it. Then the browser builds the text that names each of them and the request of each target, for the owner it
+ * when one of them may hold money, with the file open, and false stops it. Then the browser builds the text that names each of them and the request of each target, for the owner it
  * derived itself, and the file signs them. The rest is as in `startRecoveryWithFile`; it starts on every Safe, or on none.
  */
 export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }): Promise<RecoveryStart> {
@@ -213,7 +213,11 @@ export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes
       const list = recoveryTargetsOf(await send('/api/recovery/targets', { account: c.account, nonce: c.nonce, guardian, proof: sign(fileProofMessage(said)) }), c.account)
       if (!list) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru listed something other than the Safes of this account. The request was not signed.')
       await onChain(list.targets, guardian, opts.chain)
-      if (list.leftOut.some((s) => s.hasMoney) && !(await opts.leaveOut(list.leftOut.map((s) => ({ ...s, network: SAFE_NETWORKS[s.chainId] }))))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
+      if (list.leftOut.some(mayHoldMoney)) {
+        if (!(await opts.leaveOut(list.leftOut.map((s) => ({ ...s, network: SAFE_NETWORKS[s.chainId] }))))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
+        // That question has no time limit, and the networks go on meanwhile.
+        await onChain(list.targets, guardian, opts.chain)
+      }
       return {
         proof: sign(everyRecoveryMessage({ ...said, newOwner, ...list })),
         requests: list.targets.map(({ chainId, safe, module, recoveryNonce }) => ({ chainId, safe, signature: signDigest(key, recoveryHash({ chainId, safe, newOwners: [newOwner], nonce: BigInt(recoveryNonce), module })) })),

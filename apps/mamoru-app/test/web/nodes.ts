@@ -1,14 +1,28 @@
-import { decodeFunctionData, encodeAbiParameters, type Hex } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, multicall3Abi, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { socialRecoveryModuleAbi } from '@mamoru/account/guardian'
-import { safeAbi } from '@mamoru/registry'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 
-/** What a public node answers the browser about a Safe before the file signs (src/web/lib/recovery-nodes.ts): `module` is on, `guardian` is its guardian there, and its next request has `nonce`. Null: it is another call. */
-export function nodeSays(body: { id?: number; method?: string; params?: unknown[] }, has: { module: Address; guardian: Address; nonce: bigint }): Response | null {
+type Has = { module: Address; guardian: Address; nonce: bigint }
+const same = (a: unknown, b: Address) => String(a).toLowerCase() === b.toLowerCase()
+
+/**
+ * What a public node answers the browser about a Safe before the file signs (src/web/lib/recovery-nodes.ts): `module` is on, `guardian` is its
+ * guardian there, and its next request has `nonce`. Only when it is asked in one call, which is of one block. Null: it is another call.
+ */
+export function nodeSays(body: { id?: number; method?: string; params?: unknown[] }, has: Has): Response | null {
   const { to, data } = (body.params?.[0] ?? {}) as { to?: Address; data?: Hex }
-  if (body.method !== 'eth_call' || !to || !data) return null
-  const say = (v: boolean | bigint) => Response.json({ jsonrpc: '2.0', id: body.id, result: encodeAbiParameters([{ type: 'uint256' }], [BigInt(v)]) })
-  const same = (a: unknown, b: Address) => String(a).toLowerCase() === b.toLowerCase()
+  if (body.method !== 'eth_call' || !to || !data || !same(to, address('Multicall3', baseRegistry))) return null
+  const [calls] = decodeFunctionData({ abi: multicall3Abi, data }).args as unknown as [{ target: Address; callData: Hex }[]]
+  const all = calls.map((c) => read(c.target, c.callData, has))
+  if (all.includes(null)) return null
+  const result = all.map((returnData) => ({ success: true, returnData: returnData! }))
+  return Response.json({ jsonrpc: '2.0', id: body.id, result: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result }) })
+}
+
+/** One read of it. Null: it is another one. */
+export function read(to: Address, data: Hex, has: Has): Hex | null {
+  const say = (v: boolean | bigint) => encodeAbiParameters([{ type: 'uint256' }], [BigInt(v)])
   try {
     if (!same(to, has.module)) {
       const { functionName, args } = decodeFunctionData({ abi: safeAbi, data })

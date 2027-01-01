@@ -184,7 +184,9 @@ test('a network that stays behind is asked about; no sends nothing', async ({ pa
   await toPasskey(page, 'behind')
   await page.getByTestId('recover-create').click()
   await page.getByTestId('recover-start').click()
-  await expect(page.getByTestId('recover-leave')).toContainText('Monad stays behind')
+  await expect(page.getByTestId('recover-leave')).toContainText('Ethereum and Monad stay behind')
+  // Another guardian there: money is spoken of whatever Mamoru read, and of no other one that reads as empty.
+  await expect(page.getByTestId('recover-leave')).toContainText('You may have money on Ethereum. This recovery does not reach it.')
   await expect(page.getByTestId('recover-leave').locator('h3')).toBeFocused()
   await page.getByTestId('recover-leave-stop').click()
   await expect(page.getByTestId('recover-error')).toHaveText('Nothing was sent.')

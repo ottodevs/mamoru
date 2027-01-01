@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, mayHoldMoney, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { knownOwners } from '../lib/recovery-owners.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
@@ -564,7 +564,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
               </p>
             ))
           )}
-          {leave.safes.some((s) => s.hasMoney) ? <p className="ink-sub">{copy.leaveMoney(listOf(leave.safes.filter((s) => s.hasMoney).map((s) => s.network)))}</p> : null}
+          {leave.safes.some(mayHoldMoney) ? <p className="ink-sub">{copy.leaveMoney(listOf(leave.safes.filter(mayHoldMoney).map((s) => s.network)))}</p> : null}
           <div className="ink-flow">
             <div className="ink-acts">
               <button

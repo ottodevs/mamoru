@@ -1,10 +1,10 @@
 // otto/mamoru#497, dev only: the recovery screens without a server, a chain or a passkey. `?recover=<case>`: the state the
 // attempt is in (`flow`: it starts and waits). The password "wrong" does not open the file, "other" is another account's
-// file (known only by the server), "behind" asks about a network that stays behind, "signer" and "refused" are of a passkey that cannot be used;
+// file (known only by the server), "behind" asks about two networks that stay behind, "signer" and "refused" are of a passkey that cannot be used;
 // the passkey prompt is closed the first time with `&nopasskey`. One network alone will have two signers with `&two`.
 import type { Address } from '@mamoru/domain'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
-import { stillOut, type RecoveryClient, type RecoveryProgress, type RecoveryTarget } from '../lib/recovery-flow.ts'
+import { stillOut, type LeftOutSafe, type RecoveryClient, type RecoveryProgress, type RecoveryTarget } from '../lib/recovery-flow.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 
 export const RECOVERY_CASES = ['flow', 'staging', 'unsettled', 'waiting', 'day9', 'home_ready', 'split', 'held', 'closed', 'bound', 'ended', 'taken', 'dropped', 'gone', 'unread'] as const
@@ -14,6 +14,11 @@ export type RecoveryCase = (typeof RECOVERY_CASES)[number]
 export const FIXTURE_PASSKEY = { credentialId: 'Zml4dHVyZS1uZXctcGFzc2tleQ', x: '0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296', y: '0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5' } as const
 const DAY = 86_400_000
 const DAYS = 14
+/** One with another guardian and nothing that Mamoru reads, and one that is empty. */
+const LEFT_OUT: LeftOutSafe[] = [
+  { chainId: 1, network: 'Ethereum', safe: FIXTURE_ADDRESS as Address, reason: 'other-guardians', hasMoney: false },
+  { chainId: 143, network: 'Monad', safe: FIXTURE_ADDRESS as Address, reason: 'no-passkey-signer', hasMoney: false },
+]
 const failed = (code: string, message = code) => Object.assign(new Error(message), { code })
 
 export function progressFixture(state: Exclude<RecoveryCase, 'gone' | 'unread'>, now = Date.now()): RecoveryProgress {
@@ -62,7 +67,7 @@ export function recoveryFixture(which: RecoveryCase, delay: <T>(v: T) => Promise
     },
     start: async ({ password, leaveOut }) => {
       await open(password)
-      if (password === 'behind' && !(await leaveOut([{ chainId: 143, network: 'Monad', safe: FIXTURE_ADDRESS as Address, reason: 'no-passkey-signer', hasMoney: true }]))) throw failed('RECOVERY_LEFT_OUT')
+      if (password === 'behind' && !(await leaveOut(LEFT_OUT))) throw failed('RECOVERY_LEFT_OUT')
       state = 'waiting'
       return { attempt: 'fixture', progress: progressFixture('waiting') }
     },

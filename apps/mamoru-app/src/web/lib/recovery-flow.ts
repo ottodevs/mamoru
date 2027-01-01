@@ -34,6 +34,8 @@ export type RecoveryProgress = {
 }
 
 export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean }
+/** The person is asked about one of these. Another guardian is somebody's own set-up, so it can hold what Mamoru does not read. */
+export const mayHoldMoney = (s: Pick<LeftOutSafe, 'reason' | 'hasMoney'>): boolean => s.hasMoney || s.reason === 'other-guardians'
 
 export type RecoveryStart = { attempt: string; progress: RecoveryProgress }
 
@@ -113,7 +115,8 @@ export const recoveryCopy = {
   leaveWhy: { 'no-file': 'Your recovery file was not added there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Your account has a recovery method there that Mamoru did not add.' } satisfies Record<LeftOutWhy, string>,
   /** More than one network, each for its own reason. */
   leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
-  leaveMoney: (names: string) => `You have money on ${names}. This recovery does not reach it.`,
+  /** Also for one whose balance nobody could read. */
+  leaveMoney: (names: string) => `You may have money on ${names}. This recovery does not reach it.`,
   leaveGo: (names: string) => `Go on without ${names}`,
   leaveStop: 'Stop here',
 
