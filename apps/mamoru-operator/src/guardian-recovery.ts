@@ -36,7 +36,7 @@ import {
 } from '@mamoru/account/guardian/recovery'
 import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import type { Closing } from './guardian.ts'
-import type { LeftOutWhy, RecoveryLeftOut, RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
+import { recoversAlone, type LeftOutWhy, type RecoveryLeftOut, type RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
 import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
@@ -748,7 +748,7 @@ export class GuardianRecoveryRelay {
 
   /** One approval by this file is enough for the module to take a request, and whoever else is a guardian is a Safe of the team. */
   private recovers(r: Extract<GuardianRead, { kind: 'safe' }>, guardian: Address): boolean {
-    return r.moduleEnabled && r.guardianThreshold === 1n && this.holds(r.guardians, guardian)
+    return recoversAlone([{ on: r.moduleEnabled, guardians: r.guardians, threshold: r.guardianThreshold }], guardian, (g) => !!teamSafeAt(this.deps.teamSafes, g))
   }
 
   /**
@@ -907,11 +907,6 @@ export class GuardianRecoveryRelay {
     if (r.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     if (typeof to === 'string' ? r.owners.some((o) => isAddressEqual(o, to)) : hasOwners(r, to)) refuse(409, 'RECOVERY_ALREADY_OWNER', 'this passkey already signs for this account')
     return r
-  }
-
-  /** The file is one of the guardians, and whoever else is there is a Safe of the team. */
-  private holds(guardians: readonly Address[], file: Address): boolean {
-    return guardians.some((g) => isAddressEqual(g, file)) && guardians.every((g) => isAddressEqual(g, file) || !!teamSafeAt(this.deps.teamSafes, g))
   }
 
   /**

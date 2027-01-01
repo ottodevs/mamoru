@@ -34,6 +34,20 @@ export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeft
 
 const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed', 'other-guardians', 'another-home', 'unread']
 
+/** What one recovery module says of a Safe, and whether it is on there. */
+export type ModuleOfSafe = { on: boolean; guardians: readonly Address[]; threshold: bigint }
+
+/**
+ * RC-22: whether the file recovers a Safe by itself. One recovery module is on, one approval is enough for it, and whoever else is a guardian is a
+ * Safe of the team. The operator names a Safe by this and the browser asks the network by this: by two rules, a reason that is so could be refused
+ * at each try, and the home with it.
+ */
+export function recoversAlone(modules: readonly ModuleOfSafe[], file: Address, isTeam: (guardian: Address) => boolean): boolean {
+  const [one, ...more] = modules.filter((m) => m.on)
+  const isFile = (g: Address) => isAddressEqual(g, file)
+  return !!one && !more.length && one.threshold === 1n && one.guardians.some(isFile) && one.guardians.every((g) => isFile(g) || isTeam(g))
+}
+
 /** One target as it travels. Null: not a recovery module of that network, not the wait that it has, or no nonce. */
 export function recoveryTargetAt(at: { chainId: SafeChainId; safe: Address }, x: Record<string, unknown> | null): RecoveryTarget | null {
   const module = addressOrNull(x?.module)
@@ -72,7 +86,7 @@ export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTarge
   for (const x of r.leftOut as (Record<string, unknown> | null)[]) {
     const at = place(x)
     if (!at || !REASONS.includes(x!.reason as LeftOutWhy) || typeof x!.hasMoney !== 'boolean') return null
-    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney, ...(x!.hasMoney && x!.moneyRead === true && { moneyRead: true as const }) })
+    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney, ...(x!.moneyRead === true && { moneyRead: true as const }) })
   }
   return { targets, leftOut }
 }

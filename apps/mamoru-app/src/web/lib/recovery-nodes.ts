@@ -7,7 +7,7 @@ import type { Address } from '@mamoru/domain'
 import type { SafeChainId } from '@mamoru/account/guardian/every-safe'
 import { recoveryModules, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH } from '@mamoru/account/passkey-owner'
-import type { RecoveryLeftOut, RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
+import { recoversAlone, type ModuleOfSafe, type RecoveryLeftOut, type RecoveryTarget } from '@mamoru/account/guardian/recovery-every'
 import { BUILT_TEAM_SAFES, type BuiltTeamSafe } from '@mamoru/account/team-safe/built'
 import { address, registryFor, safeAbi } from '@mamoru/registry'
 
@@ -98,17 +98,16 @@ async function notSo({ chainId, safe, reason }: Pick<RecoveryLeftOut, 'chainId' 
   if (reason === 'no-passkey-signer') return keccak256(await code(SIGNER_FACTORY)) === SIGNER_FACTORY_CODEHASH
   // No node knows whose a Safe is, now or later: the person is asked about it with that reason, as about any Safe that can hold money.
   if (reason === 'another-home') return false
-  const on = (await modulesOf(chainId, safe, node)).filter((m) => m.on)
-  const has = on.some((m) => m.guardians.some((g) => isAddressEqual(g, guardian)))
+  const modules = await modulesOf(chainId, safe, node)
+  const has = modules.some((m) => m.on && m.guardians.some((g) => isAddressEqual(g, guardian)))
   if (reason === 'no-file') return has
-  const known = (g: Address) => isAddressEqual(g, guardian) || team.some((t) => t.address === g.toLowerCase())
-  const alone = has && on.length === 1 && on[0]!.threshold === 1n && on[0]!.guardians.every(known)
+  const alone = recoversAlone(modules, guardian, (g) => team.some((t) => t.address === g.toLowerCase()))
   // Of one that Mamoru could not read, only that the file recovers it by itself after all.
   return reason === 'unread' ? alone : !has || alone
 }
 
 /** What each recovery module of that network says of the Safe, in one call, so of one block: with the modules of one and the guardians of the next, a change would be read as what never was. */
-async function modulesOf(chainId: SafeChainId, safe: Address, node: Node): Promise<{ on: boolean; guardians: readonly Address[]; threshold: bigint }[]> {
+async function modulesOf(chainId: SafeChainId, safe: Address, node: Node): Promise<ModuleOfSafe[]> {
   const modules = recoveryModules(registryFor(chainId)!).map((m) => m.address)
   const said = await node.multicall({
     ...oneCall(chainId),
