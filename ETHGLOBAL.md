@@ -1,3 +1,5 @@
+> Record of the ETHGlobal Mumbai submission, 7 Nov 2026, kept as it was. Mamoru stopped using Monad on 21 Nov 2026; the current state is in the [README](README.md).
+
 # ETHGlobal Mumbai 2026 · Continuity
 
 Mamoru is a non-custodial savings app: USDC in a Safe owned by your passkey, put to work by an engine that can only act inside on-chain rules you signed. It started at ETHGlobal Tokyo (25–27 Sep 2026) and has been live with real funds since.
@@ -13,7 +15,7 @@ Everything in [`ethglobal-mumbai-start...ethglobal-mumbai-submission`](https://g
 
 ## Before Mumbai
 
-Passkey-owned Safe accounts on Base and Monad, ERC-7579 session with an on-chain action policy (V4), engine with buckets, re-range and fee collection, CCTP between chains, Strategy Lab, fork scenario catalog. Per-account cap: 1,000 USDC. Harvest collected fees but left them unsold. No public numbers.
+Passkey-owned Safe accounts on Base and Monad, ERC-7579 session with an on-chain action policy (MamoruActionPolicyV3), engine with buckets, re-range and fee collection, CCTP between chains, Strategy Lab, fork scenario catalog. Per-account cap: 1,000 USDC. Harvest collected fees but left them unsold. No public numbers.
 
 ## During Mumbai
 

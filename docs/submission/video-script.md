@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../README.md) for what runs today.
+
 # Mamoru demo video: script and shot list
 
 Target length 3:20. ETHGlobal limits (see `requirements.md` §2.5): 2 to 4 minutes, .mp4 or .mov, at least 720p, a human voice, no music, no text-to-speech or AI voiceover, not recorded on a phone, never sped up. Cutting out waiting is allowed; speeding up is not. Record the screen at 1920x1080, browser zoom 110 to 125 percent so chips are readable.

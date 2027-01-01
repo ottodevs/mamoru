@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../README.md) for what runs today.
+
 # Skills for the spec pass
 
 Read the skill, then specify. Do not import a library into the spec just because a skill exists.

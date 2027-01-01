@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../README.md) for what runs today.
+
 # Whitechain · go-to-market plan
 
 Written during ETHGlobal Mumbai 2026 for the Whitechain prize. Whitechain asked us for a go-to-market strategy, not code. Mamoru does not create yield: it routes deposits to DEX and lending venues that already have liquidity, and Whitechain told us its relaunched chain does not have those venues live yet. So this document is the integration plan we will run with Whitechain once the first venue is up, and the evidence that we can ship it.

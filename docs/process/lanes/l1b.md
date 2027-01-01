@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../../README.md) for what runs today.
+
 LANE L1 — round 2. Branch lane/l1-engine-lab. Your T003 work is on main (rebased; plus 1fbba29 which adapts runner/engine-world.ts to the passkey now bound inside Safe.setup — L3 changed createProxyCall to take `webauthn`). Full catalog on main: 42/42 pass. First: git fetch && git reset --hard origin/main, then push with --force-with-lease once (only this first push), then normal pushes.
 Also note: the public repo must never mention any earlier project. Keep it that way.
 Goal (demo, local only; spec T013 says the verification plane is never published in a deployment): a "lab replay" of the real fork cycle rendered by the real SPA.
