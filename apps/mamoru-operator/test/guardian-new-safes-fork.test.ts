@@ -46,12 +46,11 @@ describe.skipIf(!RUN)('the account’s Safe on Ethereum with its home’s guardi
   let relayer: Address
 
   beforeAll(async () => {
-    if (!process.env.L1_RPC_URL) process.env.L1_RPC_URL = 'https://ethereum-rpc.publicnode.com'
-    proxy = startForkProxy('L1_RPC_URL')
+    proxy = startForkProxy('L1_RPC_URL', { chainId: 1 })
     const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
     const port = s.port as number
     s.stop(true)
-    const argv = ['--fork-url', proxy.url, '--chain-id', '1', '--host', '127.0.0.1', '--port', String(port), '--silent', '--no-request-size-limit']
+    const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', '1', '--host', '127.0.0.1', '--port', String(port), '--silent', '--no-request-size-limit']
     assertNoKeyInArgv(argv, ['L1_RPC_URL'])
     const bin = Bun.which('anvil')
     if (!bin) throw new Error('anvil is not on PATH')

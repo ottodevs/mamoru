@@ -4,7 +4,7 @@
 // registry (MAMORU_SOURCE_CHAIN_ID=143 on a lab chain id). Off Base it signs and sends nothing (CHAIN_READ_ONLY).
 //   bun apps/mamoru-operator/test/e2e-monad-fork.ts [prestate.json.gz]
 // With a prestate it runs offline on a plain anvil (bun run scenarios:monad replay's state); without, it forks Monad
-// at the block pinned in scenarios/monad/manifest.json through the public RPC (E2E_MONAD_RPC_URL overrides it; e2e-env.ts).
+// at the block pinned in scenarios/monad/manifest.json through E2E_MONAD_RPC_URL, which has to be asked for by name and has to be an archive node (e2e-env.ts).
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,10 +18,12 @@ import { loadMonadManifest, startFromState, startMonadFork, upstreamHost } from 
 import { buildPosition, fmt } from '../../../packages/scenarios/monad/scenario.ts'
 import { bootOperator } from '../src/boot.ts'
 import { signedCall } from './e2e-client.ts'
-import { e2eMonadEnv } from './e2e-env.ts'
+import { clearProductionEnv, e2eMonadEnv } from './e2e-env.ts'
 
-// otto/mamoru#450: never the live operator's Monad provider.
-e2eMonadEnv()
+// otto/mamoru#450: never the live operator's Monad provider. With a prestate (argv[2]) it runs offline on a plain anvil and asks for no
+// upstream; without one it asks for E2E_MONAD_RPC_URL by name (an archive node, no default).
+if (process.argv[2]) clearProductionEnv()
+else e2eMonadEnv()
 
 const t0 = Date.now()
 const log = (m: string) => console.log(`[e2e-monad +${((Date.now() - t0) / 1000).toFixed(0)}s] ${m}`)

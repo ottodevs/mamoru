@@ -9,7 +9,7 @@
 //
 // Not part of `bun test` by default (needs anvil and a Base RPC). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_BACKUP_OWNER_FORK=1 bun test packages/account/backup-owner/backup-owner.fork.test.ts
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), through the loopback fork proxy (never in argv). Nothing is
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), through the loopback fork proxy (never in argv). Nothing is
 // broadcast anywhere but the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createPublicClient, createWalletClient, getAddress, http, parseEventLogs, zeroAddress, type Hex, type PublicClient, type WalletClient } from 'viem'
@@ -59,12 +59,11 @@ describe.skipIf(!RUN)('backup owner on a Base fork (#493)', () => {
   const targets: SafeTarget[] = []
 
   beforeAll(async () => {
-    if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://mainnet.base.org'
-    proxy = startForkProxy('BASE_FORK_RPC_URL')
+    proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
     const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
     const port = s.port as number
     s.stop(true)
-    const argv = ['--fork-url', proxy.url, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--silent']
+    const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--silent']
     assertNoKeyInArgv(argv, ['BASE_FORK_RPC_URL'])
     const bin = Bun.which('anvil')
     if (!bin) throw new Error('anvil is not on PATH')

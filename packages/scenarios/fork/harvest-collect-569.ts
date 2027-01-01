@@ -17,7 +17,7 @@
 //
 // Not part of `bun test` (needs anvil and an archive RPC). Run:
 //   bun packages/scenarios/fork/harvest-collect-569.ts --case all
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), through the loopback fork proxy (never in argv).
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it), through the loopback fork proxy (never in argv).
 // Reads only; every write is to the local fork. Exit code 0 only when every case matches its expectation.
 import { spawn } from 'node:child_process'
 import { createPublicClient, createTestClient, createWalletClient, encodePacked, http, keccak256, maxUint128, numberToHex, pad, parseAbi, parseEventLogs, type Address, type Hex, type Log } from 'viem'
@@ -54,10 +54,9 @@ type Pair = [bigint, bigint]
 type Outcome = { name: string; ok: boolean; lines: string[] }
 
 function startAnvil(port: number): Promise<() => void> {
-  process.env.BASE_FORK_RPC_URL ??= 'https://mainnet.base.org'
-  const proxy = startForkProxy('BASE_FORK_RPC_URL')
+  const proxy = startForkProxy('BASE_FORK_RPC_URL', { chainId: 8453 })
   // A lab chain id, never 8453: nothing signed here can be replayed on Base.
-  const child = spawn('anvil', ['--fork-url', proxy.url, '--fork-block-number', BLOCK.toString(), '--port', String(port), '--host', '127.0.0.1', '--silent', '--chain-id', '84531337'], { stdio: 'ignore' })
+  const child = spawn('anvil', ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', BLOCK.toString(), '--port', String(port), '--host', '127.0.0.1', '--silent', '--chain-id', '84531337'], { stdio: 'ignore' })
   const stop = () => {
     child.kill('SIGTERM')
     proxy.stop()

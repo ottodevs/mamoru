@@ -1,7 +1,7 @@
 // Requests per review on real Base state: one observe() through Multicall3 and one with unbatched reads, at the
 // same block of an anvil fork, for an account that holds at least 3 Uniswap v3 positions.  The account: MAMORU_E2E_ACCOUNT or a pinned one. The two observations
 // must be equal; the request counts are printed. Never touches the live operator.
-// Upstream: E2E_RPC_URL, else a public Base RPC (e2e-env.ts); never the live operator's.
+// Upstream: E2E_RPC_URL, no default (e2e-env.ts); never the live operator's.
 import { mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,21 +11,21 @@ import { baseRegistry, address, nonfungiblePositionManagerAbi } from '@mamoru/re
 import { historyCursor, observe, type ObserveInput } from '@mamoru/rpc'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
-import { e2eBaseEnv, PUBLIC_BASE_LOGS } from './e2e-env.ts'
+import { e2eBaseEnv } from './e2e-env.ts'
 
-e2eBaseEnv({ publicUrl: PUBLIC_BASE_LOGS })
+e2eBaseEnv()
 /** Requests of one batched review, steady state (packages/rpc/test/observe-batch.test.ts). */
 const MAX_BATCHED = 12
 const HISTORY_BLOCKS = 1_500n
 const log = (m: string) => console.log(`[rpc-count] ${m}`)
 
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = probe.port as number
 probe.stop(true)
 // No --block-time: the head stays where it is, so both observations read the same block.
-const argv = ['--fork-url', proxy.url, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL', 'BASE_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-rpc-count-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

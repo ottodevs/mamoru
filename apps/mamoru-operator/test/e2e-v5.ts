@@ -8,7 +8,7 @@
 //   (POLICY_PAUSED) -> unpaused -> stop closes everything. Each owner transaction's receipt gas is reported.
 // The policies are deployed on the local anvil the way script/Deploy.s.sol and script/DeployV2.s.sol do it.
 //
-// RPC: E2E_RPC_URL (default https://mainnet.base.org, see e2e-env.ts; the public endpoint, never the operator's provider key),
+// RPC: E2E_RPC_URL (no default: unset stops and names it),
 // through the loopback proxy. Run: PATH="$HOME/.foundry/bin:$PATH" bun apps/mamoru-operator/test/e2e-v5.ts
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
@@ -46,17 +46,17 @@ const policyAbi = parseAbi(['function generationOf(address) view returns (uint64
 const BASE_TX_GAS_CAP = 16_777_216n
 
 // --- fork -----------------------------------------------------------------
-const proxy = startForkProxy('RPC_URL')
+const proxy = startForkProxy('RPC_URL', { chainId: 8453 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const portProbe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = portProbe.port as number
 portProbe.stop(true)
-// Pinned to the Lab manifest's block (E2E_FORK_BLOCK to change it): anvil keeps that block's state cached, so the
+// Pinned to the Lab manifest's block (E2E_FORK_BLOCK to change it): the fork proxy keeps what that block's reads answered on disk (proxy/fork-cache.ts; anvil's own cache is off), so the
 // deploy's ring raise does not read thousands of cold slots through the public RPC. Anvil's own upstream throttle
 // (forkUpstreamArgs; FORK_CUPS changes it) and a 120 s upstream timeout: the ring raise's gas
 // estimate reads hundreds of cold slots in one request.
 const forkBlock = process.env.E2E_FORK_BLOCK ?? '51811000'
-const argv = ['--fork-url', proxy.url, '--fork-block-number', forkBlock, ...forkUpstreamArgs(), '--timeout', '120000', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--fork-block-number', forkBlock, ...forkUpstreamArgs(), '--timeout', '120000', '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL', 'BASE_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-operator-e2e-v5-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

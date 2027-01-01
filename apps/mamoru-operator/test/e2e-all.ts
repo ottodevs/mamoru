@@ -1,5 +1,5 @@
 // Runs every e2e-*.ts one after the other, each under a timeout, and prints a PASS/FAIL table. Exit 1 when any fails.
-// Needs foundry on PATH. Forks read E2E_RPC_URL (Base) and E2E_L1_RPC_URL (Ethereum), public nodes when unset, never the
+// Needs foundry on PATH. Forks read E2E_RPC_URL (Base), E2E_L1_RPC_URL (Ethereum) and E2E_MONAD_RPC_URL, which have no default (unset, a script stops and names it), never the
 // live operator's providers: every script runs without its variables (otto/mamoru#450, e2e-env.ts). E2E_TIMEOUT_S: per
 // script (default 900; e2e-sets.ts raises it for a known slow one). E2E_JOBS: scripts run at once (default 1; the smoke
 // set defaults to 2). Each script picks free ports and its own forks, so they do not share state.
@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { clearProductionEnv, PUBLIC_UPSTREAM } from './e2e-env.ts'
+import { clearProductionEnv } from './e2e-env.ts'
 import { QUARANTINE, type SetName, scriptsOf, TIMEOUT_S } from './e2e-sets.ts'
 
 const root = join(import.meta.dir, '../../..')
@@ -18,7 +18,7 @@ mkdirSync(logDir, { recursive: true })
 // otto/mamoru#450: a shell that sourced the live operator's env passes none of it on.
 const scriptEnv = { ...process.env }
 clearProductionEnv(scriptEnv)
-console.log(`fork upstreams: Base ${process.env.E2E_RPC_URL ? 'E2E_RPC_URL' : PUBLIC_UPSTREAM.base}, Ethereum ${process.env.E2E_L1_RPC_URL ? 'E2E_L1_RPC_URL' : PUBLIC_UPSTREAM.l1}`)
+for (const v of ['E2E_RPC_URL', 'E2E_L1_RPC_URL']) if (!process.env[v]) console.log(`${v} is not set: the scripts that fork that chain stop and name it`)
 
 const NOT_SCRIPTS = new Set(['e2e-client.ts', 'e2e-all.ts', 'e2e-env.ts', 'e2e-sets.ts'])
 const args = process.argv.slice(2)
@@ -85,7 +85,7 @@ async function runOne(f: string): Promise<Row> {
   // One descriptor for both streams, new each run; each script leads its own process group (`detached`: setsid on Linux
   // and macOS, no external binary), so a timeout stops its anvil and proxies too, not only the bun process.
   const fd = openSync(log, 'w')
-  const proc = spawn('bun', [join('apps/mamoru-operator/test', f)], { cwd: root, stdio: ['ignore', fd, fd], env: scriptEnv, detached: true })
+  const proc = spawn('bun', [join('apps/mamoru-operator/test', f)], { cwd: root, stdio: ['ignore', fd, fd], env: { ...scriptEnv, FORK_CACHE_LABEL: process.env.FORK_CACHE_LABEL ?? name }, detached: true })
   if (proc.pid) running.add(proc.pid)
   const exited = new Promise<number | null>((resolve) => proc.on('exit', (c) => resolve(c)))
   const group = (sig: NodeJS.Signals) => {

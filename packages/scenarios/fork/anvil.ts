@@ -70,6 +70,7 @@ export function anvilArgv(opts: AnvilOptions, port: number): string[] {
     opts.forkUrl,
     '--fork-block-number',
     String(opts.forkBlock),
+    '--no-storage-caching', // anvil's own cache would keep what the fork proxy refused to, and a fixed block hits it every run
     '--chain-id',
     String(opts.chainId),
     '--host',

@@ -24,7 +24,8 @@ const check: Check = (ok, what) => {
 const m = await loadMonadManifest()
 
 if (command === 'pin') {
-  const url = process.env[MONAD_RPC_ENV] ?? 'https://rpc.monad.xyz'
+  const url = process.env[MONAD_RPC_ENV]
+  if (!url) throw new Error(`${MONAD_RPC_ENV} is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)`)
   const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: ['finalized', false] }) })
   const b = ((await res.json()) as { result: { number: Hex; hash: Hex; timestamp: Hex } }).result
   m.fork = { ...m.fork, block: Number(BigInt(b.number)), blockHash: b.hash, timestamp: Number(BigInt(b.timestamp)), pinnedAt: new Date().toISOString().slice(0, 10) }

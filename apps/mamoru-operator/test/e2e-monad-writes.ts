@@ -39,13 +39,13 @@ function check(ok: boolean, what: string): void {
 }
 
 e2eMonadEnv()
-const proxy = startForkProxy('MONAD_RPC_URL')
+const proxy = startForkProxy('MONAD_RPC_URL', { chainId: 143 })
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = probe.port as number
 probe.stop(true)
 // Chain id 143 kept on purpose: this is the mainnet configuration, which the lab chain ids never reach.
-const argv = ['--fork-url', proxy.url, ...(await settledForkArgs(proxy.url, '')), '--chain-id', '143', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, '--no-storage-caching', ...(await settledForkArgs(proxy.url, '')), '--chain-id', '143', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['MONAD_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-operator-e2e-monad-writes-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })

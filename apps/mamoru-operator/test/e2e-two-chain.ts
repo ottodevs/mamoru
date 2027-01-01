@@ -22,7 +22,7 @@
 //   nix shell nixpkgs#foundry --command bash -c 'export PATH=$HOME/.foundry/bin:$PATH;
 //     cd contracts/action-policy && ./install.sh && forge build --silent && cd ../.. &&
 //     bun apps/mamoru-operator/test/e2e-two-chain.ts'
-// Upstreams: E2E_RPC_URL (default https://mainnet.base.org, e2e-env.ts), E2E_MONAD_RPC_URL (default https://rpc.monad.xyz), public,
+// Upstreams: E2E_RPC_URL (no default: unset stops and names it), E2E_MONAD_RPC_URL (no default: unset stops and names it),
 // through loopback proxies. Nothing is broadcast anywhere but the two local anvils.
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
@@ -91,11 +91,11 @@ const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-two-chain-'))
 type Fork = { lab: Lab; proxy: ForkProxy; anvil: ReturnType<typeof Bun.spawn>; port: EnginePort; url: string }
 async function startFork(envVar: string, chainId: number, name: string): Promise<Fork> {
-  const proxy = startForkProxy(envVar)
+  const proxy = startForkProxy(envVar, { chainId })
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const p = probe.port as number
   probe.stop(true)
-  const argv = ['--fork-url', proxy.url, ...(await settledForkArgs(proxy.url, '')), '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', ...(await settledForkArgs(proxy.url, '')), '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
   assertNoKeyInArgv(argv, [envVar])
   const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, `anvil-${name}.log`)), stderr: Bun.file(join(dir, `anvil-${name}.log`)), env: sanitizedEnv() })
   const url = `http://127.0.0.1:${p}/`

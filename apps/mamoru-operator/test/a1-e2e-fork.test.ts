@@ -25,7 +25,7 @@
 // Not part of `bun test` by default (it needs anvil, forge and two archive RPCs). Run:
 //   nix shell nixpkgs#foundry --command bash -c 'cd contracts/action-policy && ./install.sh && forge build && cd ../.. &&
 //     MAMORU_A1_E2E=1 bun test apps/mamoru-operator/test/a1-e2e-fork.test.ts'
-// RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org) and MONAD_FORK_RPC_URL (default https://rpc.monad.xyz), through
+// RPC: BASE_FORK_RPC_URL (no default: unset stops and names it) and MONAD_FORK_RPC_URL (no default: unset stops and names it), through
 // the loopback fork proxy (never in argv); A1_E2E_BASE_BLOCK / A1_E2E_MONAD_BLOCK pin the fork blocks (default: latest, the
 // state T8 deploys on). The forks run with the real chain ids (V4 reads its table by block.chainid), as DeployV4Fork does.
 // Nothing is broadcast anywhere but the two local anvils.
@@ -152,12 +152,11 @@ async function freePort(): Promise<number> {
 }
 
 /** anvil forking `envVar`'s RPC through the loopback proxy, at the chain's real id (V4's table is keyed by block.chainid). */
-async function startFork(envVar: string, fallback: string, chainId: number, blockEnv: string, registry: Registry): Promise<Fork> {
-  if (!process.env[envVar]) process.env[envVar] = fallback
-  const proxy = startForkProxy(envVar)
+async function startFork(envVar: string, chainId: number, blockEnv: string, registry: Registry): Promise<Fork> {
+  const proxy = startForkProxy(envVar, { chainId })
   const port = await freePort()
   const block = process.env[blockEnv]
-  const argv = ['--fork-url', proxy.url, ...(block ? ['--fork-block-number', block] : []), '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit', '--silent']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', ...(block ? ['--fork-block-number', block] : []), '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit', '--silent']
   assertNoKeyInArgv(argv, [envVar])
   const bin = Bun.which('anvil')
   if (!bin) throw new Error('anvil is not on PATH (nix shell nixpkgs#foundry)')
@@ -455,9 +454,11 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
   }
 
   beforeAll(async () => {
+    // Both variables before either fork: one unset would leave the other's anvil running.
+    for (const v of ['BASE_FORK_RPC_URL', 'MONAD_FORK_RPC_URL']) if (!process.env[v]) throw new Error(`${v} is not set: name a node that is not one of the operators' (docs/process/rpc-providers.md)`)
     ;[base, monad] = await Promise.all([
-      startFork('BASE_FORK_RPC_URL', 'https://mainnet.base.org', 8453, 'A1_E2E_BASE_BLOCK', baseRegistry),
-      startFork('MONAD_FORK_RPC_URL', 'https://rpc.monad.xyz', 143, 'A1_E2E_MONAD_BLOCK', monadRegistry),
+      startFork('BASE_FORK_RPC_URL', 8453, 'A1_E2E_BASE_BLOCK', baseRegistry),
+      startFork('MONAD_FORK_RPC_URL', 143, 'A1_E2E_MONAD_BLOCK', monadRegistry),
     ])
     baseBundler = new LocalBundler(base.lab)
     monadBundler = new LocalBundler(monad.lab)

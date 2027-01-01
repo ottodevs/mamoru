@@ -28,7 +28,7 @@
 // Once these Safes have really been moved, the run still measures the same path: a Monad Safe without USDC gets 100 USDC
 // written into its balance on the fork (RETURN_HOME_FORK_DEAL=1 does it always), one without sessions burns with nothing
 // to revoke, and a Base Safe already on v8 is moved again from what it has enabled.
-// Upstreams: MONAD_RPC_URL (default https://rpc-mainnet.monadinfra.com), BASE_FORK_RPC_URL (default
+// Upstreams: MONAD_RPC_URL (no default: unset stops and names it), BASE_FORK_RPC_URL (default
 // https://base-rpc.publicnode.com). Each anvil and its loopback proxy take a free port the OS gives. Nothing is
 // broadcast anywhere but the local anvils.
 import { mkdtempSync } from 'node:fs'
@@ -79,18 +79,16 @@ function check(ok: boolean, step: string, detail = ''): void {
   if (!ok) fails.push(step)
 }
 
-if (!process.env.MONAD_RPC_URL) process.env.MONAD_RPC_URL = 'https://rpc-mainnet.monadinfra.com'
-if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://base-rpc.publicnode.com'
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-return-home-fork-'))
 
 type Fork = { lab: Lab; proxy: ForkProxy; anvil: ReturnType<typeof Bun.spawn> }
 async function startFork(envVar: string, chainId: number, name: string, reg: Registry): Promise<Fork> {
-  const proxy = startForkProxy(envVar)
+  const proxy = startForkProxy(envVar, { chainId })
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const p = probe.port as number
   probe.stop(true)
-  const argv = ['--fork-url', proxy.url, '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--no-request-size-limit', '--gas-limit', '60000000']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--no-request-size-limit', '--gas-limit', '60000000']
   assertNoKeyInArgv(argv, [envVar])
   let anvil: ReturnType<typeof Bun.spawn> | undefined
   try {

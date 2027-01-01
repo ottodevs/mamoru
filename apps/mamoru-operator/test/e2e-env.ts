@@ -5,11 +5,10 @@
 // through the production keyed provider: on 22 Nov two runs spent most of the month's last credits. Worse, the operator
 // an e2e boots read MAMORU_RPC_TRUSTED from that env, proved those providers on chain 8453 (the fork's id too) and spread
 // its reads between the fork and Base mainnet. An e2e now never reads either file: the fork's upstream is E2E_RPC_URL
-// (Base), E2E_L1_RPC_URL (Ethereum) or E2E_MONAD_RPC_URL when set, a public node otherwise, and every production-only variable is cleared
+// (Base), E2E_L1_RPC_URL (Ethereum) or E2E_MONAD_RPC_URL, and there is no default: an unset one stops the script and names it,
+// because a default would be a node the live operators use (otto/mamoru#650). Every production-only variable is cleared
 // before the operator boots.
 
-/** Public upstreams: slow and rate limited (FORK_CUPS throttles the fork), never anyone's quota. */
-export const PUBLIC_UPSTREAM = { base: 'https://mainnet.base.org', l1: 'https://ethereum-rpc.publicnode.com', monad: 'https://rpc.monad.xyz' } as const
 const UPSTREAM_VAR = { base: 'E2E_RPC_URL', l1: 'E2E_L1_RPC_URL', monad: 'E2E_MONAD_RPC_URL' } as const
 
 /** The live Base operator's policy contracts (public addresses), which the Base e2e runs used to inherit from its env. */
@@ -45,25 +44,23 @@ export function clearProductionEnv(env: Record<string, string | undefined> = pro
   for (const k of Object.keys(env)) if ((PRODUCTION_ONLY as readonly string[]).includes(k) || /^(ALCHEMY|QUICKNODE)_/.test(k)) delete env[k]
 }
 
-/** A public Base node for a script that reads eth_getLogs over more than the 200 blocks mainnet.base.org answers. It keeps
- * no archive: only for a fork at the head. */
-export const PUBLIC_BASE_LOGS = 'https://base-rpc.publicnode.com'
-
-/** The upstream an e2e fork of `chain` reads: E2E_RPC_URL / E2E_L1_RPC_URL, else the public node (`publicUrl` for another one). Logs which, never the URL of a set one. */
-export function e2eUpstream(chain: keyof typeof PUBLIC_UPSTREAM, publicUrl: string = PUBLIC_UPSTREAM[chain]): string {
+/** The upstream an e2e fork of `chain` reads: E2E_RPC_URL / E2E_L1_RPC_URL / E2E_MONAD_RPC_URL. Unset stops with the name of the variable:
+ * there is no default, and it must not be a node the operators use (docs/process/rpc-providers.md). Logs which variable, never its URL. */
+export function e2eUpstream(chain: keyof typeof UPSTREAM_VAR): string {
   const name = UPSTREAM_VAR[chain]
   const set = process.env[name]?.trim()
-  console.log(`[e2e] ${chain} fork upstream: ${set ? `${name}` : `public ${publicUrl} (set ${name} for another)`}`)
-  return set || publicUrl
+  if (!set) throw new Error(`${name} is not set: name the node the ${chain} fork reads, one that is not any of the operators' (docs/process/rpc-providers.md)`)
+  console.log(`[e2e] ${chain} fork upstream: ${name}`)
+  return set
 }
 
 /**
  * A Base e2e's environment: production variables cleared, `RPC_URL` (what startForkProxy reads) set to the e2e
- * upstream (`publicUrl` in place of the default public node), and with `livePolicy` the live policy contracts where the
+ * upstream, and with `livePolicy` the live policy contracts where the
  * script has not set its own.
  */
-export function e2eBaseEnv(opts: { livePolicy?: boolean; publicUrl?: string } = {}): string {
-  const upstream = e2eUpstream('base', opts.publicUrl)
+export function e2eBaseEnv(opts: { livePolicy?: boolean } = {}): string {
+  const upstream = e2eUpstream('base')
   clearProductionEnv()
   process.env.RPC_URL = upstream
   if (opts.livePolicy) for (const [k, v] of Object.entries(LIVE_BASE_POLICY)) process.env[k] ??= v

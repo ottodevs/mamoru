@@ -46,12 +46,11 @@ describe.skipIf(!RUN)('remote guardian steps on a Monad fork (#508)', () => {
     signSafeTxWithPasskey(key, r.address, 143, { to: v.tx!.to, value: 0n, data: v.tx!.data, operation: v.tx!.operation, nonce: BigInt(v.tx!.nonce) })
 
   beforeAll(async () => {
-    if (!process.env.MONAD_RPC_URL) process.env.MONAD_RPC_URL = 'https://rpc.monad.xyz'
-    proxy = startForkProxy('MONAD_RPC_URL')
+    proxy = startForkProxy('MONAD_RPC_URL', { chainId: 143 })
     const s = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
     const port = s.port as number
     s.stop(true)
-    const argv = ['--fork-url', proxy.url, '--chain-id', '143', '--host', '127.0.0.1', '--port', String(port), '--silent', '--no-request-size-limit']
+    const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--chain-id', '143', '--host', '127.0.0.1', '--port', String(port), '--silent', '--no-request-size-limit']
     assertNoKeyInArgv(argv, ['MONAD_RPC_URL'])
     const bin = Bun.which('anvil')
     if (!bin) throw new Error('anvil is not on PATH')

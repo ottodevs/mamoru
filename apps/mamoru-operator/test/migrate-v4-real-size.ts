@@ -14,8 +14,7 @@
 //
 // Run (needs foundry artifacts: `cd contracts/action-policy && ./install.sh && forge build --silent`):
 //   PATH=$HOME/.foundry/bin:$PATH bun apps/mamoru-operator/test/migrate-v4-real-size.ts
-// Upstreams: BASE_FORK_RPC_URL (default https://base-rpc.publicnode.com: mainnet.base.org answers eth_getLogs too slowly for the
-// inventory scan), MONAD_RPC_URL (default https://rpc.monad.xyz). Nothing is broadcast anywhere but the local anvils.
+// Upstreams: BASE_FORK_RPC_URL (no default: unset stops and names it), MONAD_RPC_URL (no default: unset stops and names it). Nothing is broadcast anywhere but the local anvils.
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,17 +54,15 @@ function check(ok: boolean, step: string, detail = ''): void {
   if (!ok) fails.push(step)
 }
 
-if (!process.env.BASE_FORK_RPC_URL) process.env.BASE_FORK_RPC_URL = 'https://base-rpc.publicnode.com'
-if (!process.env.MONAD_RPC_URL) process.env.MONAD_RPC_URL = 'https://rpc.monad.xyz'
 const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-migrate-real-size-'))
 type Fork = { lab: Lab; proxy: ForkProxy; anvil: ReturnType<typeof Bun.spawn> }
 async function startFork(envVar: string, chainId: number, name: string, reg: Registry): Promise<Fork> {
-  const proxy = startForkProxy(envVar)
+  const proxy = startForkProxy(envVar, { chainId })
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
   const p = probe.port as number
   probe.stop(true)
-  const argv = ['--fork-url', proxy.url, '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--no-request-size-limit', '--gas-limit', '60000000']
+  const argv = ['--fork-url', proxy.url, '--no-storage-caching', '--no-rate-limit', '--timeout', '120000', '--fork-retry-backoff', '2000', '--retries', '10', '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(p), '--no-request-size-limit', '--gas-limit', '60000000']
   assertNoKeyInArgv(argv, [envVar])
   const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, `anvil-${name}.log`)), stderr: Bun.file(join(dir, `anvil-${name}.log`)), env: sanitizedEnv() })
   const lab = new Lab(`http://127.0.0.1:${p}/`, chainId, reg)
