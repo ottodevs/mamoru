@@ -32,6 +32,8 @@ describe('the strategy that is being sent', () => {
     const gone = at(s, { readAt: 50 })
     expect(gone).toMatchObject({ strategy: 'mix' })
     expect(at(gone, { readAt: 50 })).toBe(gone)
+    // A prompt that is open for another one has sent nothing, and changes nothing here.
+    expect(at(gone, { sends: [record('asked', 2_000)], readAt: 50 })).toBe(gone)
     expect(at(gone, { readAt: 51 })).toBeNull()
   })
 })
