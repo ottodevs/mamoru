@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
+import type { LeftOutWhy } from '@mamoru/account/guardian/recovery-every'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, mayHoldMoney, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf, whyBehind } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, mayHoldMoney, moneyBehind, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf, whyBehind } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -239,6 +240,20 @@ describe('the wait', () => {
     // Each true of all that it stands for: a file that is on a module that is off, and one that another guardian keeps behind, whoever has to ask.
     expect((['no-file', 'other-guardians', 'unread'] as const).map((reason) => whyBehind({ reason }))).toEqual(['Your recovery file is not active there.', 'Recovery was changed there outside Mamoru.', 'It could not be checked just now.'])
     expect(recoveryProblem(coded('RECOVERY_OTHER_GUARDIANS'), false).text).toBe('The recovery of this account was changed outside Mamoru, so it cannot be started here. Nothing was sent. Contact support.')
+  })
+  test('the money on what stays behind: known where it was read, and "may" where it was not, or where the account is set up and reads as empty', () => {
+    const at = (network: string, reason: LeftOutWhy, hasMoney: boolean, unread = false) => ({ chainId: 1, network, safe: SAFE, reason, hasMoney, ...(unread && { moneyUnread: true as const }) })
+    // Nobody checked that one, and Mamoru read nothing there.
+    expect(moneyBehind([{ ...at('Nowhere', 'not-deployed', false), unread: true }])).toBe('You may have money on Nowhere. This recovery does not reach it.')
+    const [known, unread, empty, none] = [at('Monad', 'no-file', true), at('Ethereum', 'not-deployed', true, true), at('Base', 'no-file', false), at('Nowhere', 'not-deployed', false)]
+    expect([[known], [unread], [empty], [none], [], [known, unread, empty, none]].map(moneyBehind)).toEqual([
+      'You have money on Monad. This recovery does not reach it.',
+      'You may have money on Ethereum. This recovery does not reach it.',
+      'You may have money on Base. This recovery does not reach it.',
+      null,
+      null,
+      'You have money on Monad, and you may have some on Ethereum and Base. This recovery does not reach it.',
+    ])
   })
 
   test('the networks in a sentence', () => {

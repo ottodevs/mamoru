@@ -301,7 +301,7 @@ export class RecoveryAttempts {
     const all = [home, ...rest.map(may)]
     return {
       targets: all.flatMap((s) => (s.kind === 'target' ? [{ chainId: s.chainId, safe: s.safe, module: s.module, waitSeconds: s.waitSeconds, recoveryNonce: s.recoveryNonce }] : [])),
-      leftOut: all.flatMap((s) => (s.kind === 'left-out' ? [{ chainId: s.chainId, safe: s.safe, reason: s.reason, hasMoney: s.hasMoney }] : [])),
+      leftOut: all.flatMap((s) => (s.kind === 'left-out' ? [{ chainId: s.chainId, safe: s.safe, reason: s.reason, hasMoney: s.hasMoney, ...(s.moneyUnread && { moneyUnread: true as const }) }] : [])),
     }
   }
 

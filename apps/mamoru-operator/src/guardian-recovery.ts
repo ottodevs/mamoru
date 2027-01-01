@@ -619,7 +619,7 @@ export class GuardianRecoveryRelay {
     try {
       const [r, factory] = await Promise.all([this.read(safe), this.factoryHere()])
       if (r.kind === 'unread') throw new Error(r.error)
-      const out = async (reason: LeftOutWhy): Promise<SafeForRecovery> => ({ kind: 'left-out', ...at, reason, hasMoney: home || (await this.hasMoney(safe)) })
+      const out = async (reason: LeftOutWhy): Promise<SafeForRecovery> => ({ kind: 'left-out', ...at, reason, ...(home ? { hasMoney: true } : await this.money(safe)) })
       if (r.kind === 'none') return await out('not-deployed')
       if (!factory) return await out('no-passkey-signer')
       // Two of them on is nothing Mamoru did, and the file can be a guardian on either.
@@ -645,16 +645,13 @@ export class GuardianRecoveryRelay {
     }
   }
 
-  /** The Safe holds the network's own coin, a token, a vault's share or a position that Mamoru knows; also when that could not be read. */
-  private async hasMoney(safe: Address): Promise<boolean> {
+  /** Whether the Safe holds the network's own coin, a token, a vault's share or a position that Mamoru knows. One that is not read may, when no other says so. */
+  private async money(safe: Address): Promise<Pick<RecoveryLeftOut, 'hasMoney' | 'moneyUnread'>> {
     const { client, registry } = this.deps
     const holds = registry.entries.filter((e) => e.kind === 'token' || e.kind === 'vault' || e.name === 'NonfungiblePositionManager')
-    try {
-      const all = await Promise.all([client.getBalance({ address: safe }), ...holds.map((e) => client.readContract({ address: e.address, abi: erc20Abi, functionName: 'balanceOf', args: [safe] }))])
-      return all.some((n) => n > 0n)
-    } catch {
-      return true
-    }
+    const all = await Promise.allSettled([client.getBalance({ address: safe }), ...holds.map((e) => client.readContract({ address: e.address, abi: erc20Abi, functionName: 'balanceOf', args: [safe] }))])
+    if (all.some((r) => r.status === 'fulfilled' && r.value > 0n)) return { hasMoney: true }
+    return all.some((r) => r.status === 'rejected') ? { hasMoney: true, moneyUnread: true } : { hasMoney: false }
   }
 
   /**

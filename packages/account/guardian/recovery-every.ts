@@ -27,8 +27,8 @@ export const RECOVERS_EVERY_SAFE = false
 export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians' | 'unread'
 /** A Safe the file recovers, with what its request is signed for: the module it has on, its wait and its nonce now. */
 export type RecoveryTarget = { chainId: SafeChainId; safe: Address; module: Address; waitSeconds: number; recoveryNonce: string }
-/** `hasMoney`: it holds some, or nobody could say that it does not. */
-export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: LeftOutWhy; hasMoney: boolean }
+/** `hasMoney`: it holds some, or nobody could say that it does not, and then `moneyUnread` is there. */
+export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: LeftOutWhy; hasMoney: boolean; moneyUnread?: true }
 /** The home first in `targets`: it is always one of them. */
 export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeftOut[] }
 
@@ -72,7 +72,7 @@ export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTarge
   for (const x of r.leftOut as (Record<string, unknown> | null)[]) {
     const at = place(x)
     if (!at || !REASONS.includes(x!.reason as LeftOutWhy) || typeof x!.hasMoney !== 'boolean') return null
-    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney })
+    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney, ...(x!.hasMoney && x!.moneyUnread === true && { moneyUnread: true as const }) })
   }
   return { targets, leftOut }
 }

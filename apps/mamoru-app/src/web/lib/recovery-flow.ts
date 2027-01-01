@@ -33,11 +33,17 @@ export type RecoveryProgress = {
   leftOut: { chainId: number; network: string; safe: Address }[]
 }
 
-export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean; /** Its network did not say whether the reason is so. */ unread?: true }
+export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean; /** Its network did not say whether the reason is so. */ unread?: true; /** It may have money: Mamoru could not read it. */ moneyUnread?: true }
 /** The person is asked about one of these. What was set up can hold something that Mamoru does not read; where nothing was, only what it did read counts, unless nobody could check that. */
 export const mayHoldMoney = (s: Pick<LeftOutSafe, 'reason' | 'hasMoney' | 'unread'>): boolean => s.hasMoney || s.reason !== 'not-deployed' || !!s.unread
 /** Why one stays behind, in the question about it. */
 export const whyBehind = (s: Pick<LeftOutSafe, 'reason' | 'unread'>): string => (s.unread ? recoveryCopy.leaveUnread : recoveryCopy.leaveWhy[s.reason])
+/** What the question says of the money on those that stay behind. Null: there is none to speak of. */
+export function moneyBehind(safes: readonly LeftOutSafe[]): string | null {
+  const known = safes.filter((s) => s.hasMoney && !s.moneyUnread)
+  const may = safes.filter((s) => mayHoldMoney(s) && !known.includes(s))
+  return known.length + may.length ? recoveryCopy.leaveMoney(listOf(known.map((s) => s.network)), listOf(may.map((s) => s.network))) : null
+}
 
 export type RecoveryStart = { attempt: string; progress: RecoveryProgress }
 
@@ -120,8 +126,8 @@ export const recoveryCopy = {
   leaveUnread: COULD_NOT_CHECK,
   /** More than one network, each for its own reason. */
   leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
-  /** Also for one whose balance nobody could read, or that reads as empty. */
-  leaveMoney: (names: string) => `You may have money on ${names}. This recovery does not reach it.`,
+  /** `known`: where Mamoru read some. `may`: where nobody could read it, or it reads as empty and can hold what Mamoru does not read. */
+  leaveMoney: (known: string, may: string) => `${known ? `You have money on ${known}${may ? `, and you may have some on ${may}` : ''}` : `You may have money on ${may}`}. This recovery does not reach it.`,
   leaveGo: (names: string) => `Go on without ${names}`,
   leaveStop: 'Stop here',
 

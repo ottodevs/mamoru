@@ -24,7 +24,7 @@ function saysWhatItIs(x: unknown): x is SafeForRecovery {
   const s = (x ?? {}) as Record<string, unknown>
   if (typeof s.chainId !== 'number' || !isSafe(s.safe)) return false
   if (s.kind === 'target') return isSafe(s.module) && isWait(s.waitSeconds) && isWhole(s.recoveryNonce)
-  if (s.kind === 'left-out') return isOne(LEFT_OUT, s.reason) && typeof s.hasMoney === 'boolean'
+  if (s.kind === 'left-out') return isOne(LEFT_OUT, s.reason) && typeof s.hasMoney === 'boolean' && (s.moneyUnread === undefined || (s.moneyUnread === true && s.hasMoney))
   return s.kind === 'unread' || (s.kind === 'refused' && isOne(REFUSED, s.why))
 }
 
