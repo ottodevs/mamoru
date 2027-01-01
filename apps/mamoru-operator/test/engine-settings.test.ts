@@ -223,6 +223,21 @@ describe('how recent the settings are (otto/mamoru#615)', () => {
   })
 })
 
+describe('whether the flags are known at all (otto/mamoru#553)', () => {
+  test('not before a pull was ever accepted, whatever the local file says; from then on also in a new process with the Worker down', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'settings-'))
+    const down = worker(() => ({}), { status: 503 }).fetch
+    const none = source(down, dir)
+    await none.pull()
+    expect(none.known()).toBe(false)
+    const s = source(worker(() => ({ versions: [], betaAccounts: [], scopedFlags: { automatic_stop: ['K'] }, servedAt: '2026-10-16T12:00:00.000Z' })).fetch, dir)
+    await s.pull()
+    expect([s.known(), s.scopedFlags().automatic_stop]).toEqual([true, ['k']])
+    const again = source(down, dir)
+    expect([again.known(), again.scopedFlags().automatic_stop]).toEqual([true, ['k']])
+  })
+})
+
 describe('operator ops flags (otto/mamoru#129): checkPayload parses `flags`, EngineSettingsSource carries it', () => {
   test('absent flags: every flag reads as off, the pull is not refused', () => {
     const p = checkPayload({ versions: [v(1, 'prod')], betaAccounts: [], servedAt: '2026-10-16T12:00:00.000Z' }, null)

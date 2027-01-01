@@ -1,3 +1,4 @@
+import type { StopTrack } from './stop.ts'
 import type { Hex, ReasonCode } from '@mamoru/domain'
 import type { GateStep, Proposal } from '@mamoru/decide'
 import type { RegistryName } from '@mamoru/registry'
@@ -55,6 +56,11 @@ export type SimConfig = {
   capUsdc?: bigint
   /** Later deposits of the savings asset: `at` is a sample index, the amount lands before that sample's review. */
   topUps?: { at: number; amount: bigint }[]
+  /**
+   * otto/mamoru#553: at sample `at`, before its review, the owner takes `shareBps` of everything, each balance and
+   * position alike. `returnBps` counts what was taken as kept; the drawdowns are of the account as it stands, a withdrawal included. Absent: none, and the result hash is the one of before.
+   */
+  withdrawals?: { at: number; shareBps: number }[]
   /**
    * Lab (otto/mamoru#178): the harvest arm. `live` only measures what `decide` does; `savings` (A·k) and `compound` (B)
    * turn the engine's own harvest off and harvest by their rule (`harvest.ts`). Absent: nothing is measured and the
@@ -171,6 +177,8 @@ export type RunResult = {
   capacity: { depthWaits: number; idleBps: number }
   /** Lab (#178): what the harvest arm did, when the run had one. */
   harvest?: HarvestReport
+  /** otto/mamoru#553: what the automatic stop read and did, under a policy with one. */
+  stop?: StopTrack
   /** Hash of the integer facts above. Same dataset, policy and simulator version give the same hash on any machine. */
   resultHash: Hex
 }

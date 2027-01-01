@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { accountFlagsFor, depositFirstFor, guardianRecoveryOffered, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
-import { allFlagsOff } from '@mamoru/policy'
+import { allFlagsOff, NAMED_ACCOUNT_FLAGS } from '@mamoru/policy'
 import { memoryD1 } from './d1.ts'
 
 const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db, account.env === 'beta' ? 'beta' : 'prod'))?.(account) ?? false
@@ -84,23 +84,23 @@ describe('scoped flags (otto/mamoru#217, migrations/d1/0021_ops_flag_accounts.sq
     expect(await readOpsFlagState(db)).toMatchObject({ flags: { multichain_v6: false, vaults_v7: false, stables_lp_exit: false, yield_fee: false }, scopedFlags: { multichain_v6: [] } })
   })
 
-  test('team_safe_trial covers the accounts its newest change names, and a change that names none is off (otto/mamoru#615)', async () => {
+  test.each([...NAMED_ACCOUNT_FLAGS])('%s covers the accounts its newest change names, and a change that names none is off (otto/mamoru#615, #553)', async (flag) => {
     const db = memoryD1()
     const [mine, safe] = [{ accountKey: 'Acct_X', address: '0xAbC0000000000000000000000000000000000001', env: 'beta' }, '0xabc0000000000000000000000000000000000001']
-    const on = async () => (await accountFlagsFor(db, ['team_safe_trial'], mine)).team_safe_trial
+    const on = async () => (await accountFlagsFor(db, [flag], mine))[flag]
     expect(await on()).toBe(false)
     for (const [accounts, list] of [[null, null], ['acct_x', ['acct_x']], [null, null], ['*', null], [safe, [safe]], ['beta', null], ['prod', null], ['', null], ['[oops', null], ['beta, Acct_X, *', ['acct_x']], ['acct_y', ['acct_y']]] as const) {
-      row(db, 'team_safe_trial', 1, accounts)
+      row(db, flag, 1, accounts)
       const s = await readOpsFlagState(db)
       // What the operators are sent says the same: never everyone, and no entry when it is off.
-      expect([accounts, s.flags.team_safe_trial, s.scopedFlags]).toEqual([accounts, false, list ? { team_safe_trial: [...list] } : {}])
+      expect([accounts, s.flags[flag], s.scopedFlags]).toEqual([accounts, false, list ? { [flag]: [...list] } : {}])
       expect([accounts, await on()]).toEqual([accounts, !!list && list[0] !== 'acct_y'])
     }
-    row(db, 'team_safe_trial', 1, 'acct_x')
-    row(db, 'team_safe_trial', 0, 'acct_x')
+    row(db, flag, 1, 'acct_x')
+    row(db, flag, 0, 'acct_x')
     expect(await on()).toBe(false)
     db.raw.exec('ALTER TABLE ops_flag_changes DROP COLUMN accounts')
-    insert(db, 'team_safe_trial', 1)
+    insert(db, flag, 1)
     expect([await on(), (await readOpsFlagState(db)).scopedFlags]).toEqual([false, {}])
   })
 

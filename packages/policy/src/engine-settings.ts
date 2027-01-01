@@ -2,7 +2,9 @@ import { isChainId } from '@mamoru/domain'
 import { oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { FALL_FREEZE_DEFAULTS } from './policies.ts'
 import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
-import type { LazyRerange, PolicyVersion } from './types.ts'
+import { canonical } from './canonical.ts'
+import { STOP_BOUNDS, stopChanges, stopErrors, stopRuleOf } from './stop.ts'
+import type { LazyRerange, PolicyVersion, Stop } from './types.ts'
 
 /**
  * Spec 006 (otto/mamoru#147): the engine knobs that used to live in the operator's env, as one versioned object.
@@ -67,6 +69,13 @@ export type EngineSettings = {
    * its weight; `chainExit` is what exits Monad. Absent = 10000, so older versions keep their hash.
    */
   exposure?: { volatileBps: number }
+  /**
+   * otto/mamoru#553 (spec 023 SP-02): the automatic stop of the accounts whose strategy admits one (`STRATEGY_STOP`, which
+   * decides: this never gives one to a strategy that refuses it). The volatile buckets hold at most `multiplier` times what
+   * the account has over `floorBps` of its high; `reentry` says how it gets back in. `null`: none, also where the strategy
+   * has its own. Absent = what the strategy says, none for any today, so older versions keep their hash.
+   */
+  stop?: Stop | null
 }
 
 /** otto/mamoru#415: one chain's pause of new money into its volatile buckets. */
@@ -128,6 +137,7 @@ export const ENGINE_SETTINGS_BOUNDS = {
   pauseChains: { min: 1, max: 4 },
   // otto/mamoru#552: a share of the signed volatile weight, never more than it.
   volatileBps: { min: 0, max: 10_000 },
+  ...STOP_BOUNDS,
 } as const
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -197,7 +207,7 @@ export function validateEngineSettings(s: unknown): string[] {
   const errors: string[] = []
   if (!s || typeof s !== 'object' || Array.isArray(s)) return ['settings must be an object']
   const o = s as Record<string, unknown>
-  for (const k of Object.keys(o)) if (!['depth', 'capUsdc', 'guard', 'rerange', 'bridgeOut', 'minEntry', 'bridge', 'entryPause', 'chainExit', 'exposure'].includes(k)) errors.push(`unknown setting ${k}`)
+  for (const k of Object.keys(o)) if (!['depth', 'capUsdc', 'guard', 'rerange', 'bridgeOut', 'minEntry', 'bridge', 'entryPause', 'chainExit', 'exposure', 'stop'].includes(k)) errors.push(`unknown setting ${k}`)
   if (o.bridgeOut !== undefined) {
     const b = o.bridgeOut as Record<string, unknown> | null
     if (!b || typeof b !== 'object' || Array.isArray(b) || Object.keys(b).some((k) => k !== 'enabled') || typeof b.enabled !== 'boolean') errors.push('bridgeOut must be { enabled: true | false }')
@@ -251,6 +261,7 @@ export function validateEngineSettings(s: unknown): string[] {
     if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).some((k) => k !== 'volatileBps')) errors.push('exposure must be { volatileBps }')
     else inRange(errors, 'exposure.volatileBps', x.volatileBps, B.volatileBps)
   }
+  if (o.stop !== undefined && o.stop !== null) errors.push(...stopErrors(o.stop))
   if (o.minEntry !== undefined) {
     const m = o.minEntry as Record<string, unknown> | null
     if (!m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).some((k) => k !== 'gasMultiple')) errors.push('minEntry must be { gasMultiple }')
@@ -382,6 +393,7 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   if (xt < xf) out.push(xt === 0 ? 'on every policy with a Stable bucket (the Base accounts) every pool position outside the Stable bucket is closed, its other token sold for USDC, and no new money goes into those pools; a pool the Stable bucket itself holds (USDC/USDT, where the policy puts one there) is not closed and takes the freed weight' : `on every policy with a Stable bucket (the Base accounts) the targets of the pool buckets outside the Stable bucket are cut to ${xt / 100}% of their weight; a bucket is reduced and its token sold for USDC only once it is more than 5 points over its new target (or its new weight is 0), so a small cut may sell nothing now and only makes later entries smaller`)
   if (xt > xf) out.push(`on every policy with a Stable bucket (the Base accounts) the volatile buckets go back to ${xt / 100}% of their weight: USDC buys the volatile tokens at the current price`)
   if (xt !== xf) out.push(exposureNotCoveredLine())
+  out.push(...stopChanges(from.stop, to.stop))
   if (!from.bridgeOut?.enabled && to.bridgeOut?.enabled) out.push('owners can move USDC from Ethereum to Base, and the relayer pays the Ethereum gas')
   if (from.depth && to.depth) {
     if (to.depth.impactBps > from.depth.impactBps) out.push('entries may move the pool price more')
@@ -415,9 +427,7 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
 
 /** Canonical JSON (sorted keys): the same settings always hash the same, on /ops and in the operator. */
 export function canonicalSettingsJson(s: EngineSettings): string {
-  const sort = (v: unknown): unknown =>
-    v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])])) : v
-  return JSON.stringify(sort(s))
+  return canonical(s)
 }
 
 /** Base units of USDC (6 decimals) for the cap, or null for the code default. */
@@ -431,7 +441,7 @@ export function capBaseUnits(s: EngineSettings): bigint | null {
  * `range.lazy`. A new object: the PolicyVersion that grants and `policyHash` are built from is never touched, and
  * `session` and `buckets` stay the same references (`Engine.retune` checks them).
  */
-export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyVersion {
+export function withEngineSettings(p: PolicyVersion, s: EngineSettings, { stopNamed = false }: { stopNamed?: boolean } = {}): PolicyVersion {
   let out = p
   // Off means off, even if a base policy ever carried its own depth, guards or lazy re-range.
   if (!s.depth && out.depth) out = { ...out, depth: undefined }
@@ -475,6 +485,11 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
   const exposure = volatileExposureOf(s)
   if (exposure < 10_000) out = { ...out, volatileExposureBps: exposure }
   else if (out.volatileExposureBps !== undefined) out = { ...out, volatileExposureBps: undefined }
+  // otto/mamoru#553: `stopRuleOf` decides, by what the strategy says first; a damaged one is none, and so is one of an account
+  // the caller does not say is named. No stop leaves no field, as above.
+  const { stop } = stopRuleOf(p, s.stop, stopNamed)
+  if (stop) out = { ...out, stop }
+  else if (out.stop) out = { ...out, stop: undefined }
   if (s.guard.enabled) {
     const ids = new Set(p.buckets.map((b) => b.id))
     const byBucket: NonNullable<PolicyVersion['guards']>['byBucket'] = {}

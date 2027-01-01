@@ -526,6 +526,11 @@ export class EngineSettingsSource {
     return !!this.lastPullAt && this.now() - Date.parse(this.lastPullAt) < SETTINGS_STALE_MS
   }
 
+  /** otto/mamoru#553: some pull was accepted, by this process or by the one that wrote the file: what the flags do not say is off. */
+  known(): boolean {
+    return this.payload !== null
+  }
+
   forAccount(accountKey: string): ResolvedSettings {
     if (this.local) return { settings: this.local, versionId: null, source: 'local', override: [], accountCapUsdc: null }
     const r = resolveFor(this.payload, accountKey)

@@ -104,6 +104,13 @@ export type Observation = {
    */
   hold?: { left: { window: bigint; total: bigint }; due?: bigint | null; coming?: bigint; reserve?: boolean; wait?: ReasonCode }
   /**
+   * otto/mamoru#553 (spec 023 SP-05): under a policy with `stop`, the part of the volatile weight in force (bps), and whether
+   * the pools are being sold down to it (`stopStep`). Absent there: not known, and only the way out may be proposed (`stopUnread`).
+   * `only`: this read is not enough for more than that sale, if there is one: the account holds more than is known to be its
+   * own, what came in was not read, or the last read said to sell and this one does not.
+   */
+  stop?: { shareBps: number; selling?: true; only?: true }
+  /**
    * otto/mamoru#107 (spec 012 HRV-R7): MamoruActionPolicyV4's spending room on this chain (min of `budgetLeft`'s windows,
    * less a margin), raw savings units; 0 when the read failed. `vaultRoom`: what the vault buckets may still take under
    * the policy's vault ratio of C. Absent: not V4 (no read; the chain's own checks apply).

@@ -394,6 +394,16 @@ export const OPS_FLAGS = {
     label: 'Mamoru Team: accounts that try the Safe of one signer',
     description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. Needs team_guardian for the account too. Only the accounts its newest change names: everybody or an environment in the list adds nobody, and with no account in it this is off.',
   },
+  /**
+   * otto/mamoru#553 (spec 023 SP-02), default off: the accounts that may run the automatic stop. The engine setting `stop` says which
+   * one; without this it does nothing, in any environment. Read by the operator. It moves money both ways, so it is for accounts named one
+   * by one (NAMED_ACCOUNT_FLAGS).
+   */
+  automatic_stop: {
+    scopable: true,
+    label: 'Automatic stop: accounts that run it',
+    description: 'The accounts named here, by key or Safe address, run the automatic stop of the engine setting `stop` (otto/mamoru#553); every other account ignores it. Adding one sells at the next review what its pools hold over the limit. Taking one out, or turning this off, buys back into the pools at the current price and forgets its high. Only the accounts its newest change names: everybody or an environment in the list adds nobody.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -418,7 +428,7 @@ export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_securi
  * the same list adds nobody. A change that names no account is off, and so is one that leaves the scope out, which for other flags
  * keeps the one before.
  */
-export const NAMED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['team_safe_trial']
+export const NAMED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['team_safe_trial', 'automatic_stop']
 
 /** Session fields (SessionView) the app carries for account-scoped app flags: flag name -> field. Derived from `sessionField`. */
 export const SESSION_FLAG_FIELDS = Object.fromEntries(

@@ -11,7 +11,7 @@ describe('ops flag definitions are the single source', () => {
     for (const f of ['multichain_v6', 'user_report', 'settings_menu', 'guardian_recovery']) expect(SCOPABLE_FLAGS).toContain(f as never)
   })
   test('a flag that names its accounts one by one has a scope, and no environment opens it', () => {
-    expect(NAMED_ACCOUNT_FLAGS).toEqual(['team_safe_trial'])
+    expect(NAMED_ACCOUNT_FLAGS).toEqual(['team_safe_trial', 'automatic_stop'])
     for (const f of NAMED_ACCOUNT_FLAGS) expect([SCOPABLE_FLAGS.includes(f), ENV_SCOPED_ACCOUNT_FLAGS.includes(f)]).toEqual([true, false])
   })
   test('session-carried flags are scopable and allFlagsOff covers every flag', () => {

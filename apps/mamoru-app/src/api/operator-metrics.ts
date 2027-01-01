@@ -50,7 +50,36 @@ export type AuthorizationWire = {
   deactivated: string | null
   /** otto/mamoru#617 (spec 019 ST-08): null from an operator that reads no choices, or an older one. */
   strategy: StrategyReportWire | null
+  /** otto/mamoru#553 (spec 023 SP-09): null from an older operator, which says nothing of it. */
+  stop: StopReportWire | null
 }
+
+/** Why an account has no automatic stop, as the operator says it; `unknown`: it could not tell, or in a word this Worker does not know. */
+const STOP_OFF = ['not-set', 'not-named', 'refused', 'vault', 'strategy-unknown', 'strategy-unlisted', 'damaged', 'unknown'] as const
+/**
+ * apps/mamoru-operator/src/stop-book.ts StopReport: the automatic stop of an account, its floor and the share in force; or why
+ * there is none. `unreadable`: there is one, and this Worker cannot read its rule: never shown as no stop.
+ */
+export type StopReportWire =
+  | { off: (typeof STOP_OFF)[number] }
+  | { off: null; unreadable: true }
+  | {
+      off: null
+      floorBps: number
+      multiplier: number
+      reentry: 'hand' | 'ema' | { decayDays: number }
+      /** Null: on, and no review has read them yet. */
+      highUsdc: number | null
+      highSince: string | null
+      floorUsdc: number | null
+      shareBps: number | null
+      since: string | null
+      selling: boolean
+      /** The last read that added up; null also from an operator that does not say. */
+      readAt: string | null
+      /** It neither sells nor lets anything be bought; `lost`: until somebody starts its high again; `sells`: it only lets nothing be bought. */
+      unread?: { why: string; since: string; lost?: true; sells?: true }
+    }
 
 /** apps/mamoru-operator/src/operator.ts StrategyReport: what the owner chose, what the engine runs, and if it got there. */
 export type StrategyReportWire = {
@@ -303,6 +332,34 @@ function authorization(v: unknown): AuthorizationWire | null {
     holds: strs(o.holds),
     deactivated: asNullableStr(o.deactivated),
     strategy: strategyReport(o.strategy),
+    stop: stopReport(o.stop),
+  }
+}
+
+/** otto/mamoru#553: absent (an older operator) is null; anything else that cannot be read says so, never that there is no stop. */
+function stopReport(v: unknown): StopReportWire | null {
+  if (v === undefined || v === null) return null
+  const o = asObj(v)
+  if (typeof o.off === 'string') return { off: STOP_OFF.find((x) => x === o.off) ?? 'unknown' }
+  const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : null)
+  const [floorBps, multiplier, days] = [num(o.floorBps), num(o.multiplier), num(asObj(o.reentry).decayDays)]
+  const reentry = o.reentry === 'hand' || o.reentry === 'ema' ? o.reentry : days === null ? null : { decayDays: days }
+  if (floorBps === null || multiplier === null || reentry === null) return { off: null, unreadable: true }
+  const unread = asObj(o.unread)
+  const since = asIso(unread.since)
+  return {
+    off: null,
+    floorBps,
+    multiplier,
+    reentry,
+    highUsdc: num(o.highUsdc),
+    highSince: asIso(o.highSince),
+    floorUsdc: num(o.floorUsdc),
+    shareBps: num(o.shareBps),
+    since: asIso(o.since),
+    selling: asBool(o.selling),
+    readAt: asIso(o.readAt),
+    ...(since && typeof unread.why === 'string' ? { unread: { why: unread.why, since, ...(unread.lost === true ? { lost: true as const } : {}), ...(unread.sells === true ? { sells: true as const } : {}) } } : {}),
   }
 }
 

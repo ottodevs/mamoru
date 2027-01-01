@@ -19,9 +19,11 @@ export type StrategyChoice = { strategy: string; policyId: string | null }
  */
 export function withStrategy(p: PolicyVersion, choice: StrategyChoice | 'unknown' | null): PolicyVersion {
   if (choice === null) return p
+  // SP-04: under `vault` there is nothing to stop, and what a choice nobody can read wants is not known: neither has a stop.
+  const { stop: _none, ...rest } = p
   if (choice !== 'unknown') {
-    if (choice.strategy === 'vault' && strategyCovers(p)) return { ...p, strategy: 'vault' }
+    if (choice.strategy === 'vault' && strategyCovers(p)) return { ...rest, strategy: 'vault' }
     if (choice.strategy === 'policy' && choice.policyId === p.policyId) return p
   }
-  return { ...p, strategy: 'unknown' }
+  return { ...rest, strategy: 'unknown' }
 }
