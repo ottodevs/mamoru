@@ -96,6 +96,8 @@ describe('withdrawSteps', () => {
       "Pay Mamoru's fee, 0.88 USDC",
     ])
     expect(new Set(steps.map((s) => s.state))).toEqual(new Set(['active']))
+    // otto/mamoru#326: network fees paid back are the last step.
+    expect(withdrawSteps(withdrawal({ gasPaybackUsdc: '700000' })).slice(-2).map((s) => s.text)).toEqual(["Pay Mamoru's fee, 0.88 USDC", 'Pay back network fees, 0.70 USDC'])
   })
   test('confirmed: past tense, all done', () => {
     const steps = withdrawSteps(withdrawal({ state: 'confirmed', txHash: TX }))

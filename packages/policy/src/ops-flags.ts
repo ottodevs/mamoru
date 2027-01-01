@@ -146,6 +146,16 @@ export const OPS_FLAGS = {
     description: 'Withdrawals of accounts in scope pay Mamoru 10 % of the yield collected since 5 Nov 2026, to the relayer, shown in the approval (otto/mamoru#371). Scopable to accounts.',
   },
   /**
+   * otto/mamoru#326, default off: a refill of a Safe's gas reserve is an advance. What the relayer sent while the account
+   * was in scope is paid back in USDC in the owner's next withdrawal, on its own line of the summary the owner signs;
+   * nothing sent before is charged. Scopable to accounts.
+   */
+  gas_payback: {
+    scopable: true,
+    label: 'Network fees paid back at withdrawal',
+    description: 'Withdrawals of accounts in scope pay back, in USDC, the ETH the relayer sent to their Safe since they are in scope, shown in the approval (otto/mamoru#326). Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#495, default off: a new account must prove a second method (recovery file or own wallet) before it is
    * created, with owners [passkey signer, backup], so no deposit address is ever answered for a one-owner Safe. Scopable
    * by environment, not by account (there is no account yet): scope `beta` turns it on for beta.mamoru.lol alone, `prod`

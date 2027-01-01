@@ -86,3 +86,24 @@ A self-funded Safe starts at the same target as a topped-up one (the swap's mini
 `gasReserveWei + TOP_UP_MARGIN_WEI`, any surplus stays in the Safe), so the alert threshold in `gas-reserve.ts`
 (`gasReserveWei` + two engine prefunds, 412.2e12 wei at Base's minimum fee) holds for both: a freshly started
 account is never low.
+
+## Refills, and who pays them (otto/mamoru#262, otto/mamoru#326)
+
+A running Safe under that threshold gets ETH from the relayer, up to the threshold plus the margin, before the engine
+stops acting for lack of gas (`refillReserve`). The limits are in `sponsorship.ts`: `RESERVE_REFILLS_PER_DAY` for each
+account and `REFILL_BUDGET_BPS` of the daily activation budget for all of them. The threshold follows the network fee, so
+a fee spike can ask for many refills at once.
+
+With the scoped flag `gas_payback`, off by default, a refill is an advance and not a gift:
+
+- **What is kept.** Each refill mined while the account is in scope, in `AccountState.gasAdvances`: the ETH sent plus the
+  gas of sending it, in USDC at the pool's 30-minute TWAP. At most 0.0005 ETH of each, what a new Safe buys for itself:
+  what a fee spike adds on top is Mamoru's cost. Refills from before are never charged.
+- **When it is paid.** In the owner's next withdrawal, in USDC, to the relayer, on its own line of the summary the owner
+  signs, with what was advanced, since when, what is in earlier withdrawals and what stays. The engine's sessions cannot pay anyone
+  but the account, so nothing is taken without that signature.
+- **How much at once.** At most a tenth of the amount asked for (`GAS_PAYBACK_MAX_BPS`). The rest stays owed.
+- **When the Safe cannot free both,** it comes out of the amount, and the summary says so.
+- **It never stops a withdrawal,** and in doubt it is not charged: no TWAP, books that cannot be read, a refill whose
+  receipt did not arrive, or an earlier withdrawal that paid it and whose outcome nobody knows yet.
+- **A Stop charges nothing**, and neither does a Safe on another chain.

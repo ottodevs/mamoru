@@ -122,16 +122,17 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
   if (op.kind === 'transfer') {
     // The fee goes on the line under it; the line says what was sent and where.
     const fee = op.feeUsdc && BigInt(op.feeUsdc) > 0n ? `Mamoru fee ${usd(op.feeUsdc)} USDC` : null
+    const gas = op.gasPaybackUsdc && BigInt(op.gasPaybackUsdc) > 0n ? `Network fees ${usd(op.gasPaybackUsdc)} USDC` : null
     // otto/mamoru#486: one line per operation; what the vault paid toward it goes on the line under it.
     const vault = (op.vaultOut ?? []).map((v) => `${op.state === 'confirmed' ? 'took' : 'taking'} ${usd(v.amountUsdc)} USDC out of ${vaultName(v.vault)}`)
-    const detail = [fee, ...vault].filter(Boolean).join(' · ') || null
+    const detail = [fee, gas, ...vault].filter(Boolean).join(' · ') || null
     // otto/mamoru#202 (withdraw_tiers): a withdrawal that unwound positions is still one row (one transaction); its line
     // says how many steps, and its sheet lists them, as a finished range move does.
     if (op.state !== 'failed' && op.tier && (op.unwind?.length || op.swapBack?.length)) {
       const steps = withdrawSteps(op).map((x, i, all) => `${i + 1} of ${all.length} · ${x.text}`)
-      return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: `${steps.length} steps`, steps, usdc: amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
+      return { ...row, text: opLine({ ...op, feeUsdc: undefined, gasPaybackUsdc: undefined }), detail: `${steps.length} steps`, steps, usdc: amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
     }
-    return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: op.state === 'failed' ? null : detail, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
+    return { ...row, text: opLine({ ...op, feeUsdc: undefined, gasPaybackUsdc: undefined }), detail: op.state === 'failed' ? null : detail, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
   }
   if (op.kind === 'deposit') return { ...row, text: opLine(op), detail: chainName, usdc: amount(op.amountUsdc, '+') }
   if (bucket === 'networks') {

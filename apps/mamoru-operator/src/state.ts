@@ -14,6 +14,7 @@ import type { RecoveryAttempt } from './recovery-attempt.ts'
 import type { SignedRecovery } from './recovery-signed.ts'
 import type { EndedRecovery } from './recovery-progress.ts'
 import type { WatchedRecovery } from './recovery-watch.ts'
+import type { GasAdvance } from './gas-payback.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
 import type { PrincipalScan } from './principal-scan.ts'
@@ -397,6 +398,8 @@ export type AccountState = RecoverySlot & {
   siblingBackupInFlight?: BackupInFlight
   /** otto/mamoru#140 (part2 #6): owner transactions of this account the relayer paid for, last 24 h (sponsorship limits). */
   sponsored?: SponsorEntry[]
+  /** otto/mamoru#326: the refills of its gas reserve the relayer sent while it was in the `gas_payback` scope, all of them (gas-payback.ts). */
+  gasAdvances?: GasAdvance[]
   /**
    * otto/mamoru#251, Base side: the account's own Safe on its remote bucket's chain, fixed by the confirmed approval that
    * provisions it (its bridge-out grant mints only there). `permissionIds`: the sessions its setup enables, which the

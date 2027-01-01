@@ -119,6 +119,7 @@ export function withdrawSteps(op: OpView): WithdrawStep[] {
   if (op.asset && op.asset !== 'USDC') texts.push(`${done ? 'Swapped' : 'Swap'} ${amount} to ${ASSET[op.asset] ?? op.asset} and ${done ? 'sent' : 'send'} it to ${to}`)
   else texts.push(`${done ? 'Sent' : 'Send'} ${amount} to ${to}`)
   if (op.feeUsdc && BigInt(op.feeUsdc) > 0n) texts.push(`${done ? 'Paid' : 'Pay'} Mamoru's fee, ${usd(op.feeUsdc)} USDC`)
+  if (op.gasPaybackUsdc && BigInt(op.gasPaybackUsdc) > 0n) texts.push(`${done ? 'Paid' : 'Pay'} back network fees, ${usd(op.gasPaybackUsdc)} USDC`)
   return texts.map((text) => ({ text, state }))
 }
 

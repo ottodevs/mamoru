@@ -73,6 +73,7 @@ import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, sh
 import type { Relayer } from './relayer.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
+import { gasPayback, type GasPayback } from './gas-payback.ts'
 import { OWNER_NONCE_KEY } from '@mamoru/account/userop'
 import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage } from './session-usage.ts'
 import { scoped } from './rpc-scope.ts'
@@ -936,7 +937,7 @@ const homeUnread = () => new HttpError(503, 'GUARDIAN_READ_UNAVAILABLE', 'your S
 
 const homeBlocked = () => new HttpError(409, 'GUARDIAN_BLOCKED', 'the recovery of your account on Base is not as Mamoru leaves it: nothing was prepared')
 
-type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_guardian' | 'team_safe_trial'
+type ScopedFlag = 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'gas_payback' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey' | 'team_guardian' | 'team_safe_trial'
 
 /** An `HttpError` whose message can only ever be the fixed, closed-table text for `code` — see `SAFE_ERROR_MESSAGE` above. */
 export function safeHttpError(status: number, code: keyof typeof SAFE_ERROR_MESSAGE): HttpError {
@@ -1326,7 +1327,7 @@ type Prepared = {
   extend?: boolean
   base?: Hex[]
   /** transfer: what the history line shows. */
-  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; holdOut?: HoldOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Partial<ReturnType<typeof tierMeta>>
+  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; gasPaybackUsdc?: string; savingsOut?: SavingsOut; holdOut?: HoldOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Partial<ReturnType<typeof tierMeta>>
   /**
    * transfer (otto/mamoru#155): the price divergence warning this prepare returned, and each diverging swap with the
    * minimum its calldata carries. Submit runs only with this quoteId accepted and no live quote under a minimum.
@@ -9570,6 +9571,11 @@ export class Operator {
     const owed = this.inScope(acc, 'yield_fee') && this.cfg.chainId !== BRIDGE_MONAD_CHAIN_ID ? yieldFee(acc.ops, YIELD_FEE_BPS, YIELD_FEE_FROM, await this.remoteFeeBase(acc), this.store.state.vaultFeeFrom ? { from: this.store.state.vaultFeeFrom, now: (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })), onSkip: (vault, why) => this.noteVaultFeeSkip(acc.accountKey, vault, why) } : undefined) : null
     let fee = owed?.owedUsdc ?? 0n
     let pay = amount
+    // otto/mamoru#326: the gas the relayer advanced to this Safe, paid back in this same batch under the fee's rules, at
+    // most a tenth of the amount. A withdrawal no larger than both pays none of it: it stays owed.
+    const back = this.gasPaybackOf(acc, amount)
+    let gas = back?.pay ?? 0n
+    if (amount <= fee + gas) gas = 0n
     // otto/mamoru#618: null for every policy that holds no token, and then nothing below changes.
     const held = await this.heldOf(acc, live.safe, r)
     const planFor = async (total: bigint) => {
@@ -9608,19 +9614,19 @@ export class Operator {
     }
     let planned: Awaited<ReturnType<typeof planFor>>
     try {
-      planned = await planFor(amount + fee)
+      planned = await planFor(amount + fee + gas)
     } catch (e) {
       // Whatever refused amount + fee, the withdrawal plans exactly as it did without a fee; its refusal, if any, is the answer.
-      if (fee === 0n || !(e instanceof HttpError)) throw e
+      if (fee + gas === 0n || !(e instanceof HttpError)) throw e
       planned = await planFor(amount)
-      if (amount > fee) pay = amount - fee
-      else fee = 0n
+      if (amount > fee + gas) pay = amount - fee - gas
+      else fee = gas = 0n
     }
     const { reduce, swaps, vaultExits, holdOut } = planned
     // otto/mamoru#413 (spec 012 SAV-R5): what this withdrawal takes from the savings books, savings first (pending, then
     // savings shares at this read's vault rate). Where the Safe pays from is unchanged; only the shares' tag moves. Stored
     // on the op and applied when it confirms (savings.ts), never above what the books hold then.
-    const savingsOut = this.savingsOutFor(acc, r, pay + fee)
+    const savingsOut = this.savingsOutFor(acc, r, pay + fee + gas)
     const out = asset === 'USDC' ? undefined : await this.receiveQuote(asset, pay, r.block, slip)
     const deadline = (await this.client.getBlock()).timestamp + 1800n
     const calls = [
@@ -9629,6 +9635,7 @@ export class Operator {
       ...swapBackCalls(live.safe, swaps, this.cfg.registry),
       ...transferBatch({ account: live.safe, to, amountUsdc: pay, reduce: [], deadline, receive: out?.receive, registry: this.cfg.registry }),
       ...(fee > 0n ? [{ to: address('USDC', this.cfg.registry), value: 0n, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [this.relayer.address as Address, fee] }) }] : []),
+      ...(gas > 0n ? [{ to: address('USDC', this.cfg.registry), value: 0n, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [this.relayer.address as Address, gas] }) }] : []),
     ]
     const probe = out ? balanceProbe(asset, to, this.cfg.registry) : undefined
     const sim = await this.checkFromSafe(live.safe, calls, r.block, probe)
@@ -9651,14 +9658,20 @@ export class Operator {
       ...(fee > 0n
         ? [
             `Pay Mamoru's fee: ${fmtUsdc(fee)} USDC to Mamoru's relayer ${this.relayer.address}, ${Number(YIELD_FEE_BPS) / 100}% of the ${fmtUsdc(owed!.collectedUsdc + owed!.vaultGrowthUsdc)} USDC your positions earned${owed!.vaultGrowthUsdc > 0n ? ` (${fmtUsdc(owed!.vaultGrowthUsdc)} USDC of it vault growth)` : ''} since ${YIELD_FEE_FROM.slice(0, 10)}${owed!.chargedUsdc > 0n ? `, less ${fmtUsdc(owed!.chargedUsdc)} USDC already paid` : ''}`,
-            ...(pay < amount ? [`The fee comes out of this withdrawal: your Safe cannot free ${fmtUsdc(amount + fee)} USDC, so ${fmtUsdc(pay)} USDC is sent`] : []),
+            ...(pay < amount && gas === 0n ? [`The fee comes out of this withdrawal: your Safe cannot free ${fmtUsdc(amount + fee)} USDC, so ${fmtUsdc(pay)} USDC is sent`] : []),
+          ]
+        : []),
+      ...(gas > 0n
+        ? [
+            `Pay back network fees: ${fmtUsdc(gas)} USDC to Mamoru's relayer ${this.relayer.address}. It advanced ${fmtUsdc(back!.advanced)} USDC of gas to your Safe since ${back!.since.slice(0, 10)}, in ${back!.refills} ${back!.refills === 1 ? 'top-up' : 'top-ups'}${back!.paid > 0n ? `; ${fmtUsdc(back!.paid)} USDC is in earlier withdrawals` : ''}${back!.left > 0n ? `; ${fmtUsdc(back!.left)} USDC stays for your next withdrawal` : ''}`,
+            ...(pay < amount ? [`${fee > 0n ? 'Both come' : 'It comes'} out of this withdrawal: your Safe cannot free ${fmtUsdc(amount + fee + gas)} USDC, so ${fmtUsdc(pay)} USDC is sent`] : []),
           ]
         : []),
     ]
     // otto/mamoru#155: a swap under its pool's TWAP is never refused. The plan (and the minimums the owner signs) stay
     // what they are without it; prepare adds the warning, and submit runs only with it accepted.
     const div = await this.divergenceOf(acc, r, slip, swaps, out ? { ...out, amountIn: pay } : undefined)
-    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { ...(held ? { held: held.seen } : {}), meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(holdOut ? { holdOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
+    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { ...(held ? { held: held.seen } : {}), meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(gas > 0n ? { gasPaybackUsdc: gas.toString() } : {}), ...(savingsOut ? { savingsOut } : {}), ...(holdOut ? { holdOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
     return {
       ...(div ? { divergence: div.warning } : {}),
       ...(fee > 0n ? { fee: { feeUsdc: fee.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),
@@ -10768,6 +10781,39 @@ export class Operator {
   }
 
   /**
+   * otto/mamoru#326: what a withdrawal of `amount` pays back of the gas the relayer advanced to this Safe. Never throws: an
+   * owner's exit does not depend on our books. Base only: a remote Safe's operator charges nothing (as the yield fee).
+   */
+  private gasPaybackOf(acc: AccountState, amount: bigint): GasPayback | null {
+    if (this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID || !this.inScope(acc, 'gas_payback')) return null
+    try {
+      return gasPayback(acc.gasAdvances, acc.ops, amount)
+    } catch (e) {
+      logErr(`[gas-reserve] ${acc.accountKey} what it owes for gas cannot be worked out, nothing charged:`, thrownSummary(e))
+      return null
+    }
+  }
+
+  /**
+   * otto/mamoru#326: keeps a mined refill, in scope only, in USDC at the 30-minute TWAP (a spot moved for one block charges
+   * nobody more; no TWAP, no charge). At most `most` wei of it, what a new Safe buys for itself: the threshold follows the
+   * network fee, and what a spike adds to a refill is Mamoru's cost, not the owner's debt. Never throws: the ETH is sent.
+   */
+  private async noteGasAdvance(acc: AccountState, block: bigint, spent: bigint, most: bigint, txHash: string): Promise<void> {
+    if (this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID || !this.inScope(acc, 'gas_payback')) return
+    try {
+      const wei = spent < most ? spent : most
+      const pool = nativePricePool(this.cfg.registry)
+      const tick = await twapTickAt(this.client, address(pool, this.cfg.registry), SELF_RESERVE_TWAP_SECONDS, block)
+      const usdc = usdcForWeiAtTick(wei, tick, entry(pool, this.cfg.registry).token0 === 'WETH')
+      acc.gasAdvances = [...(acc.gasAdvances ?? []), { at: now(), wei: wei.toString(), usdc: usdc.toString(), txHash }]
+      this.store.save()
+    } catch (e) {
+      logErr(`[gas-reserve] ${acc.accountKey} refill ${txHash} not kept, it is not charged:`, thrownSummary(e))
+    }
+  }
+
+  /**
    * otto/mamoru#8: the Safe's native balance this review already read (its own observation, no new RPC call)
    * against this account's gas-reserve alert threshold (gas-reserve.ts). Logs a line only the one cycle the
    * account crosses the threshold, in either direction — not every cycle, which would flood the journal for an
@@ -10820,7 +10866,8 @@ export class Operator {
       if (movedOut()) return held('the owner moved money out or stopped in the last 24 h')
       // The balance is read again at send time: the observation may be minutes old, and an op may have spent since.
       const native = await this.client.getBalance({ address: obs.account.address })
-      const value = reserveRefillWei(native, threshold, await this.topUpMarginWei())
+      const margin = await this.topUpMarginWei()
+      const value = reserveRefillWei(native, threshold, margin)
       if (value === 0n) return
       const estimate = value + 50_000n * (await this.gasPrice())
       // Synchronous from here to the record, as chargeActivation: two refills never both take the last slot, and a
@@ -10843,6 +10890,8 @@ export class Operator {
         })
         this.settleSponsor(acc, entry, receipt, receipt.status === 'success' ? value : 0n)
         this.refillHeld.delete(key)
+        const gasPaid = receipt.gasUsed !== undefined && receipt.effectiveGasPrice !== undefined ? receipt.gasUsed * receipt.effectiveGasPrice : 0n
+        if (receipt.status === 'success') await this.noteGasAdvance(acc, obs.block.number, value + gasPaid, policy.gasReserveWei + margin, hash)
         if (receipt.status === 'success') console.log(`[gas-reserve] ${key} refilled +${value} wei (was ${native}, threshold ${threshold}) tx ${hash}`)
         else logErr(`[gas-reserve] ${key} refill reverted, tx ${hash}`, undefined)
       } catch (e) {
