@@ -27,8 +27,6 @@ import type { AnnounceRecord } from './readiness.ts'
 
 /** An op as GET /ops serves it, plus what the operator keeps: repeat count of an identical failure, and for a confirmed engine op the session and calls it used (ledger replay on restart). */
 export type StoredOp = OpView & {
-  /** otto/mamoru#667, activate: the Safe's ETH when the reserve its owner pays for was first about to be added: a retry adds only what is missing of it. */
-  startEthWei?: string
   /**
    * otto/mamoru#371: the account was in the yield fee's scope when this op was recorded (before its transaction). Its
    * facts are the fee's base only if it is also in scope when they are read (yield-receipts `feeable`): any disagreement
@@ -358,6 +356,11 @@ export type AccountState = RecoverySlot & {
   seq: number
   /** Signed activation waiting for the first USDC deposit. */
   armed?: ArmedActivation
+  /**
+   * otto/mamoru#667: the Safe's ETH when the reserve its owner pays for was first about to be added, at that Safe nonce: every later
+   * attempt at the same nonce, of this approval or of one signed in its place, adds only what is missing of it.
+   */
+  startEth?: { nonce: string; wei: string }
   /** When owner executions of this account failed (ISO), last 24 h: the relayer's failure budget. */
   ownerFailures?: string[]
   /**

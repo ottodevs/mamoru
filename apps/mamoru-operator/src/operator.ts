@@ -10675,7 +10675,12 @@ export class Operator {
           return record()
         })
       : record()
-    const run = this.lock(acc.accountKey).run(() => this.execute(acc, live, approved, signature, op))
+    const run = this.lock(acc.accountKey).run(async () => {
+      await this.execute(acc, live, approved, signature, op)
+      // otto/mamoru#667: its deposit was there at submit and short by the time it was to be sent: the approval waits for it, as an armed one does.
+      const ended = acc.ops.find((o) => o.opId === op.opId)
+      if (approved.startCostUsdc && ended?.state === 'failed' && ended.code === 'BELOW_DEPLOY_MINIMUM' && !ended.txHash) this.rearm(acc, op, approved, signature, 0, 'the deposit does not cover its sign-up')
+    })
     run.catch((e) => {
       logErr(`[owner] ${op.opId}:`, e)
       this.relayerBalanceCache = null
@@ -10954,7 +10959,7 @@ export class Operator {
       // Safe deployed (V4's announceReady reads it back, A1; #348: announceReady by the operator, noema-d3: the A1 builder's { kind: 'announceReady' } intent, sent by sendV4SessionOp). Counted from Ethereum, read on chain (siblingHoldingsUsdc).
       if (!deployed && usdc < MIN_DEPLOY_USDC && !(p.kind === 'activate' && p.grants?.[0]?.grant.oneAuthV4 && ((await this.siblingHoldingsUsdc(acc.ctx).catch(() => null)) ?? 0n) >= MIN_SIBLING_DEPLOY_USDC)) return { code: 'BELOW_DEPLOY_MINIMUM' }
       // otto/mamoru#667: what it pays for the sign-up must be there, or the batch reverts. Waiting for it is the armed approval's job.
-      if (p.kind === 'activate' && p.startCostUsdc && usdc < startMinimum(p.startCostUsdc)) return { code: 'BELOW_DEPLOY_MINIMUM' }
+      if (startShort(p, usdc)) return { code: 'BELOW_DEPLOY_MINIMUM' }
       // otto/mamoru#140 (part2 #6): a Safe-paid transaction needs the ETH its fee was quoted at, or the relayer pays a revert (GS011).
       if (p.tx.refund && p.feeWei && (await this.client.getBalance({ address: live.safe })) < BigInt(p.feeWei)) return { code: 'SAFE_FEE_UNFUNDED' }
       let sim = await this.simulateOwner(this.client, live, deployed, data, create)
@@ -10970,6 +10975,8 @@ export class Operator {
       if (sim.outcome === 'ok') return null
       if (attempt >= 2) {
         logErr(`[owner] ${acc.accountKey} ${p.kind} would revert, nothing sent:`, sim.why)
+        // The deposit may have gone between the read above and the simulation: that is waiting for it, not a broken approval.
+        if (p.startCostUsdc && startShort(p, await this.usdcOf(live.safe))) return { code: 'BELOW_DEPLOY_MINIMUM' }
         return { code: 'OWNER_TX_REVERTS' }
       }
       logErr(`[owner] ${acc.accountKey} ${p.kind} simulation reverts, retry ${attempt + 1}:`, sim.why)
@@ -11121,7 +11128,7 @@ export class Operator {
    * Only while its execTransaction never went out (no hash on the op): once broadcast, it is the receipt's to settle.
    * A newer armed activation or an account that started meanwhile wins: this op is dropped as superseded.
    */
-  private rearm(acc: AccountState, op: OpView, p: Prepared, signature: Hex, tries = 0): void {
+  private rearm(acc: AccountState, op: OpView, p: Prepared, signature: Hex, tries = 0, why = tries ? 'the provider refused the transaction' : 'the relayer could not pay for it'): void {
     const current = acc.ops.find((o) => o.opId === op.opId)
     if (current?.txHash) return this.failOwner(acc, op, 'OWNER_TX_ERROR')
     if (acc.active || acc.armed) return this.patchOp(acc, op.opId, { state: 'failed', code: 'ARMED_SUPERSEDED' })
@@ -11129,7 +11136,7 @@ export class Operator {
     this.armHold.delete(acc.accountKey)
     this.patchOp(acc, op.opId, { state: 'proposed', code: 'ARMED' })
     this.execTried.delete(opKey(acc, op))
-    console.log(`[armed] ${acc.accountKey} ${op.opId} back to armed: ${tries ? 'the provider refused the transaction' : 'the relayer could not pay for it'}`)
+    console.log(`[armed] ${acc.accountKey} ${op.opId} back to armed: ${why}`)
   }
 
   /** Drops a pending armed activation, failing its op with `code` (and what `detail` adds to the op). */
@@ -11742,14 +11749,14 @@ export class Operator {
       if (own > 0n) console.log(`[owner] ${op.opId} the batch buys the gas reserve: at least ${own} wei into ${safe}`)
       const eth = (await this.client.getBalance({ address: safe })) + own
       // otto/mamoru#667: a reserve its owner pays for is added in full, even when ETH reached the Safe since it was signed.
-      // Counted from what the Safe held at the first attempt, so a retry never adds it twice.
+      // Counted from what the Safe held at the first attempt at this Safe nonce, so neither a retry nor another approval
+      // signed in its place adds it twice: only one of them can ever run, and pay for it.
       const paid = BigInt(p.startReserveWei ?? 0)
-      const o = op as StoredOp
-      if (paid > 0n && o.startEthWei === undefined) {
-        o.startEthWei = eth.toString()
+      if (paid > 0n && acc.startEth?.nonce !== nonce.toString()) {
+        acc.startEth = { nonce: nonce.toString(), wei: eth.toString() }
         this.store.save()
       }
-      const goal = paid > 0n ? maxOf(target, BigInt(o.startEthWei!) + paid) : target
+      const goal = paid > 0n ? maxOf(target, BigInt(acc.startEth!.wei) + paid) : target
       if (eth < goal) {
         const { hash, receipt } = await this.relayer.send({ to: safe, value: goal - eth, gas: 50_000n }, undefined, () => {
           spent.any = true
@@ -11775,6 +11782,7 @@ export class Operator {
             break
           }
           logErr(`[owner] ${op.opId} simulation reverts:`, why)
+          if (p.startCostUsdc && startShort(p, await this.usdcOf(safe))) return this.failOwner(acc, op, 'BELOW_DEPLOY_MINIMUM')
           return this.settleRetried(acc, op, 'OWNER_TX_REVERTS') ? undefined : this.failOwner(acc, op, 'OWNER_TX_REVERTS')
         }
         logErr(`[owner] ${op.opId} simulation reverts, retry ${attempt + 1}:`, why)
@@ -11790,7 +11798,7 @@ export class Operator {
       // The relayer deploys a Safe only for USDC on this chain, whatever the account holds elsewhere (otto/mamoru#212).
       if (!(await readSafeNonce(this.client, safe)).deployed && usdc < MIN_DEPLOY_USDC) return this.failOwner(acc, op, 'BELOW_DEPLOY_MINIMUM')
       // otto/mamoru#667: and the sign-up it pays for, on a Safe that is deployed by now.
-      if (p.startCostUsdc && usdc < startMinimum(p.startCostUsdc)) return this.failOwner(acc, op, 'BELOW_DEPLOY_MINIMUM')
+      if (startShort(p, usdc)) return this.failOwner(acc, op, 'BELOW_DEPLOY_MINIMUM')
       const cap = this.activationCap(acc, p.capUsdc)
       // otto/mamoru#212: the total across chains; a peer that cannot be read keeps it from running now.
       const start = await this.localTotal(acc, safe).then((local) => this.startTotal(acc, local)).catch(() => null)
@@ -15877,6 +15885,11 @@ function maxOf(a: bigint, b: bigint): bigint {
 /** otto/mamoru#667: the least USDC an activation that pays `cost` for its sign-up runs with: the cost, and the minimum left after it. */
 function startMinimum(cost: bigint | string | undefined): bigint {
   return MIN_DEPLOY_USDC + BigInt(cost ?? 0)
+}
+
+/** otto/mamoru#667: whether `usdc` does not cover what `p` pays for its sign-up and the minimum left after it; false for one that pays none. */
+function startShort(p: { kind: string; startCostUsdc?: string }, usdc: bigint): boolean {
+  return p.kind === 'activate' && !!p.startCostUsdc && usdc < startMinimum(p.startCostUsdc)
 }
 
 /** otto/mamoru#667: what an approval says it pays for its sign-up, as its prepare, its armed copy, its op and funding carry it. */

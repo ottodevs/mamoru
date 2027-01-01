@@ -276,6 +276,8 @@ describe('a Start activates on v8 wherever base_v8 is in scope', () => {
     const pay = paid.calls.at(-1)!
     expect(pay.to.toLowerCase()).toBe(registryAddress('USDC', baseRegistry).toLowerCase())
     expect(decodeFunctionData({ abi: erc20Abi, data: pay.data })).toEqual({ functionName: 'transfer', args: [paid.relayer, 1_640_000n] })
+    // What the screens say of it is what the batch pays.
+    expect(paid.t.startCostUsdc).toBe('1640000')
     expect(paid.names).toEqual(plain.names)
   })
 

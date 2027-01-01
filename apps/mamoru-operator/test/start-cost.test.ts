@@ -212,6 +212,57 @@ describe('a sign-up that pays for itself', () => {
     expect(topUps(w)).toMatchObject([{ value: TARGET }])
   })
 
+  test('another approval signed in its place does not add the reserve again', async () => {
+    const w = costWorld(0n)
+    await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))
+    const two = await w.op.prepareActivate(on)
+    w.chain.usdc = MIN
+    const send = w.op.relayer.send.bind(w.op.relayer)
+    // The first approval stops right after its reserve went in.
+    w.op.relayer.send = (async (...x: Parameters<typeof send>) => {
+      const r = await send(...x)
+      if (x[0].data) return r
+      w.chain.safeEth += x[0].value ?? 0n
+      throw new Error('timeout')
+    }) as typeof send
+    await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+    expect(execs(w)).toHaveLength(0)
+    w.op.relayer.send = send
+    expect((await quiet(() => w.op.submit(ctx, 'activate', sign(two)))).out).toMatchObject({ state: 'confirmed' })
+    expect(topUps(w)).toMatchObject([{ value: TARGET }])
+  })
+
+  // The balance read before the simulation covers it, and the next one does not.
+  const goesShort = (w: W, calls: number) => {
+    let n = 0
+    const read = w.op as unknown as { usdcOf(a: string): Promise<bigint> }
+    const real = read.usdcOf.bind(w.op)
+    read.usdcOf = async (a) => (++n > calls ? MIN - 1n : real(a))
+    return () => void (read.usdcOf = real)
+  }
+
+  for (const [at, reads, reverts] of [
+    ['the preflight', 1, null],
+    ['the preflight, which sees it as a revert', 4, 'sim'],
+    ['the last simulation, which sees it as a revert', 2, 'call'],
+    ['the last check before it leaves', 2, null],
+  ] as const) {
+    test(`signed with the deposit there, short by ${at}: the approval waits, with no new signature`, async () => {
+      const w = costWorld(MIN)
+      const tx = await w.op.prepareActivate(on)
+      const back = goesShort(w, reads)
+      if (reverts) w.knobs[reverts] = 'revert'
+      expect((await quiet(() => w.op.submit(ctx, 'activate', sign(tx)))).out).toMatchObject({ state: 'proposed', code: 'ARMED' })
+      expect(execs(w)).toHaveLength(0)
+      expect(acc(w).armed).toMatchObject({ startCostUsdc: COST.toString(), startReserveWei: TARGET.toString() })
+      back()
+      if (reverts) w.knobs[reverts] = 'ok'
+      await quiet(() => priv(w.op).fireArmed(acc(w), MIN))
+      expect(acc(w).active).toBe(true)
+      expect(pays(w, COST)).toBe(true)
+    })
+  }
+
   test('the reserve that did not go in: the activation that pays for it does not leave', async () => {
     const w = costWorld(0n)
     await quiet(async () => w.op.submit(ctx, 'activate', sign(await w.op.prepareActivate(on))))
