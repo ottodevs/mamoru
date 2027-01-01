@@ -108,10 +108,19 @@ describe('the money is out of every figure, once', () => {
     // With the account as it was before it, it is as with one of its own.
     expect(shown([[was, []], [{ total: USDC(200), block: 101, at: T + 500 }, other], [{ total: USDC(150), block: 103, at: T + 2_000 }, other]])).toEqual([200, 200, 150].map(USDC))
   })
+  test('one that another browser sent, with no block yet, does not bring back the one of this browser', () => {
+    const other = op({ opId: 'own-5-transfer', state: 'submitted', prepareId: 'p7', amountUsdc: '30000000', updatedAt: iso(T + 400) })
+    const [old, mine, both]: Reading[] = [{ total: USDC(200), block: 101, at: T + 500 }, { total: USDC(150), block: 103, at: T + 2_000 }, { total: USDC(120), block: 104, at: T + 3_000 }] as const
+    // It was approved there after this one, and before it.
+    expect(shown([[was, []], [was, sent], [old!, [other, ...sent]], [mine!, [other, ...sent]], [both!, [other, ...sent]]])).toEqual([200, 150, 150, 150, 120].map(USDC))
+    expect(shown([[was, [other]], [was, [other, ...sent]], [old!, [other, ...sent]], [mine!, [other, op({ block: 103 })]]])).toEqual([200, 150, 150, 150].map(USDC))
+  })
   test('the most that can be withdrawn is a guess for as long as a reading may have it or not', () => {
     const guess = (r: Reading, ops: readonly OpView[]) => isGuess(r, outs(ops, T + 10_000))
     const old: Reading = { total: USDC(200), block: 101, at: T + 500 }
     expect([guess(was, []), guess(was, sent), guess(old, sent), guess(old, [op({ block: 103 })]), guess(old, [op({ state: 'failed' })])]).toEqual([false, false, true, false, false])
+    // And of another browser, whose time is not known here.
+    expect(guess(old, [op({ state: 'submitted', prepareId: 'p7' })])).toBe(true)
   })
   test('a second one counts with the first', () => {
     withSent([], [send({ id: 'p2', at: T + 3_000 })])

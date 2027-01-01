@@ -110,11 +110,14 @@ const sum = (xs: Out[]): bigint => xs.reduce((a, o) => a + o.amount, 0n)
 /** Without a block, a reading from before it was sent does not have it; one from after may. */
 const without = (r: Reading, o: Out): boolean => (o.block !== undefined ? r.block < o.block : r.at < o.at)
 const unclear = (r: Reading, all: Out[]): Out[] => all.filter((o) => o.block === undefined && r.at >= o.at)
+/** Those that can be compared: with no block and sent from elsewhere, nothing says which readings are from before it. */
+const placed = (all: Out[]): Out[] => all.filter((o) => o.block !== undefined || o.at > 0)
 /**
  * How much of what left is still in `now`. Where its block is not known yet, the last reading from before it was sent
  * (`before`) says whether the money went already; with none, `now` is believed.
  */
-export function stillIn(now: Reading, all: Out[], before: Reading | null): bigint {
+export function stillIn(now: Reading, left: Out[], before: Reading | null): bigint {
+  const all = placed(left)
   const sure = sum(all.filter((o) => without(now, o)))
   const open = sum(unclear(now, all))
   if (open === 0n || !before || unclear(before, all).length) return sure
@@ -124,7 +127,7 @@ export function stillIn(now: Reading, all: Out[], before: Reading | null): bigin
 /** What the account has now is a guess: one of them has no block yet, and the reading is from after it left, with it or without it. */
 export const isGuess = (now: Reading, all: Out[]): boolean => unclear(now, all).length > 0
 /** The reading to compare the next ones with. */
-export const lastClear = (now: Reading, all: Out[], before: Reading | null): Reading | null => (unclear(now, all).length ? before : now)
+export const lastClear = (now: Reading, all: Out[], before: Reading | null): Reading | null => (unclear(now, placed(all)).length ? before : now)
 
 export const less = (v: bigint, out: bigint): bigint => (v > out ? v - out : 0n)
 /** What can be withdrawn next, with what left already out. */
