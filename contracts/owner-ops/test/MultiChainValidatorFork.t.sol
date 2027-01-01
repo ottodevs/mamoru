@@ -50,8 +50,7 @@ contract MultiChainValidatorForkTest is AccountFixture {
         _everywhere(a, _byMain(a), "");
         // getOwners() is [new, main], so the one before main is the new signer.
         a = _approval(
-            address(safe),
-            _single(address(safe), abi.encodeCall(ISafeOwners.removeOwner, (newSigner, SHARED_SIGNER, 1)))
+            address(safe), _call(address(safe), abi.encodeCall(ISafeOwners.removeOwner, (newSigner, SHARED_SIGNER, 1)))
         );
         _everywhere(a, _contractSig(newSigner, _assertion(newKey, _digest(a))), "remove a signer with a passkey");
         a = _approval(address(safe), _addOwner(address(safe), wallet));
@@ -69,7 +68,7 @@ contract MultiChainValidatorForkTest is AccountFixture {
         _everywhere(a, _ecdsa(walletKey, _digest(a)), "add a signer with a wallet");
         // [new, wallet, main]
         a = _approval(
-            address(safe), _single(address(safe), abi.encodeCall(ISafeOwners.removeOwner, (wallet, SHARED_SIGNER, 1)))
+            address(safe), _call(address(safe), abi.encodeCall(ISafeOwners.removeOwner, (wallet, SHARED_SIGNER, 1)))
         );
         _everywhere(a, _ecdsa(walletKey, _digest(a)), "remove a signer with a wallet");
         for (uint256 i; i < 3; i++) {
@@ -82,11 +81,9 @@ contract MultiChainValidatorForkTest is AccountFixture {
     /// Threshold 2: one signature is refused, both pass, and the same owner twice is refused.
     function test_thresholdTwo() public {
         Approval memory a =
-            _approval(address(safe), _single(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (wallet, 2))));
+            _approval(address(safe), _call(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (wallet, 2))));
         _everywhere(a, _byMain(a), "");
-        a = _approval(
-            address(safe), _single(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (newSigner, 2)))
-        );
+        a = _approval(address(safe), _call(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (newSigner, 2))));
         bytes memory passkey = _assertion(mainKey, _digest(a));
         bytes memory ecdsa = _ecdsa(walletKey, _digest(a));
         bytes memory slot = abi.encodePacked(bytes32(uint256(uint160(SHARED_SIGNER))), uint256(130), uint8(0));
@@ -105,11 +102,10 @@ contract MultiChainValidatorForkTest is AccountFixture {
     /// Threshold 2 with two passkeys: two contract signatures, one after the other in the order of their slots. Any other
     /// place for the second one is refused, and so are the two swapped.
     function test_thresholdTwo_twoPasskeys() public {
-        Approval memory a = _approval(
-            address(safe), _single(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (newSigner, 2)))
-        );
+        Approval memory a =
+            _approval(address(safe), _call(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (newSigner, 2))));
         _everywhere(a, _byMain(a), "");
-        a = _approval(address(safe), _single(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (wallet, 2))));
+        a = _approval(address(safe), _call(address(safe), abi.encodeCall(ISafe.addOwnerWithThreshold, (wallet, 2))));
         bool mainFirst = SHARED_SIGNER < newSigner;
         (address lo, address hi) = mainFirst ? (SHARED_SIGNER, newSigner) : (newSigner, SHARED_SIGNER);
         bytes memory one = _assertion(mainFirst ? mainKey : newKey, _digest(a));
@@ -134,7 +130,7 @@ contract MultiChainValidatorForkTest is AccountFixture {
     /// Different work on each chain under one approval: here a chain that only raises its nonce.
     function test_oneApproval_differentOperations() public {
         Approval memory a = _approval(address(safe), _addOwner(address(safe), newSigner));
-        a.ops[2].callData = _single(address(counter), abi.encodeCall(Counter.ping, ()));
+        a.ops[2].callData = _guarded(address(safe), _call(address(counter), abi.encodeCall(Counter.ping, ())));
         _tree(a);
         _everywhere(a, _byMain(a), "");
         assertEq(counter.countOf(address(safe)), 1);
@@ -164,7 +160,7 @@ contract MultiChainValidatorForkTest is AccountFixture {
     /// Stop on every chain with one approval: the session is gone on the three and its key moves nothing.
     function test_onePasskeyApproval_stopsTheSession() public {
         Approval memory a =
-            _approval(address(safe), _single(SMART_SESSION, abi.encodeCall(ISmartSession.removeSession, (pid))));
+            _approval(address(safe), _call(SMART_SESSION, abi.encodeCall(ISmartSession.removeSession, (pid))));
         _everywhere(a, _byMain(a), "stop the session with a passkey");
         for (uint256 i; i < 3; i++) {
             _on(i);
@@ -228,7 +224,7 @@ contract MultiChainValidatorForkTest is AccountFixture {
         bytes memory sigs = _byMain(a);
         for (uint256 i; i < 3; i++) {
             _on(i);
-            PackedUserOperation memory op = _op(address(safe), _addOwner(address(safe), makeAddr("attacker")));
+            PackedUserOperation memory op = _op(address(safe), _bare(_addOwner(address(safe), makeAddr("attacker"))));
             _refused(op, _sig(a, i, sigs), BAD_SIGNATURE);
             op = _op(address(safe), a.ops[i].callData);
             op.accountGasLimits = bytes32((uint256(900_000) << 128) | 399_999);
@@ -439,7 +435,7 @@ contract MultiChainValidatorForkTest is AccountFixture {
             Tree memory t;
             t.ops = new PackedUserOperation[](1);
             t.leaves = new bytes32[](1);
-            t.ops[0] = _op(account, _addOwner(account, newSigner));
+            t.ops[0] = _op(account, _bare(_addOwner(account, newSigner)));
             t.leaves[0] = _leaf(t.ops[0]);
             (t.validAfter, t.validUntil) = (uint48(CLOCK), uint48(CLOCK + 1 hours));
             _signTree(t);

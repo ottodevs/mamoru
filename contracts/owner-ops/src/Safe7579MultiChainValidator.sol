@@ -42,7 +42,7 @@ interface IModuleHost {
  *  - Every malformed signature fails validation without a revert, and the Safe signature bytes have one layout only.
  *
  * It holds no owner and no list of keys: an owner the Safe removes cannot approve here any more, and one it adds can. Its
- * only storage is one epoch per account.
+ * only storage is, per account, an epoch and how many times the account called `revokeAll`.
  *
  * How an approval ends. One signature covers up to 1,024 leaves, its window may start at any date, and the owner may not
  * see either. So nothing here counts on the nonce alone to end an approval: it moves by one, and a tree can hold an
@@ -55,8 +55,19 @@ interface IModuleHost {
  * Until one of the two happens on a chain, an approval is good there for its whole window. Installing or uninstalling
  * this module changes no epoch: an account that installs it calls `revokeAll` in the same transaction.
  *
+ * The exception is an approval signed when the next epoch is already known: by someone who holds the signature of the
+ * operation that will make it, or who knows the block before a `revokeAll`. Its tree can name that epoch. It outlives that
+ * operation or `revokeAll`, and ends with the one after.
+ *
+ * The epoch is read in validation, and the EntryPoint validates a whole bundle before it runs any of it. So an operation
+ * that is already validated still runs after a `revokeAll` earlier in the same bundle, and anyone can build that bundle
+ * from public bytes. `requireNotRevoked` closes this: the first call of every operation under an approval MUST be
+ * `requireNotRevoked(revocationsOf(account))`, with the count read when the tree is built, in a batch that reverts whole.
+ * It protects the operations an honest client builds. Nothing here refuses one that leaves the call out.
+ *
  * The client that builds the tree MUST rebuild and check every leaf before it asks for the signature: a chain sees only
- * its own leaf (Candide's known issue K-02).
+ * its own leaf (Candide's known issue K-02). It reads `epochOf` again for every tree and never computes it: whoever sends
+ * an operation can encode its signature another way, and so changes the epoch it makes.
  */
 contract Safe7579MultiChainValidator {
     uint256 public constant MAX_DEPTH = 10;
@@ -75,6 +86,12 @@ contract Safe7579MultiChainValidator {
 
     /// What the next approval of an account on this chain must name. 0 until its first operation or `revokeAll`.
     mapping(address account => bytes32 epoch) public epochOf;
+    /// How many times an account called `revokeAll` on this chain. Operations do not change it.
+    mapping(address account => uint256 count) public revocationsOf;
+
+    event ApprovalsRevoked(address indexed account, uint256 revocations, bytes32 epoch);
+
+    error Revoked(uint256 expected, uint256 revocations);
 
     // ------------------------------------------------------------ ERC-7579 module
 
@@ -103,12 +120,21 @@ contract Safe7579MultiChainValidator {
      * The calling account voids every approval signed for it on this chain, whatever its nonce or its window. For the
      * transactions that do not come through an approval: an owner change, a Stop, installing this module.
      *
-     * The new epoch can be computed once the block before this one is known. An approval signed in that gap (up to 12
-     * seconds on Ethereum) could name it, and then lives until the next operation or `revokeAll`.
+     * The new epoch can be computed once the block before this one is known. An approval signed after that could name it,
+     * and then lives until the next operation or `revokeAll`.
      */
     function revokeAll() external {
-        epochOf[msg.sender] =
+        bytes32 epoch =
             keccak256(abi.encode(epochOf[msg.sender], blockhash(block.number - 1), block.timestamp, msg.sender));
+        epochOf[msg.sender] = epoch;
+        emit ApprovalsRevoked(msg.sender, ++revocationsOf[msg.sender], epoch);
+    }
+
+    /// The first call of an operation under an approval: it reverts if the account called `revokeAll` after the tree was
+    /// built, also when that happened between this operation's validation and now.
+    function requireNotRevoked(uint256 expected) external view {
+        uint256 revocations = revocationsOf[msg.sender];
+        if (revocations != expected) revert Revoked(expected, revocations);
     }
 
     // ------------------------------------------------------------ validation

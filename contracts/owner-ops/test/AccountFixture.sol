@@ -39,8 +39,16 @@ interface ISafe7579 {
 }
 
 interface ISmartSession {
+    function enableSessions(Session[] calldata sessions) external returns (bytes32[] memory);
     function removeSession(bytes32 permissionId) external;
     function isPermissionEnabled(bytes32 permissionId, address account) external view returns (bool);
+}
+
+/// One call of a batch (ERC-7579).
+struct Execution {
+    address target;
+    uint256 value;
+    bytes callData;
 }
 
 struct ModuleInit {
@@ -115,6 +123,32 @@ contract YesPolicy {
 
     function checkAction(bytes32, address, address, uint256, bytes calldata) external pure returns (uint256) {
         return 0;
+    }
+}
+
+/// An owner that is a contract and keeps what it approves on chain: its signature is the same bytes for every approval.
+contract FixedSignatureOwner {
+    mapping(bytes32 => bool) public approved;
+
+    function approve(bytes32 digest) external {
+        approved[digest] = true;
+    }
+
+    function isValidSignature(bytes calldata data, bytes calldata) external view returns (bytes4) {
+        return approved[keccak256(data)] ? bytes4(0x20c13b0b) : bytes4(0);
+    }
+}
+
+/// Anyone's own account: its operation is always good, and runs a call of its choice. What a stranger needs to put one of
+/// the account's ordinary Safe transactions inside a bundle, before an operation of that account.
+contract StrangersAccount {
+    function validateUserOp(PackedUserOperation calldata, bytes32, uint256) external pure returns (uint256) {
+        return 0;
+    }
+
+    function run(address to, bytes calldata data) external {
+        (bool ok,) = to.call(data);
+        require(ok, "run");
     }
 }
 
@@ -350,9 +384,26 @@ abstract contract AccountFixture is Test {
 
     /// An ordinary Safe transaction approved by the main passkey, on this chain only (today's path).
     function _ownerTx(address s, address to, bytes memory data, uint8 op) internal {
-        bytes32 h = ISafe(s).getTransactionHash(to, 0, data, op, 0, 0, 0, address(0), address(0), ISafe(s).nonce());
-        bytes memory sig = _contractSig(SHARED_SIGNER, _assertion(mainKey, h));
-        require(ISafe(s).execTransaction(to, 0, data, op, 0, 0, 0, address(0), payable(address(0)), sig), "owner tx");
+        (bool ok, bytes memory ret) = s.call(_ownerTxBytes(s, to, data, op));
+        require(ok && abi.decode(ret, (bool)), "owner tx");
+    }
+
+    /// Its bytes, as anyone can read them while it is pending.
+    function _ownerTxBytes(address s, address to, bytes memory data, uint8 op) internal view returns (bytes memory) {
+        bytes32 h = _ownerTxHash(s, to, data, op, ISafe(s).nonce());
+        return _execBytes(to, data, op, _contractSig(SHARED_SIGNER, _assertion(mainKey, h)));
+    }
+
+    function _ownerTxHash(address s, address to, bytes memory data, uint8 op, uint256 nonce)
+        private
+        view
+        returns (bytes32)
+    {
+        return ISafe(s).getTransactionHash(to, 0, data, op, 0, 0, 0, address(0), address(0), nonce);
+    }
+
+    function _execBytes(address to, bytes memory data, uint8 op, bytes memory sig) private pure returns (bytes memory) {
+        return abi.encodeCall(ISafe.execTransaction, (to, 0, data, op, 0, 0, 0, address(0), payable(address(0)), sig));
     }
 
     // ------------------------------------------------------------ signatures
@@ -368,12 +419,17 @@ abstract contract AccountFixture is Test {
 
     /// A WebAuthn assertion over `challenge`, encoded the way the Safe passkey signers decode it.
     function _assertion(uint256 key, bytes32 challenge) internal pure returns (bytes memory) {
+        return _assertion(key, challenge, false);
+    }
+
+    /// Every P-256 signature (r, s) has a twin (r, n - s), which anyone can compute. `high` asks for the larger s.
+    function _assertion(uint256 key, bytes32 challenge, bool high) internal pure returns (bytes memory) {
         bytes memory authData = abi.encodePacked(keccak256("mamoru.test"), uint8(0x05), uint32(1)); // UP | UV
         string memory fields = '"origin":"https://mamoru.test","crossOrigin":false';
         bytes memory clientData =
             abi.encodePacked('{"type":"webauthn.get","challenge":"', _b64url(challenge), '",', fields, "}");
         (bytes32 r, bytes32 s) = vm.signP256(key, sha256(abi.encodePacked(authData, sha256(clientData))));
-        uint256 sv = uint256(s) > P256_N / 2 ? P256_N - uint256(s) : uint256(s);
+        uint256 sv = (uint256(s) > P256_N / 2) != high ? P256_N - uint256(s) : uint256(s);
         return abi.encode(authData, fields, uint256(r), sv);
     }
 
@@ -396,12 +452,28 @@ abstract contract AccountFixture is Test {
         op.accountGasLimits = bytes32((uint256(900_000) << 128) | 400_000);
     }
 
-    function _single(address target, bytes memory data) internal pure returns (bytes memory) {
-        return abi.encodeCall(ISafe7579.execute, (bytes32(0), abi.encodePacked(target, uint256(0), data)));
+    function _call(address target, bytes memory data) internal pure returns (Execution memory) {
+        return Execution(target, 0, data);
     }
 
-    function _addOwner(address s, address owner) internal pure returns (bytes memory) {
-        return _single(s, abi.encodeCall(ISafe.addOwnerWithThreshold, (owner, 1)));
+    function _addOwner(address s, address owner) internal pure returns (Execution memory) {
+        return _call(s, abi.encodeCall(ISafe.addOwnerWithThreshold, (owner, 1)));
+    }
+
+    /// A call on its own: what a session sends, and what a front that hides an operation would sign.
+    function _bare(Execution memory c) internal pure returns (bytes memory) {
+        return abi.encodeCall(ISafe7579.execute, (bytes32(0), abi.encodePacked(c.target, c.value, c.callData)));
+    }
+
+    /// What the app builds under an approval: a batch that reverts whole, and first in it the account's `revokeAll` count
+    /// as it is now on this fork.
+    function _guarded(address s, Execution memory c) internal view returns (bytes memory) {
+        Execution[] memory batch = new Execution[](2);
+        uint256 revocations = validator.revocationsOf(s);
+        batch[0] =
+            _call(address(validator), abi.encodeCall(Safe7579MultiChainValidator.requireNotRevoked, (revocations)));
+        batch[1] = c;
+        return abi.encodeCall(ISafe7579.execute, (bytes32(uint256(1) << 248), abi.encode(batch)));
     }
 
     function _hash(bytes32 a, bytes32 b) internal pure returns (bytes32) {
@@ -417,10 +489,10 @@ abstract contract AccountFixture is Test {
     }
 
     /// One operation per chain and the tree over them: root = H(H(base, monad), ethereum).
-    function _approval(address s, bytes memory callData) internal returns (Approval memory a) {
+    function _approval(address s, Execution memory c) internal returns (Approval memory a) {
         for (uint256 i; i < 3; i++) {
             _on(i);
-            a.ops[i] = _op(s, callData);
+            a.ops[i] = _op(s, _guarded(s, c));
         }
         _tree(a);
     }
@@ -556,7 +628,7 @@ abstract contract AccountFixture is Test {
     // ------------------------------------------------------------ the session beside them
 
     function _sessionOp(address s) internal view returns (PackedUserOperation memory op, bytes memory sig) {
-        op = _op(s, _single(address(counter), abi.encodeCall(Counter.ping, ())));
+        op = _op(s, _bare(_call(address(counter), abi.encodeCall(Counter.ping, ()))));
         op.nonce = ENTRY_POINT.getNonce(s, uint192(uint256(uint160(SMART_SESSION)) << 32));
         bytes32 h = ENTRY_POINT.getUserOpHash(op);
         bytes32 eth = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h));
