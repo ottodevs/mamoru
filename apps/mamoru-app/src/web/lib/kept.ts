@@ -99,7 +99,12 @@ function parse(text: string | null): Kept | null {
 }
 const readKept = (): Kept | null => parse(get(KEPT_KEY))
 
-export const forgetKept = (): void => drop(KEPT_KEY)
+const dropKept = (): void => drop(KEPT_KEY)
+/** Signed out, locked or another account: nothing of it stays, in the browser or in this page. */
+export function forgetKept(): void {
+  dropKept()
+  clear.clear()
+}
 
 /** One read of the copy is over: it alone goes from it, unless another tab has kept a newer one, also while this one was making its own. */
 function forgetRead(read: 'ops' | 'vsIdle', at: number | undefined): void {
@@ -141,7 +146,7 @@ export function openKept(qc: QueryClient, now: number = Date.now()): boolean {
   put('session', queryKeys.session, k.session!)
   put('funding', queryKeys.funding(k.accountKey), k.funding)
   const b = k.funding.before
-  if (b && /^\d+$/.test(b.total)) setClear(k.accountKey, { ...b, total: BigInt(b.total) })
+  if (b && /^\d+$/.test(b.total) && Number.isFinite(b.block) && Number.isFinite(b.at)) setClear(k.accountKey, { ...b, total: BigInt(b.total) })
   if (good(k.ops)) put('ops', queryKeys.ops(k.accountKey), k.ops!)
   else forgetRead('ops', k.ops?.at)
   if (good(k.vsIdle)) put('vsIdle', vsIdleKey(k.accountKey, k.session!.data), k.vsIdle!)
@@ -158,7 +163,7 @@ export function keptShown(): void {
 export function openWithout(qc: QueryClient): boolean {
   const was = stillKept(qc)
   if (!was.length) return false
-  forgetKept()
+  dropKept()
   opened = {}
   for (const { queryKey } of was) qc.getQueryCache().find({ queryKey, exact: true })?.reset()
   return true
@@ -182,7 +187,7 @@ export function onKeptOver(qc: QueryClient, cb: () => void, every = 60_000): () 
     if (over.some((o) => o.read === 'session' || o.read === 'funding')) {
       clearInterval(t)
       // Another tab may have kept a newer one.
-      if (readKept()?.funding?.at === opened.funding?.at) forgetKept()
+      if (readKept()?.funding?.at === opened.funding?.at) dropKept()
       return cb()
     }
     for (const { read, at, queryKey } of over) {
@@ -203,7 +208,7 @@ const ADDRESS = /0x[0-9a-f]{40}(?![0-9a-f])/gi
  * No whole address of the account on any network, or of whom it paid, wherever it is: money is sent only to one that was read, or written,
  * in this visit. Nor a name in its place. One that is short already was on a page that is still on its copy.
  */
-function withoutWhose(key: string, v: unknown): unknown {
+export function withoutWhose(key: string, v: unknown): unknown {
   if (LEFT_OUT.has(key)) return undefined
   if (typeof v !== 'string' || PUBLIC.has(key)) return v
   const short = v.replace(ADDRESS, (m) => shortHex(m))
@@ -252,13 +257,14 @@ export function keepAccount(qc: QueryClient, accountKey: string, lines: ((ops: r
       : {}),
   }
   // Full or blocked: an older copy must not stay behind a newer account.
-  if (!set(KEPT_KEY, JSON.stringify(kept, withoutWhose))) forgetKept()
+  if (!set(KEPT_KEY, JSON.stringify(kept, withoutWhose))) dropKept()
 }
 
 /** Once the session of this visit is read: what was kept for no one, for another account, or beside a support view, goes. */
 export function settleKept(session: SessionView | null): void {
   const k = readKept()
   if (k && (!session || session.readOnly || session.accountKey !== k.accountKey)) forgetKept()
+  for (const key of clear.keys()) if (key !== session?.accountKey) clear.delete(key)
 }
 
 /**

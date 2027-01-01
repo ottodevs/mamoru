@@ -115,9 +115,9 @@ export class RequestGate {
 /**
  * One owner action: the API prepares a Safe transaction, the passkey signs its safeTxHash, the API submits it.
  * Preparing and signing are two taps, so the passkey prompt always runs inside a user gesture.
- * otto/mamoru#682: the result is there as soon as what the passkey signed leaves. One that was refused goes back to where it came from.
+ * otto/mamoru#682, `atOnce`: the result is there as soon as what the passkey signed leaves. One that was refused goes back to where it came from.
  */
-export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string; /** False: its screen is closed, and says nothing of it. */ open?: boolean; /** What comes next needs Mamoru's answer, so the result waits for it. */ needsAnswer?: boolean } = {}) {
+export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string; /** False: its screen is closed, and says nothing of it. */ open?: boolean; /** What it shows next does not need Mamoru's answer. A screen that does not say so waits for it. */ atOnce?: boolean } = {}) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<Prepared | null>(null)
@@ -221,7 +221,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
           sign: (signal) => signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)), signal),
           send: (sig) => SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept)),
           onSend: () => {
-            if (opts.needsAnswer || !shown()) return
+            if (!opts.atOnce || !shown()) return
             setResult(sentRow({ id: prepared.tx.prepareId, kind: SENT_AS[kind], at: Date.now(), state: 'sent', ...(body ? { amountUsdc: body.amountUsdc } : {}) }))
             setBusy(null)
           },
@@ -280,7 +280,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         if (shown()) setBusy(null)
       }
     },
-    [accountKey, api, kind, prepare, prepared, prompt, qc, report, opts.lead, opts.needsAnswer],
+    [accountKey, api, kind, prepare, prepared, prompt, qc, report, opts.lead, opts.atOnce],
   )
 
   const approveRef = useRef<typeof approve | null>(null)

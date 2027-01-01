@@ -11,7 +11,7 @@ import { RECOVERY_CASES, recoveryFixture as recoveryScreensFixture, type Recover
 import { fixtureApprovalId, STRATEGY_CASES, strategiesFixture, type StrategyCase } from './strategies.ts'
 import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
-import { isMove, ROW, type LostSend } from '../lib/lost-answer.ts'
+import { isMove, ROW, type Answered, type LostSend } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { savingsMax } from '../lib/withdraw-tiers.ts'
 import { mixSeries, type MixEvent } from '../lib/mix-basket.ts'
@@ -616,6 +616,7 @@ if (wtop === 'flight' || wtop === 'done') {
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
 // through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute.
 // ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left. ?slowsend=<ms>: the answer takes so long.
+// ?sent=fails: it was taken, and 3 s later it did not go through. ?sent=first-fails: so the first one, after 14 s, and the ones after it do.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
 const LATER_MS = 6_000
@@ -641,7 +642,8 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   if (refused) return refused()
   if (answerAs?.get('sent') === 'failed') return later(null, SEND_MS).then(() => delay(didNot(kind, id, amount)))
   const taken = () => {
-    const op = Object.assign(take(), { prepareId: id, ...(amount ? { amountUsdc: amount } : {}) })
+    const fails = answerAs?.get('sent') === 'fails' ? 3_000 : answerAs?.get('sent') === 'first-fails' && leftAt.size === 1 ? 14_000 : 0
+    const op = Object.assign(fails ? fixtureOp(kind, () => undefined, fails) : take(), { prepareId: id, ...(amount ? { amountUsdc: amount } : {}) })
     if (ops !== liveState.ops) ops.push(liveState.ops.pop()!)
     return op
   }
@@ -678,17 +680,35 @@ if ((lostAs === 'landed' || lostAs === 'failed') && typeof localStorage !== 'und
     }
   }, LATER_MS)
 }
-function fixtureOp(kind: OpView['kind'], after: () => void): OpView {
+// What another tab approved, or this one before it was loaded again, is in the history of this one too, and ends as it does there (otto/mamoru#682).
+function fromOthers(): void {
+  if (typeof localStorage === 'undefined') return
+  for (const key of Object.keys(localStorage).filter((k) => k.startsWith('mamoru:lost:'))) {
+    const l = JSON.parse(localStorage.getItem(key)!) as Answered | LostSend
+    if (l.state !== 'answered' || leftAt.has(l.id) || isMonad(l.accountKey) || liveState.ops.some((o) => o.prepareId === l.id)) continue
+    const op: OpView = { ...l.op, prepareId: l.id }
+    liveState.ops.push(op)
+    if (op.state === 'confirmed' || op.state === 'failed') continue
+    setTimeout(() => {
+      const f = liveState.funding
+      Object.assign(op, { state: 'confirmed', block: (f.block += 3), txHash: `0x${'e'.repeat(64)}`, updatedAt: new Date().toISOString() })
+      const left = BigInt(f.usdc) - BigInt(op.kind === 'transfer' ? (op.amountUsdc ?? 0) : 0)
+      f.usdc = String(left > 0n ? left : 0n)
+    }, Math.max(0, Date.parse(op.updatedAt) + 5_000 - Date.now()))
+  }
+}
+function fixtureOp(kind: OpView['kind'], after: () => void, fails = 0): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, kind, state: 'submitted', updatedAt: new Date().toISOString() }
   liveState.ops.push(op)
   setTimeout(() => {
+    if (fails) return void Object.assign(op, { state: 'failed', code: 'OWNER_TX_ERROR', updatedAt: new Date().toISOString() })
     op.state = 'confirmed'
     op.block = (liveState.funding.block += 3)
     op.txHash = `0x${String(liveState.n).padStart(64, 'b')}`
     op.updatedAt = new Date().toISOString()
     after()
-  }, 5000)
+  }, fails || 5000)
   return op
 }
 
@@ -854,7 +874,7 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => read('ops', () => ({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) })),
+  ops: (k) => read('ops', () => (fromOthers(), { ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) })),
   ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
     delay(

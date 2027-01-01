@@ -34,12 +34,15 @@ export const queryKeys = {
  * changes, and drops the one on its way: the one in its place counts (after a second time the first one is told that it was dropped).
  */
 export async function readNow(qc: QueryClient, queryKey: readonly unknown[]): Promise<boolean> {
-  const since = Date.now()
-  for (let first = true; ; first = false) {
-    await qc.refetchQueries({ queryKey, exact: true }, { cancelRefetch: first })
-    const q = qc.getQueryState(queryKey)
-    if ((q?.dataUpdatedAt ?? 0) >= since) return true
-    if (q?.fetchStatus !== 'fetching') return false
+  // How many came, not when: one that fails can end in the millisecond of the one before it.
+  const count = () => qc.getQueryState(queryKey)?.dataUpdateCount ?? 0
+  const before = count()
+  await qc.refetchQueries({ queryKey, exact: true })
+  for (;;) {
+    if (count() > before) return true
+    const q = qc.getQueryCache().find({ queryKey, exact: true })
+    if (q?.state.fetchStatus !== 'fetching' || !q.promise) return false
+    await q.promise.catch(() => undefined)
   }
 }
 
@@ -474,13 +477,14 @@ export function opsInterval(ops: readonly Pick<OpView, 'kind' | 'state'>[] | und
   return open.length ? 30_000 : false
 }
 
-export function useOps(accountKey: string | undefined, enabled: boolean) {
+/** `owed`: this history does not have yet what it should (otto/mamoru#682), and is read until it does, also after a read that failed. */
+export function useOps(accountKey: string | undefined, enabled: boolean, owed: (ops: readonly OpView[]) => boolean = () => false) {
   const api = useApi()
   return useQuery({
     queryKey: queryKeys.ops(accountKey ?? ''),
     queryFn: () => api.ops(accountKey as string),
     enabled: enabled && accountKey !== undefined,
-    refetchInterval: (q) => opsInterval(q.state.data?.ops),
+    refetchInterval: (q) => (owed(q.state.data?.ops ?? []) ? 4_000 : opsInterval(q.state.data?.ops)),
   })
 }
 

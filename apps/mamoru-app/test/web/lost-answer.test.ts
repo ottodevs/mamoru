@@ -93,7 +93,8 @@ const until = async (done: () => boolean) => {
   for (let i = 0; i < 5_000 && !done(); i++) await turn()
   expect(done()).toBe(true)
 }
-const kept = () => [...store.values()].map((v) => JSON.parse(v) as LostSend)
+/** What nobody knows the end of yet, or is still said. One that was answered stays for the other tabs, and is another thing (otto/mamoru#682). */
+const kept = () => [...store.values()].map((v) => JSON.parse(v) as LostSend).filter((l) => !['answered'].includes(l.state))
 const waits = (asked: number[]) => asked.slice(1).map((t, i) => (t - asked[i]!) / 1_000)
 
 let L: Lib
@@ -375,7 +376,7 @@ describe('its answer is lost', () => {
     let said = 0
     const t = c.now()
     expect(await approve(L, { c, a, send: () => (out++, Promise.reject(lost())), onLost: () => void (said++, expect(L.lostSends.get(K)).toMatchObject([{ state: 'lost' }])) })).toEqual(mine)
-    expect([out, said, a.asked, a.ids, store.size]).toEqual([1, 1, [t], [ID], 0])
+    expect([out, said, a.asked, a.ids, kept().length]).toEqual([1, 1, [t], [ID], 0])
     // The app has it in its history before the line goes, beside what was there.
     expect(a.qc.getQueryData<unknown>(queryKeys.ops(K))).toEqual({ ops: [old, mine] })
   })
@@ -394,7 +395,7 @@ describe('its answer is lost', () => {
       const a = account(c, () => sent())
       ;(a.api as { ops: unknown }).ops = () => Promise.reject(e)
       expect(await approve(L, { c, a })).toMatchObject({ opId: 'own-3-transfer' })
-      expect([a.asked.length, store.size, a.qc.getQueryData(queryKeys.ops(K))]).toEqual([1, 0, undefined])
+      expect([a.asked.length, kept().length, a.qc.getQueryData(queryKeys.ops(K))]).toEqual([1, 0, undefined])
     }
     // The same for what an earlier page left: the line goes, and never says that it could not be checked.
     store.set(`mamoru:lost:${ID}`, JSON.stringify({ id: ID, accountKey: K, kind: 'transfer', at: c.now(), state: 'lost' }))
@@ -402,7 +403,7 @@ describe('its answer is lost', () => {
     ;(a.api as { ops: unknown }).ops = () => Promise.reject(no(500))
     lose('first')
     L.goOnLooking(a.api, a.qc, [K], c)
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
     expect(a.asked.length).toBe(1)
   })
 
@@ -576,7 +577,7 @@ describe('the next one of its kind, after one that could not be checked', () => 
       keep(more)
       const a = account(clock(), () => says)
       ;(a.api as { bridgeOutStatus: unknown }).bridgeOutStatus = async () => ({ enabled: true, route: null })
-      expect([await L.beforeNext(a.api, a.qc, K, more.kind ?? 'transfer'), a.ids, store.size]).toEqual([line, [ID], 0])
+      expect([await L.beforeNext(a.api, a.qc, K, more.kind ?? 'transfer'), a.ids, kept().length]).toEqual([line, [ID], 0])
       if (!L.isMove(more.kind ?? 'transfer')) expect(a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.map((o) => o.prepareId)).toEqual([ID])
     })
 
@@ -597,7 +598,7 @@ describe('the next one of its kind, after one that could not be checked', () => 
       says = sent()
       await turn()
       P.askNow()
-      await until(() => store.size === 0)
+      await until(() => kept().length === 0)
       expect(a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops).toHaveLength(1)
     }
   })
@@ -673,7 +674,7 @@ describe('the next one of its kind, after one that could not be checked', () => 
 
     test('"in hand" that comes after "sent": it is told that it was sent, and not that it is being checked', async () => {
       const { a, told } = await both(sent(), HAND, sent())
-      expect([told, a.asked.length, a.ids, store.size]).toEqual([SENT_LINE, 3, [ID, ID, ID], 0])
+      expect([told, a.asked.length, a.ids, kept().length]).toEqual([SENT_LINE, 3, [ID, ID, ID], 0])
       expect(L.lostSends.checking(K, 'transfer')).toBe(false)
     })
     test('one that cannot be read after "sent": it is told, and nothing is prepared', async () => {
@@ -681,7 +682,7 @@ describe('the next one of its kind, after one that could not be checked', () => 
         expect((await both(sent(), second, sent())).told).toBe(SENT_LINE)
         // Nor when the second one cannot be read either. Once, and no more.
         const { a, told } = await both(sent(), second, no(503, 'OPERATOR_UNAVAILABLE'))
-        expect([told, a.asked.length, store.size]).toEqual([LOOK, 3, 0])
+        expect([told, a.asked.length, kept().length]).toEqual([LOOK, 3, 0])
       }
     })
     test('what is kept by then is what counts: that it never was sent, or that another tab looks for it', async () => {
@@ -712,7 +713,7 @@ describe('the next one of its kind, after one that could not be checked', () => 
     await turn()
     L.askNow()
     await until(() => !L.lostSends.checking(K, 'transfer'))
-    expect(store.size).toBe(0)
+    expect(kept().length).toBe(0)
   })
 
   test('nobody is asked about another thing, another account, or one that is known', async () => {
@@ -737,7 +738,7 @@ describe('the next one of its kind, after one that could not be checked', () => 
     keep({ closed: true })
     const b = account(clock(), () => NEVER)
     L.goOnLooking(b.api, b.qc, [K], clock())
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
   })
 
   test('the session ended while it is looked for: nobody is asked again and again', async () => {
@@ -798,7 +799,7 @@ describe('another tab', () => {
         expect((await caught(approve(P, { c, a: account(c, () => HAND), more: { id: idAt(2) } }))).message).toBe('That approval was closed. Approve it again.')
         const t = c.now()
         P.goOnLooking(account(c, () => HAND).api, new QueryClient(), [K], c)
-        await until(() => store.size === 0)
+        await until(() => kept().length === 0)
         expect(c.now() - t).toBeLessThanOrEqual(2 * MIN + 2_000)
       }
       // Once the lock is here, with the prompt still open.
@@ -819,7 +820,7 @@ describe('another tab', () => {
     await until(() => c.now() - t > 10 * MIN)
     expect(kept()).toMatchObject([{ state: 'asked' }])
     lose('first')
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
     expect(a.asked.length).toBe(0)
   })
 
@@ -893,7 +894,7 @@ describe('another tab', () => {
       const b = account(c, () => sent())
       const t = c.now()
       second.goOnLooking(b.api, b.qc, [K], c)
-      await until(() => store.size === 0)
+      await until(() => kept().length === 0)
       expect(b.asked[0]! - t).toBeGreaterThanOrEqual(5_000)
     }
   })
@@ -912,7 +913,7 @@ describe('the page is lost on the way', () => {
     for (let i = 0; i < 20; i++) await turn()
     expect([a.asked.length, again.lostSends.get(K)[0]!.state]).toEqual([0, 'sent'])
     lose('first')
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
     expect([a.asked.length, a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.length]).toEqual([3, 1])
   })
 
@@ -925,7 +926,7 @@ describe('the page is lost on the way', () => {
     for (let i = 0; i < 20; i++) await turn()
     expect(store.size).toBe(1)
     lose('first')
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
     expect(a.asked.length).toBe(0)
   })
 
@@ -976,7 +977,7 @@ describe('the page is lost on the way', () => {
     L.lostSends.drop(ID)
     expect(await answer).toMatchObject({ opId: 'own-3-transfer' })
     await until(() => b.qc.getQueryState(queryKeys.ops(K))!.isInvalidated)
-    expect([b.asked.length, store.size]).toEqual([0, 0])
+    expect([b.asked.length, kept().length]).toEqual([0, 0])
   })
 
   test('closed by the owner while this page slept: it is not written back', async () => {
@@ -1086,7 +1087,7 @@ describe('whose it is', () => {
     expect([a.asked.length, L.lostSends.get(K).map((l) => [l.amountUsdc, l.state])]).toEqual([0, [[undefined, 'lost']]])
     const b = account(c, () => sent())
     L.goOnLooking(b.api, b.qc, [K], c)
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
     // A refusal too: the next sign-in asks.
     const next = caught(approve(L, { c, a, send }))
     await turn()
@@ -1128,7 +1129,7 @@ describe('whose it is', () => {
     for (let i = 0; i < 3; i++) L.goOnLooking(b.api, b.qc, [K], c)
     await until(() => b.asked.length === 1)
     end(sent())
-    await until(() => store.size === 0)
+    await until(() => kept().length === 0)
     expect(b.asked.length).toBe(1)
   })
 
@@ -1149,7 +1150,7 @@ describe('whose it is', () => {
       expect([inFlight, L.lostSends.checking(K, 'transfer')]).toEqual([inFlight, true])
       const back = account(c, () => sent())
       L.goOnLooking(back.api, back.qc, [K], c)
-      await until(() => store.size === 0)
+      await until(() => kept().length === 0)
     }
   })
 

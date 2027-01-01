@@ -229,8 +229,10 @@ describe('deposit cap', () => {
     expect(html).toContain('>Start allocation</button>')
   })
   test('while the withdraw is in flight the notice steps aside', async () => {
-    const sending: OpView = { opId: 'own-2-transfer', kind: 'transfer', state: 'submitted', updatedAt: '2026-10-01T10:05:00Z' }
+    const sending: OpView = { opId: 'own-2-transfer', kind: 'transfer', state: 'submitted', updatedAt: new Date().toISOString() }
     expect((await renderRoute('/', fixtureSession, overFunding, { ops: [refused, sending] })).html).not.toContain('data-testid="over-cap"')
+    // otto/mamoru#682: one that nobody signed is not on its way.
+    expect((await renderRoute('/', fixtureSession, overFunding, { ops: [refused, { ...sending, state: 'proposed' }] })).html).toContain('data-testid="over-cap"')
   })
   test('over the cap wins over an armed activation: the notice and the withdraw show while the start is still armed', async () => {
     const armedOp: OpView = { opId: 'own-1-activate', kind: 'activate', state: 'proposed', code: 'ARMED', updatedAt: '2026-10-01T10:00:00Z' }
@@ -505,9 +507,12 @@ describe('renewing the approval', () => {
   })
 
   test('a renewal on its way hides the row; history reads it in plain words', async () => {
-    const sent: OpView = { opId: 'own-4-renew', kind: 'renew', state: 'submitted', updatedAt: '2026-10-11T10:00:00Z' }
-    const { html } = await renderRoute('/', fixtureSession, running({ validUntil: now + 12 * 86_400, renewDue: true, expired: false }), { ops: [sent] })
-    expect(html).not.toContain('data-testid="renew"')
+    const sent: OpView = { opId: 'own-4-renew', kind: 'renew', state: 'submitted', updatedAt: new Date().toISOString() }
+    const shown = async (op: OpView) => (await renderRoute('/', fixtureSession, running({ validUntil: now + 12 * 86_400, renewDue: true, expired: false }), { ops: [op] })).html.includes('data-testid="renew"')
+    expect(await shown(sent)).toBe(false)
+    // otto/mamoru#682: one that nobody signed holds nothing back, nor one that was taken and never moved.
+    expect(await shown({ ...sent, state: 'proposed' })).toBe(true)
+    expect([await shown({ ...sent, state: 'proposed', prepareId: 'p_5a7e' }), await shown({ ...sent, state: 'proposed', prepareId: 'p_5a7e', updatedAt: new Date(Date.now() - 31 * 60_000).toISOString() })]).toEqual([false, true])
     expect(opLine(sent)).toBe('Renewing approval')
     expect(opLine({ ...sent, state: 'confirmed' })).toBe('Approval renewed')
     expect(opLine({ ...sent, state: 'failed', code: 'OWNER_TX_FAILED' })).toBe('Renewal needs another approval')

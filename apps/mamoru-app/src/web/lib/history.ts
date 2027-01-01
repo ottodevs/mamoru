@@ -190,10 +190,10 @@ export function changeStepLine(op: OpView): string {
  * change of strategy is one row, with every step in its sheet (otto/mamoru#617).
  * `chainName`: the chain these ops are on (one sleeve's GET /ops).
  */
-export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null; /** otto/mamoru#617: what the owner chose. */ choices?: readonly StrategyChoiceView[] } = {}): HistoryRow[] {
+export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null; /** otto/mamoru#617: what the owner chose. */ choices?: readonly StrategyChoiceView[]; /** otto/mamoru#682: a failure that is still to be said (lib/ops.ts historyOps). */ owed?: (op: OpView) => boolean } = {}): HistoryRow[] {
   const chainName = opts.chainName ?? 'Base'
   const rows: HistoryRow[] = []
-  for (const e of historyEntries(historyOps([...ops]), opts.now, opts.choices)) {
+  for (const e of historyEntries(historyOps([...ops], opts.owed), opts.now, opts.choices)) {
     if (e.type === 'move') {
       const m = e.move
       if (m.id === opts.live) continue

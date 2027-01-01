@@ -47,7 +47,10 @@ export const withdrawalLine = (op: OpView): string => (op.state === 'failed' ? f
  * An approval that was prepared and that nobody signed, as the operator once kept them. One that names its approval was signed (otto/mamoru#680): the
  * operator keeps it from before it sends it, and for a second or two with no transaction.
  */
-export const neverSigned = (o: OpView): boolean => o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash && o.prepareId === undefined
+export const neverSigned = (o: OpView): boolean => o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash && o.prepareId == null
+
+/** When an approval was prepared, by Mamoru's clock: its id begins with it (apps/mamoru-operator/src/approvals.ts). Null for the ids of before. */
+export const preparedAt = (id: string | null | undefined): number | null => (id && /^[0-9a-f]{44}$/.test(id) ? Number.parseInt(id.slice(0, 12), 16) : null)
 
 /** One plain line per operation: what happened to the money. */
 export function opLine(op: OpView): string {
@@ -162,8 +165,11 @@ export function opTone(op: OpView): 'done' | 'pending' | 'retry' {
  * not a duplicate. The one known way a stale row can linger — an engine op left `submitted` across an operator
  * restart that the next run does not reconcile — is tracked separately (otto/mamoru#124, engine op restart
  * reconciliation) and is not something this function can tell apart from a real pending op with the fields it has.
+ *
+ * otto/mamoru#682: a withdrawal that failed is not superseded by one that was approved before that: it is another one, and its money is back.
+ * `owed`: a failure that is still to be said, whatever came after it.
  */
-export function historyOps(ops: OpView[]): OpView[] {
+export function historyOps(ops: OpView[], owed: (op: OpView) => boolean = () => false): OpView[] {
   const sorted = [...ops].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   const seen = new Set<OpView['kind']>()
   return sorted.filter((op) => {
@@ -171,16 +177,36 @@ export function historyOps(ops: OpView[]): OpView[] {
     const latest = !seen.has(op.kind)
     seen.add(op.kind)
     if (op.state !== 'failed') return true
-    return latest && !INTERNAL_FAILURES.has(op.code ?? '')
+    return !INTERNAL_FAILURES.has(op.code ?? '') && (latest || owed(op) || (op.kind === 'transfer' && !madeAgain(op, ops)))
   })
 }
+/** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */
+export function ownSeq(opId: string): number | null {
+  const m = /^own-(\d+)-/.exec(opId)
+  return m ? Number(m[1]) : null
+}
+/** The owner's operations of its kind that came after `op`. */
+export const laterOnes = (op: OpView, ops: readonly OpView[]): OpView[] => ops.filter((o) => o.kind === op.kind && !neverSigned(o) && (ownSeq(o.opId) ?? -1) > (ownSeq(op.opId) ?? Infinity))
+/** Whether another one of its kind was prepared after `op` failed. One that does not say when it was prepared counts as such. */
+export const madeAgain = (op: OpView, ops: readonly OpView[]): boolean => laterOnes(op, ops).some((o) => (preparedAt(o.prepareId) ?? Infinity) > Date.parse(op.updatedAt))
 
 export const TERMINAL = new Set<OpView['state']>(['confirmed', 'failed'])
+
+/** One of the owner's that nobody saw move in this long is not waited for any more. */
+export const OPEN_MS = 30 * 60_000
+/** When each of those that this browser sent left, by its own clock (lib/at-once.ts withSent): the time of their operation is by Mamoru's, which may be far from it. */
+export const leftAt = new Map<string, number>()
+/**
+ * Signed, and not over as far as anybody knows. An operator that starts again says what came of those it had, but not of one that it took more
+ * than a day before (apps/mamoru-operator/src/operator.ts start): without an end that one would be on its way for ever. Start that waits for money has none.
+ */
+export const underWay = (o: OpView, now: number = Date.now()): boolean =>
+  !TERMINAL.has(o.state) && !neverSigned(o) && (!owner(o) || o.code === 'ARMED' || now - (leftAt.get(o.prepareId ?? '') ?? Date.parse(o.updatedAt)) < OPEN_MS)
 
 /** True when the latest activation is armed or running (not failed). */
 export function activationLive(ops: OpView[]): boolean {
   const last = [...ops].filter((o) => o.kind === 'activate' && !neverSigned(o)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
-  return last !== undefined && last.state !== 'failed'
+  return last !== undefined && (last.state === 'confirmed' || underWay(last))
 }
 
 /** The account ran before and was stopped: a confirmed activation exists. */

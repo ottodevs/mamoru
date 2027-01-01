@@ -41,6 +41,38 @@ test('one that left before is not it', async () => {
   off()
 })
 
+test('one that fails in the millisecond of the one before it is not that one', async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const now = Date.now
+  Date.now = () => 1_800_000_000_000
+  try {
+    let n = 0
+    const queryFn = async () => (n++ ? Promise.reject(new Error('down')) : 1)
+    const off = new QueryObserver(qc, { queryKey: KEY, queryFn }).subscribe(() => undefined)
+    while (qc.getQueryData(KEY) === undefined) await wait(1)
+    expect(await readNow(qc, KEY)).toBe(false)
+    off()
+  } finally {
+    Date.now = now
+  }
+})
+
+test('one that nobody can ask for now, with another on its way, is waited for and not asked about over and over', async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  let answer: (v: number) => void = () => undefined
+  void qc.fetchQuery({ queryKey: KEY, queryFn: () => new Promise<number>((r) => (answer = r)) })
+  // Its screen is off, so nothing is asked again for it.
+  const off = new QueryObserver(qc, { queryKey: KEY, queryFn: async () => 2, enabled: false }).subscribe(() => undefined)
+  let asked = 0
+  const refetch = qc.refetchQueries.bind(qc)
+  qc.refetchQueries = ((...a: Parameters<typeof refetch>) => (asked++, refetch(...a))) as never
+  const read = readNow(qc, KEY)
+  await wait(20)
+  answer(7)
+  expect([await read, asked]).toEqual([true, 1])
+  off()
+})
+
 test('one that fails is said, once', async () => {
   const { qc, off, shown } = await page([1, null, 1])
   expect([await readNow(qc, KEY), shown()]).toEqual([false, 1])

@@ -80,10 +80,13 @@ test('a withdrawal is on its way as it is signed, and its answer changes nothing
   expect(await totals(page)).toEqual([BEFORE, AFTER])
 })
 
+const MAX_BACK = /back once your last withdrawal is through/i
 test('a second withdrawal counts with the first, before any reading has it', async ({ page }) => {
   await open(page, V7)
+  const max = sheet(page).getByRole('button', { name: 'Max', exact: true })
   const available = async () => {
     await button(page).click()
+    await expect(max).toBeEnabled({ timeout: 15_000 })
     const text = await sheet(page).getByText(/^\$[\d.,]+ available$/).textContent()
     await page.keyboard.press('Escape')
     return Number(text!.match(/[\d.]+/)![0])
@@ -91,12 +94,102 @@ test('a second withdrawal counts with the first, before any reading has it', asy
   const before = await available()
   await withdraw(page)
   await done(page)
-  expect(await available()).toBeCloseTo(before - 10)
+  // The next opening has its form. The most that there is waits for a reading that says it, and an amount that is written does not.
+  await button(page).click()
+  await expect(page.getByPlaceholder('0.00')).toBeVisible()
+  await expect(sheet(page)).toContainText('Max is back once your last withdrawal is through.')
+  await expect(max).toBeDisabled()
+  await page.keyboard.press('Escape')
   await withdraw(page)
   await expect(sheet(page)).toContainText(WAY)
   await done(page)
   await expect(total(page)).toContainText('1,019.16', { timeout: 1_000 })
+  expect(await available()).toBeCloseTo(before - 20)
   expect(await totals(page)).toEqual([BEFORE, AFTER, '1,019.16'])
+})
+
+test('with two Max, both wait, and nothing of the sheet moves when they are back', async ({ page }) => {
+  await open(page, `${V7}&withdrawtiers`)
+  await expect(total(page)).toContainText(BEFORE)
+  await withdraw(page)
+  await done(page)
+  await button(page).click()
+  const maxes = sheet(page).getByTestId(/^max-/)
+  await expect(maxes).toHaveCount(2)
+  for (const m of await maxes.all()) {
+    await expect(m).toBeDisabled()
+    await expect(m).toContainText(MAX_BACK)
+  }
+  const tall = () => sheet(page).getByTestId('withdraw-maxes').evaluate((e) => e.getBoundingClientRect().height)
+  const at = await tall()
+  for (const m of await maxes.all()) await expect(m).toBeEnabled({ timeout: 25_000 })
+  await expect(sheet(page)).not.toContainText(MAX_BACK)
+  expect(await tall()).toBe(at)
+})
+
+test('its answer comes after Done: the next opening of the sheet has its form', async ({ page }) => {
+  await open(page, `${V7}&slowsend=2500`)
+  await withdraw(page)
+  await expect(sheet(page)).toContainText(WAY, { timeout: 1_000 })
+  await done(page)
+  await expect(button(page)).toBeDisabled()
+  await expect(button(page)).toBeEnabled({ timeout: 8_000 })
+  await button(page).click()
+  await expect(page.getByPlaceholder('0.00')).toBeVisible()
+  await expect(sheet(page)).not.toContainText('on its way')
+  await expect(sheet(page).getByRole('button', { name: 'Done' })).toHaveCount(0)
+})
+
+test('another tab keeps it once it was answered, whatever it reads of the history, and ends it as the first one does', async ({ page, context }) => {
+  const [other, deaf] = [await context.newPage(), await context.newPage()]
+  await open(other, V7)
+  await open(deaf, `${V7}&down=ops`)
+  await open(page, `${V7}&slowsend=1500`)
+  for (const p of [page, other, deaf]) await expect(total(p)).toContainText(BEFORE)
+  await withdraw(page)
+  await done(page)
+  for (const p of [other, deaf]) {
+    await expect(total(p)).toContainText(AFTER)
+    await expect(notes(p)).toHaveText('On its way10.00 USDC')
+  }
+  // Answered, and read or not.
+  await expect(button(page)).toBeEnabled({ timeout: 5_000 })
+  await tab(other, 'History').click()
+  const row = other.locator('.hist-row').first()
+  await expect(row).toContainText('Withdrew 10.00 USDC', { timeout: 15_000 })
+  await expect(other.locator('.hist-row').filter({ hasText: '10.00 USDC' })).toHaveCount(1)
+  await expect(notes(other)).toHaveCount(0)
+  for (const p of [other, deaf]) expect(await totals(p)).toEqual([BEFORE, AFTER])
+  await expect(notes(deaf)).toHaveText('On its way10.00 USDC')
+})
+
+test('with no history read yet, its answer changes nothing either', async ({ page }) => {
+  await open(page, `${V7}&slowsend=1000&late=ops:12000`)
+  await expect(total(page)).toContainText(BEFORE)
+  await withdraw(page)
+  await done(page)
+  await expect(button(page)).toBeDisabled()
+  await expect(button(page)).toBeEnabled({ timeout: 5_000 })
+  await expect(notes(page)).toHaveText('On its way10.00 USDC')
+  await tab(page, 'History').click()
+  await expect(page.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC', { timeout: 25_000 })
+  expect(await totals(page)).toEqual([BEFORE, AFTER])
+})
+
+test('the first one fails and the second goes through: the first one says that its money is back', async ({ page }) => {
+  await open(page, `${V7}&sent=first-fails`)
+  await expect(total(page)).toContainText(BEFORE)
+  await withdraw(page)
+  await done(page)
+  await withdraw(page)
+  await done(page)
+  await expect(total(page)).toContainText('1,019.16')
+  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./, { timeout: 25_000 })
+  await expect(notes(page)).toHaveCount(1)
+  await expect(total(page)).toContainText(AFTER)
+  await tab(page, 'History').click()
+  await expect(page.locator('.hist-row').filter({ hasText: 'Withdrew 10.00 USDC' })).toHaveCount(1)
+  await expect(page.locator('.hist-row').filter({ hasText: 'Withdrawal needs another approval' })).toHaveCount(1)
 })
 
 test('a page loaded again and another tab show the same', async ({ page, context }) => {
@@ -208,7 +301,8 @@ test('another tab: what the account still asks for once the renewal ended is the
   await expect(other.getByTestId('renew')).toBeVisible()
   await renew(page, '')
   await expect(other.getByTestId('renew')).toHaveCount(0)
-  await expect(other.getByTestId('renew')).toBeVisible({ timeout: 8_000 })
+  // Its history has it, then that it ended, and then the account is read again.
+  await expect(other.getByTestId('renew')).toBeVisible({ timeout: 30_000 })
   await other.close()
 })
 test('a renewal that is refused: its band is back, and one line says why', async ({ page }) => {
@@ -283,6 +377,30 @@ test('with reduced motion the line is there at once', async ({ page }) => {
   expect(m.by).toBeGreaterThan(10)
   expect(m.steps).toBeLessThanOrEqual(1)
 })
+// Each is taken, and fails with its sheet open.
+for (const [what, query, doing, failed] of [
+  ['Stop', `${V7}&sent=fails`, 'Mamoru is stopping.', 'Stop needs another approval'],
+  ['Start', '/?stopped&sent=fails', 'Mamoru is starting.', 'Start needs another approval'],
+] as const)
+  test(`${what} that fails with its sheet open: the sheet says so, and then one line on Home`, async ({ page }) => {
+    await open(page, query)
+    if (what === 'Stop') {
+      // Home offers Stop again after one that was not sent.
+      await page.evaluate(() => localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'exit', at: Date.now() - 60_000, state: 'never', overAt: Date.now() - 50_000 })))
+      await page.goto(query)
+      await page.getByTestId('lost-note').getByRole('button', { name: 'Approve again' }).click()
+    } else await page.getByTestId('restart').click()
+    await sheet(page).locator('button.cta').click()
+    await sheet(page).getByRole('button', { name: /passkey/i }).click()
+    const line = sheet(page).getByRole('status')
+    await expect(line).toHaveText(doing, { timeout: 1_000 })
+    await expect(line).toHaveText(`${failed}.`, { timeout: 12_000 })
+    await expect(page.locator('body')).not.toContainText(doing)
+    await done(page)
+    await expect(notes(page)).toHaveCount(1)
+    await expect(notes(page)).toContainText(failed)
+    await expect(page.locator('main')).not.toContainText(doing)
+  })
 async function start(page: Page, query: string) {
   await open(page, `/?${query}`)
   const sign = page.getByTestId('start').getByRole('button', { name: 'Sign' })

@@ -3,17 +3,19 @@ import type { FundingView, OpView } from '@mamoru/domain'
 import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient, type VsIdleView } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { askedFor, goingOut, isRow, isSent, lastClear, lessIdle, outs, rowKey, sentId, signedNow, stillIn, vsIdleLess, withSent, type Reading, type Signed } from '../../src/web/lib/at-once.ts'
+import { askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, lessIdle, outs, owedTo, rowKey, sentId, signedNow, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../../src/web/lib/at-once.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
 import { approveOnce, lostLine, lostSends, type LostSend } from '../../src/web/lib/lost-answer.ts'
-import { failedLine, withdrawalLine } from '../../src/web/lib/ops.ts'
+import { activationLive, failedLine, neverSigned, withdrawalLine } from '../../src/web/lib/ops.ts'
 
 // otto/mamoru#682: an approval shows as done from the moment it is signed.
 const K = 'acct_5a7e'
 const T = Date.parse('2027-01-01T10:00:00.000Z')
 const iso = (ms: number) => new Date(ms).toISOString()
 const USDC = (n: number) => BigInt(n) * 1_000_000n
+/** The id of an approval prepared at `ms`, by Mamoru's clock. */
+const idAt = (ms: number, tail = '5a7e') => ms.toString(16).padStart(12, '0') + tail.repeat(8)
 const send = (patch: Partial<LostSend> = {}): LostSend => ({ id: 'p1', accountKey: K, kind: 'transfer', amountUsdc: '50000000', state: 'sent', at: T, ...patch })
 const op = (patch: Partial<OpView> = {}): OpView => ({ opId: 'own-4-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '50000000', updatedAt: iso(T + 1_500), prepareId: 'p1', ...patch })
 
@@ -47,6 +49,16 @@ describe('the history has it at once', () => {
     expect([line(before, [send()]), line([taken, ...before], [send()]), line([op({ state: 'submitted' }), ...before]), line([op(), ...before])]).toEqual(['50000000', '50000000', '50000000', null])
     const two = goingOut(withSent([op({ state: 'submitted' }), ...before], [send({ id: 'p2', amountUsdc: '10000000' })]), T + 60_000)!
     expect([two.amountUsdc, two.opId]).toEqual(['60000000', ''])
+  })
+  test('one that was answered stays in its place until this page has read it, and is read for until then', () => {
+    const answered = { ...send(), state: 'answered', op: op({ prepareId: undefined }) } as const
+    for (const had of [[], before]) {
+      const all = withSent(had, [answered])
+      expect([all.map((o) => o.opId), rowKey(all[0]!), owedTo(had, [answered], T + 60_000)]).toEqual([['own-4-transfer', ...had.map((o) => o.opId)], sentId('p1'), true])
+    }
+    // Read, with the name of its approval or without.
+    for (const row of [op(), op({ prepareId: undefined })]) expect([withSent([row, ...before], [answered]), owedTo([row], [answered], T + 60_000)]).toEqual([[row, ...before], false])
+    expect([owedTo([], [send()], T), owedTo([], [answered], T + 31 * 60_000)]).toEqual([false, false])
   })
   test('not one that is being checked, that failed, that nobody signed or that nobody saw in half an hour', () => {
     const none = [withSent(before, [send({ state: 'lost' })]), [op({ state: 'failed' })], [op({ state: 'proposed', prepareId: undefined })]].map((ops) => goingOut(ops, T + 60_000))
@@ -85,7 +97,20 @@ describe('the money is out of every figure, once', () => {
     // The history is ahead of the reading.
     expect(shown([[was, []], [was, sent], [old, done], [fresh, done]])).toEqual([200, 150, 150, 150].map(USDC))
   })
+  test('one that another browser sent is not taken off twice, whatever the clock of this one says', () => {
+    // This one is ten minutes behind, and its reading has it already.
+    const other = [op({ state: 'submitted', prepareId: 'p7', updatedAt: iso(T + 10 * 60_000) })]
+    expect(shown([[{ total: USDC(150), block: 103, at: T + 2_000 }, other]])).toEqual([USDC(150)])
+    // With the account as it was before it, it is as with one of its own.
+    expect(shown([[was, []], [{ total: USDC(200), block: 101, at: T + 500 }, other], [{ total: USDC(150), block: 103, at: T + 2_000 }, other]])).toEqual([200, 200, 150].map(USDC))
+  })
+  test('the most that can be withdrawn is a guess for as long as a reading may have it or not', () => {
+    const guess = (r: Reading, ops: readonly OpView[]) => isGuess(r, outs(ops, T + 10_000))
+    const old: Reading = { total: USDC(200), block: 101, at: T + 500 }
+    expect([guess(was, []), guess(was, sent), guess(old, sent), guess(old, [op({ block: 103 })]), guess(old, [op({ state: 'failed' })])]).toEqual([false, false, true, false, false])
+  })
   test('a second one counts with the first', () => {
+    withSent([], [send({ id: 'p2', at: T + 3_000 })])
     const two = [op({ opId: 'own-5-transfer', prepareId: 'p2', state: 'submitted', amountUsdc: '20000000', updatedAt: iso(T + 3_000) }), op({ block: 103 })]
     expect(shown([[was, []], [was, [op({ block: 103 })]], [was, two]])).toEqual([200, 150, 130].map(USDC))
   })
@@ -118,7 +143,8 @@ test('the breakdown takes it from what sits idle, on its own network, and no mor
 
 describe('the earnings, read minutes apart', () => {
   const v = (patch: Partial<VsIdleView> = {}) => ({ asOf: iso(T - 60_000), valueUsd: 203.5, netDeposited: { usd: 190, status: 'complete' }, values: [{ day: '2026-12-31', usd: 203 }, { day: '2027-01-01', usd: 203.5 }], ...patch }) as VsIdleView
-  const less = (view: VsIdleView, ops: readonly OpView[], total = USDC(150)) => vsIdleLess(view, ops, total, T + 10_000)!
+  const less = (view: VsIdleView, ops: readonly OpView[], total = USDC(150), now = T + 10_000) => vsIdleLess(view, ops, total, now)!
+  const id = idAt(T - 2_000)
   test('the value, the deposits and the last day go down alike, so what was earned stays', () => {
     const r = less(v(), withSent([], [send()]))
     expect([r.valueUsd, r.netDeposited.usd, r.values]).toEqual([153.5, 140, [{ day: '2026-12-31', usd: 203 }, { day: '2027-01-01', usd: 153.5 }]])
@@ -126,6 +152,27 @@ describe('the earnings, read minutes apart', () => {
   test('and not again once they have it', () => {
     const has = v({ asOf: iso(T + 60_000), valueUsd: 153.5 })
     expect(less(has, [op({ block: 103 })])).toBe(has)
+  })
+  test('nor when it is confirmed after that', () => {
+    const has = v({ asOf: iso(T + 30_000), valueUsd: 150, netDeposited: { usd: 140, status: 'complete' } as never })
+    for (const late of [op({ prepareId: id, state: 'submitted' }), op({ prepareId: id, block: 103, updatedAt: iso(T + 45_000) })]) {
+      withSent([], [send({ id })])
+      expect(less(has, [late], USDC(150), T + 50_000)).toBe(has)
+    }
+  })
+  test('it stays out for as long as they are not read again', () => {
+    expect(less(v(), [op({ prepareId: id, block: 103 })], USDC(150), T + 45 * 60_000).valueUsd).toBe(153.5)
+  })
+  test('of two, only the one that they do not have', () => {
+    const has = v({ asOf: iso(T + 30_000), valueUsd: 150 })
+    const [first, second] = [op({ prepareId: id, block: 103, updatedAt: iso(T + 45_000) }), op({ opId: 'own-5-transfer', prepareId: idAt(T + 60_000), amountUsdc: '20000000', block: 109, updatedAt: iso(T + 70_000) })]
+    expect(less(has, [second, first], USDC(130), T + 80_000).valueUsd).toBe(130)
+    // Both left while they were read: the last one is the one they lack.
+    expect(less(v({ asOf: iso(T + 62_000), valueUsd: 150 }), [second, first], USDC(130), T + 80_000).valueUsd).toBe(130)
+  })
+  test('with no reading of the account, only those that left after them', () => {
+    const has = v({ asOf: iso(T + 30_000) })
+    expect([vsIdleLess(has, [op({ prepareId: id, block: 103, updatedAt: iso(T + 45_000) })], null, T + 50_000)!.valueUsd, vsIdleLess(v(), [op({ prepareId: id, block: 103 })], null, T + 50_000)!.valueUsd]).toEqual([203.5, 153.5])
   })
   test('one that left while they were being read is told by the account itself', () => {
     expect(less(v({ asOf: iso(T + 3_000) }), [op({ block: 103 })]).valueUsd).toBe(153.5)
@@ -137,13 +184,29 @@ describe('the earnings, read minutes apart', () => {
 })
 
 describe('what the owner asked for', () => {
-  const at = (patch: Partial<OpView>) => askedFor([op({ opId: 'own-9-exit', kind: 'exit', ...patch })], 'exit', { block: 100 })
+  const at = (patch: Partial<OpView>) => askedFor([op({ opId: 'own-9-exit', kind: 'exit', ...patch })], 'exit', { block: 100 }, T + 10_000)
   test('from the signature until the account has it', () => {
-    expect(askedFor(withSent([], [send({ kind: 'exit' })]), 'exit', { block: 100 })).toBe(true)
+    expect(askedFor(withSent([], [send({ kind: 'exit' })]), 'exit', { block: 100 }, T + 10_000)).toBe(true)
     expect([at({ state: 'proposed' }), at({ state: 'submitted' }), at({ block: 101 }), at({ block: 100 })]).toEqual([true, true, true, false])
   })
+  test('what ended after the last reading has it read again soon, for half an hour', () => {
+    const late = (patch: Partial<OpView>, block: number | undefined = 100, now = T + 10_000) => behind([op({ block: 103, ...patch })], block, now)
+    expect([late({}), late({}, 103), late({ state: 'failed' }), late({ opId: 'eng-1-2-enter_mint' }), late({ block: undefined }), late({}, 100, T + 31 * 60_000)]).toEqual([true, false, false, false, false, false])
+    expect(behind([op({ block: 103 })], undefined, T + 10_000)).toBe(false)
+  })
   test('not one that failed, that nobody signed or that is being checked', () => {
-    expect([at({ state: 'failed' }), at({ state: 'proposed', prepareId: undefined }), askedFor(withSent([], [send({ kind: 'exit', state: 'lost' })]), 'exit', { block: 100 })]).toEqual([false, false, false])
+    expect([at({ state: 'failed' }), at({ state: 'proposed', prepareId: undefined }), at({ state: 'proposed', prepareId: null as never }), askedFor(withSent([], [send({ kind: 'exit', state: 'lost' })]), 'exit', { block: 100 }, T + 10_000)]).toEqual([false, false, false, false])
+  })
+  test('one that was signed and never moved ends: Start is there again. One that waits for money does not', () => {
+    const ago = (ms: number, patch: Partial<OpView>) => op({ state: 'proposed', prepareId: 'p8', updatedAt: iso(Date.now() - ms), ...patch })
+    const [now, then] = [60_000, 31 * 60_000]
+    expect([now, then].map((ms) => askedFor([ago(ms, { opId: 'own-9-exit', kind: 'exit' })], 'exit', { block: 100 }))).toEqual([true, false])
+    expect([now, then].map((ms) => activationLive([ago(ms, { opId: 'own-9-activate', kind: 'activate' })]))).toEqual([true, false])
+    // Nor does one from before it say that this one is on its way.
+    const ran = op({ opId: 'own-2-activate', kind: 'activate', prepareId: 'p2', updatedAt: iso(Date.now() - 86_400_000) })
+    expect(activationLive([ago(then, { opId: 'own-9-activate', kind: 'activate' }), ran])).toBe(false)
+    const armed = ago(5 * 86_400_000, { opId: 'own-9-activate', kind: 'activate', code: 'ARMED' })
+    expect([askedFor([armed], 'activate', { block: 100 }), activationLive([armed])]).toEqual([true, true])
   })
 })
 
@@ -151,10 +214,10 @@ describe('the approval that a renewal signed (otto/mamoru#685)', () => {
   const R = (state: OpView['state'], prepareId = 'p1') => op({ opId: 'own-4-renew', kind: 'renew', state, prepareId })
   const sentR = withSent([], [send({ kind: 'renew' })])[0]!
   /** What the page notes, step by step: the approval on screen, the history, and when each was read. Is the approval on screen shown? */
-  const shown = (steps: { key: string | null; ops?: readonly OpView[]; sends?: LostSend[]; opsAt?: number; readAt?: number }[]): boolean[] => {
+  const shown = (steps: { key: string | null; ops?: readonly OpView[]; sends?: LostSend[]; opsAt?: number; readAt?: number; block?: number }[]): boolean[] => {
     let s: Signed | null = null
-    return steps.map(({ key, ops = [], sends = [], opsAt = 0, readAt = 0 }) => {
-      s = signedNow(s, { key, sent: ops.find((o) => o.state === 'submitted') ?? null, ops, sends, opsAt, readAt })
+    return steps.map(({ key, ops = [], sends = [], opsAt = 0, readAt = 0, block = 0 }) => {
+      s = signedNow(s, { key, sent: ops.find((o) => o.state === 'submitted') ?? null, ops, sends, opsAt, readAt, block })
       return key !== null && s?.key !== key
     })
   }
@@ -178,6 +241,15 @@ describe('the approval that a renewal signed (otto/mamoru#685)', () => {
       { key: 'next', readAt: 6, ops: [R('confirmed')], opsAt: 5 },
       { key: 'next', readAt: 7, ops: [R('confirmed')], opsAt: 5 },
     ])).toEqual([true, false, false, true, true])
+  })
+  test('a reading from before its block that arrives last does not bring back the one it signed', () => {
+    const done = { ...R('confirmed'), block: 103 }
+    expect(shown([
+      { key: 'due', readAt: 1, block: 100, ops: [R('submitted')] },
+      { key: 'due', readAt: 1, block: 100, ops: [done], opsAt: 2 },
+      { key: 'due', readAt: 3, block: 102, ops: [done], opsAt: 2 },
+      { key: 'next', readAt: 4, block: 104, ops: [done], opsAt: 2 },
+    ])).toEqual([false, false, false, true])
   })
   test('one that failed gives it back at once', () => {
     expect(shown([{ key: 'due', ops: [sentR] }, { key: 'due', ops: [R('failed')] }])).toEqual([false, true])
@@ -208,30 +280,80 @@ describe('the approval that a renewal signed (otto/mamoru#685)', () => {
   })
 })
 
-describe('what came of it', () => {
-  beforeEach(() => {
-    for (const l of lostSends.get(K)) lostSends.drop(l.id)
+describe('a withdrawal that failed, and another one', () => {
+  // The first failed after the second was prepared.
+  const first = op({ prepareId: idAt(T), state: 'failed', code: 'OWNER_TX_ERROR', updatedAt: iso(T + 20_000) })
+  const out = { ...first, state: 'submitted', code: undefined } as OpView
+  const second = op({ opId: 'own-5-transfer', prepareId: idAt(T + 5_000), amountUsdc: '20000000', block: 103, updatedAt: iso(T + 25_000) })
+  const later = op({ opId: 'own-6-transfer', prepareId: idAt(T + 60_000), amountUsdc: '50000000', block: 109, updatedAt: iso(T + 65_000) })
+  const ids = (ops: OpView[], owed?: (o: OpView) => boolean) => historyRows(ops, owed ? { owed } : {}).map((r) => r.id)
+  test('the one that failed is said, though the other one was confirmed after it', () => {
+    expect(ids([second, first])).toEqual(['own-5-transfer', 'own-4-transfer'])
   })
+  test('one that was approved because of it takes its place, as ever', () => {
+    expect([ids([later, first]), ids([{ ...later, prepareId: undefined }, first])]).toEqual([['own-6-transfer'], ['own-6-transfer']])
+  })
+  test('a page that showed it as gone says that it is back, also when it hears of it late', () => {
+    let heard: Heard = new Map()
+    const now = T + 70_000
+    const draw = (ops: OpView[], told: OpView[] = []) => {
+      const said = ids(ops, (o) => stillToSay(o, ops, heard))
+      heard = heardOf(heard, ops, told, now)
+      return said
+    }
+    expect([draw([out]), draw([later, first]), draw([later, first], [first]), draw([later, first], [first])]).toEqual([['own-4-transfer'], ['own-6-transfer', 'own-4-transfer'], ['own-6-transfer', 'own-4-transfer'], ['own-6-transfer', 'own-4-transfer']])
+    // Said, and then another one is approved.
+    expect(draw([{ ...later, opId: 'own-7-transfer', prepareId: idAt(T + 90_000) }, later, first])).toEqual(['own-7-transfer', 'own-6-transfer'])
+    // A page that never showed it says nothing of it.
+    heard = new Map()
+    expect(draw([later, first])).toEqual(['own-6-transfer'])
+  })
+  test('other approvals are as they were: the last one of its kind counts', () => {
+    const [a, b] = [first, second].map((o, i) => ({ ...o, opId: `own-${i + 4}-renew`, kind: 'renew' }) as OpView)
+    expect(ids([b!, a!])).toEqual(['own-5-renew'])
+  })
+})
+
+test('a row whose approval has no name is known by its operation, and nobody signed it', () => {
+  const none = op({ state: 'proposed', prepareId: null as never })
+  expect([rowKey(none), isSent(none), neverSigned(none)]).toEqual(['own-4-transfer', false, true])
+})
+
+describe('what came of it', () => {
+  beforeEach(() => lostSends.forget())
   const api = { approval: async () => ({ state: 'never' }), ops: async () => ({ ops: [] }) } as unknown as ApiClient
   const approve = (qc: QueryClient, send: () => Promise<unknown>, signal?: AbortSignal) =>
     approveOnce<unknown, unknown>({ api, qc, what: { id: 'p1', accountKey: K, kind: 'transfer', amountUsdc: '50000000' }, sign: async () => 'signed', send, ...(signal ? { signal } : {}) })
   const no = () => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))
 
-  test('the operation is in the history before the row that stood for it goes', async () => {
-    const qc = new QueryClient()
-    qc.setQueryData(queryKeys.ops(K), { ops: [op({ opId: 'own-3-transfer', prepareId: 'p0' })] }, { updatedAt: 5 })
-    const seen: string[] = []
-    const stop = lostSends.subscribe(() => seen.push(withSent(qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops, lostSends.onTheWay(K)).map((o) => o.opId).join(' ')))
-    await approve(qc, async () => op())
-    stop()
-    expect([...new Set(seen)]).toEqual(['own-3-transfer', `${sentId('p1')} own-3-transfer`, 'own-3-transfer own-4-transfer'])
-    // It is not a reading of the history: when that was stays.
-    expect(qc.getQueryState(queryKeys.ops(K))?.dataUpdatedAt).toBe(5)
+  test('its operation takes the place of the row that stood for it, in one step, for every tab, whatever each has read', async () => {
+    const other = op({ opId: 'own-3-transfer', prepareId: 'p0' })
+    for (const had of [undefined, { ops: [other] }]) {
+      const qc = new QueryClient()
+      if (had) qc.setQueryData(queryKeys.ops(K), had, { updatedAt: 5 })
+      // Another tab reads the same records, and its own history.
+      const seen: string[] = []
+      const stop = lostSends.subscribe(() => seen.push(withSent([other], lostSends.onTheWay(K)).map((o) => o.opId).join(' ')))
+      await approve(qc, async () => op())
+      stop()
+      expect([...new Set(seen)]).toEqual(['own-3-transfer', `${sentId('p1')} own-3-transfer`, 'own-4-transfer own-3-transfer'])
+      // It is not a reading of the history.
+      expect(qc.getQueryData<unknown>(queryKeys.ops(K))).toEqual(had)
+      expect([lostSends.get(K), lostSends.checking(K, 'transfer')]).toEqual([[], false])
+      lostSends.forget()
+    }
   })
-  test('with no history read yet, none is made of it', async () => {
+  test('with no whole address, and not for who signed out meanwhile', async () => {
+    const to = `0x${'5a7e'.repeat(10)}` as const
+    await approve(new QueryClient(), async () => op({ to }))
+    const [kept] = lostSends.onTheWay(K)
+    expect([kept?.state, JSON.stringify(kept).includes(to)]).toEqual(['answered' as never, false])
+    lostSends.forget()
+    expect(lostSends.onTheWay(K)).toEqual([])
     const qc = new QueryClient()
-    await approve(qc, async () => op())
-    expect(qc.getQueryData(queryKeys.ops(K))).toBeUndefined()
+    qc.setQueryData(queryKeys.ops(K), { ops: [] })
+    await approve(qc, async () => (lostSends.forget(), op()))
+    expect([lostSends.onTheWay(K), qc.getQueryData<unknown>(queryKeys.ops(K))]).toEqual([[], { ops: [] }])
   })
   test('refused with its screen closed, Home has one line for it and the row goes', async () => {
     const screen = new AbortController()

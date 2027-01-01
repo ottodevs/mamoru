@@ -88,6 +88,17 @@ describe('the next visit opens painted (#682)', () => {
     setClear(KEY, { total: 0n, block: 0, at: 0 })
     next()
     expect([clearOf(KEY), clearOf('acct_b')]).toEqual([was, null])
+    // One whose block or time is no number is nothing to compare with.
+    for (const wrong of [{ block: 'x' }, { block: null }, { at: 'x' }, { at: undefined }]) {
+      localStorage.clear()
+      openKept(new QueryClient())
+      setClear(KEY, was)
+      keepAccount(visited(), KEY, lastLines)
+      const k = JSON.parse(stored()!)
+      localStorage.setItem(KEPT_KEY, JSON.stringify({ ...k, funding: { ...k.funding, before: { ...k.funding.before, ...wrong } } }))
+      setClear(KEY, { ...was, total: 1n })
+      expect([next().painted, clearOf(KEY)?.total]).toEqual([true, 1n])
+    }
     // The copy's own reading is one to compare with: nothing beside it.
     setClear(KEY, { ...was, at: T0 + 60_000 })
     keepAccount(visited({ at: T0 + 60_000 }), KEY, lastLines)
@@ -276,6 +287,24 @@ describe('when it goes', () => {
     qc.setQueryData(queryKeys.funding(KEY), funding())
     keepAccount(qc, KEY, lastLines)
     expect(stored()).toBeNull()
+  })
+
+  test('with it goes the reading that the next ones are compared with, also in this page', async () => {
+    const was = { total: 85_080_000n, block: 1, at: T0 }
+    const ways: [string, () => unknown][] = [
+      ['signed out', () => afterSignOut(visited(), async () => undefined, async () => undefined)],
+      ['locked', () => lockNow(visited(), KEY, () => undefined, async () => true)],
+      ['locked elsewhere', () => afterForeignLockChange(visited(), 'locked')],
+      ['another account', () => settleKept(session({ accountKey: 'acct_b' }))],
+    ]
+    for (const [what, go] of ways) {
+      setClear(KEY, was)
+      await go()
+      expect([what, clearOf(KEY)]).toEqual([what, null])
+    }
+    setClear(KEY, was)
+    settleKept(session())
+    expect(clearOf(KEY)).toEqual(was)
   })
 
   test('with a lock, here or in another tab', async () => {
