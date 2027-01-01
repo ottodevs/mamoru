@@ -138,4 +138,8 @@ describe('opsInterval', () => {
     expect(opsInterval([{ kind: 'deposit', state: 'confirmed' }])).toBe(false)
     expect(opsInterval(undefined)).toBe(false)
   })
+  test('with one that it does not have yet, the sooner of the two', () => {
+    const [moving, still] = [[{ kind: 'transfer', state: 'submitted' }], [{ kind: 'transfer', state: 'confirmed' }]] as const
+    expect([opsInterval(moving, 60_000), opsInterval(still, 60_000), opsInterval(still, 4_000), opsInterval(undefined, 4_000), opsInterval(still, false)]).toEqual([4_000, 60_000, 4_000, 4_000, false])
+  })
 })

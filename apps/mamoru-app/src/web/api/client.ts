@@ -54,6 +54,8 @@ import type {
 /** `GET /api/accounts/:key/vs-idle` (src/api/accounts/vs-idle.ts, otto/mamoru#380). */
 export type VsIdleView = {
   asOf: string | null
+  /** otto/mamoru#682: the block on Base that the value is of. Absent from a Worker of before it, or with no day read there. */
+  block?: number
   totalUsd: number | null
   netDeposited: { usd: number; status: 'complete' | 'partial' | 'none'; since?: string; wait?: 'cover-behind' | 'movement' }
   since: string | null

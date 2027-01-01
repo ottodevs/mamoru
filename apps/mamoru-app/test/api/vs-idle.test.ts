@@ -88,6 +88,23 @@ describe('loadVsIdle', () => {
     expect(v.status).toBe('complete')
   })
 
+  test('otto/mamoru#682: it says the block that its value is of, which is the one of the day row and not of a later read', async () => {
+    const db = funded()
+    db.raw.exec(`UPDATE account_daily SET block_close = CASE day WHEN '2026-11-06' THEN 109 WHEN '2026-11-05' THEN 105 ELSE 101 END`)
+    db.raw.exec('UPDATE account_snapshot_latest SET block = 112')
+    expect((await loadVsIdle(db, 'u1', NOW, true)).block).toBe(109)
+    // The Safe on another network has blocks of its own.
+    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at)
+      VALUES ('monad-u1', 'u1', 143, '0x00000000000000000000000000000000000000b1', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
+    db.raw.exec(`INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc) VALUES ('2026-11-06', 143, 'monad-u1', 'monad-u1', 'prod', 1, 9999, ${5 * U}, ${5 * U}, 0, ${5 * U}, 0, 0)`)
+    const both = await loadVsIdle(db, 'u1', NOW, true)
+    expect([both.totalUsd, both.block]).toEqual([1015, 109])
+    expect('block' in (await loadVsIdle(seed(), 'u1', NOW))).toBe(false)
+    // The column cannot be empty, and 0 is the block of no read.
+    db.raw.exec(`UPDATE account_daily SET block_close = 0 WHERE chain_id = 8453 AND day = '2026-11-06'`)
+    expect('block' in (await loadVsIdle(db, 'u1', NOW, true))).toBe(false)
+  })
+
   test('otto/mamoru#468: a period is the difference of two points; its rows add up to its net, the last point is the breakdown', async () => {
     const db = funded()
     gasDay(db, '2026-11-05', '5000', 0.3)

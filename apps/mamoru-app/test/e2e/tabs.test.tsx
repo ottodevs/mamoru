@@ -318,6 +318,13 @@ describe('notices about funds, a signature or a pending action are in the frame,
     const lateFailure = { ...failed, updatedAt: new Date().toISOString() }
     const redone = { ...later, updatedAt: new Date(Date.now() - 120_000).toISOString() }
     expect((await page('/', saved, still(), [lateFailure, redone])).html).not.toContain('data-testid="retry-note"')
+    // otto/mamoru#682: one that was approved before the other one failed is another withdrawal. This one's money is back, and it says so.
+    const id = (ago: number) => (Date.now() - ago).toString(16).padStart(12, '0') + '5a7e'.repeat(8)
+    const both = [{ ...later, prepareId: id(130_000) }, { ...failed, prepareId: id(200_000), updatedAt: new Date(Date.now() - 100_000).toISOString() }]
+    const said = await page('/', saved, still(), both)
+    expect(inFrame(said.html, 'retry-note')).toBe(true)
+    expect(said.text).toContain('Your withdrawal did not go through. Your 5.00 USDC are still in your account.')
+    expect((await page('/', saved, still(), [{ ...both[0]!, prepareId: id(90_000) }, both[1]!])).html).not.toContain('data-testid="retry-note"')
     // Older than a week: a row of History only.
     const old = { ...failed, updatedAt: new Date(Date.now() - 8 * 86_400_000).toISOString() }
     expect((await page('/', saved, still(), [old])).html).not.toContain('data-testid="retry-note"')

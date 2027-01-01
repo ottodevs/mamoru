@@ -8,8 +8,9 @@ import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { dashboardV23, dashboardV23TwoVaults, rowanFunding, withStuckTransfer } from '../../src/web/fixtures/money.ts'
 import { rowanAfterMove } from '../../src/web/fixtures/rowan-after.ts'
 import { strategyFunding } from '../../src/web/fixtures/strategies.ts'
+import { outs, withSent } from '../../src/web/lib/at-once.ts'
 import { historyRows, lastLines } from '../../src/web/lib/history.ts'
-import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, openKept, openWithout, OPENING_KEY, sessionAgain, settleKept } from '../../src/web/lib/kept.ts'
+import { clearOf, forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, OPENING_KEY, openKept, openWithout, sessionAgain, setClear, settleKept } from '../../src/web/lib/kept.ts'
 import { LOCK_KEY } from '../../src/web/lib/lock.ts'
 import { approveOnce } from '../../src/web/lib/lost-answer.ts'
 import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
@@ -79,6 +80,31 @@ describe('the next visit opens painted (#682)', () => {
     expect(qc.getQueryData<{ answer: unknown }>([...queryKeys.vsIdle(KEY), 'usdc'])?.answer).toEqual(JSON.parse(JSON.stringify(VS)))
     expect(qc.getQueryState(queryKeys.funding(KEY))?.dataUpdatedAt).toBe(T0)
     expect(fromKept('funding', T0)).toBe(true)
+  })
+
+  test('a withdrawal is on its way: the reading from before it is there again, for its own account', () => {
+    const was = { total: 85_080_000n, block: 1, at: T0 - 5_000 }
+    setClear(KEY, was)
+    keepAccount(visited(), KEY, lastLines)
+    setClear(KEY, { total: 0n, block: 0, at: 0 })
+    next()
+    expect([clearOf(KEY), clearOf('acct_b')]).toEqual([was, null])
+    // One whose block or time is no number is nothing to compare with.
+    for (const wrong of [{ block: 'x' }, { block: null }, { at: 'x' }, { at: undefined }]) {
+      localStorage.clear()
+      openKept(new QueryClient())
+      setClear(KEY, was)
+      keepAccount(visited(), KEY, lastLines)
+      const k = JSON.parse(stored()!)
+      localStorage.setItem(KEPT_KEY, JSON.stringify({ ...k, funding: { ...k.funding, before: { ...k.funding.before, ...wrong } } }))
+      setClear(KEY, { ...was, total: 1n })
+      expect([next().painted, clearOf(KEY)?.total]).toEqual([true, 1n])
+    }
+    // The copy's own reading is one to compare with: nothing beside it.
+    setClear(KEY, { ...was, at: T0 + 60_000 })
+    keepAccount(visited({ at: T0 + 60_000 }), KEY, lastLines)
+    expect(JSON.parse(stored()!).funding.at).toBe(T0 + 60_000)
+    expect(JSON.parse(stored()!).funding.before).toBeUndefined()
   })
 
   test('the first read of this visit ends it: from then on nothing is of an earlier one', () => {
@@ -264,6 +290,43 @@ describe('when it goes', () => {
     expect(stored()).toBeNull()
   })
 
+  const was = { total: 85_080_000n, block: 1, at: T0 }
+  /** When a withdrawal left from here, by this clock: noted, and what there is of it. */
+  const left = (accountKey = KEY) => withSent([], [{ id: `p-${accountKey}`, accountKey, kind: 'transfer', amountUsdc: '1000000', state: 'sent', at: T0 }])
+  const at = (accountKey = KEY) => outs([op(9, { state: 'submitted', prepareId: `p-${accountKey}`, updatedAt: new Date(T0).toISOString() })], T0)[0]!.at
+
+  test('with it goes the reading that the next ones are compared with, and when each one left, also in this page', async () => {
+    const ways: [string, () => unknown][] = [
+      ['signed out', () => afterSignOut(visited(), async () => undefined, async () => undefined)],
+      ['locked', () => lockNow(visited(), KEY, () => undefined, async () => true)],
+      ['locked elsewhere', () => afterForeignLockChange(visited(), 'locked')],
+      ['another account', () => settleKept(session({ accountKey: 'acct_b' }))],
+      ['a support view of the same account', () => settleKept(session({ readOnly: true }))],
+    ]
+    for (const [what, go] of ways) {
+      setClear(KEY, was)
+      left()
+      expect([what, at()]).toEqual([what, T0])
+      await go()
+      expect([what, clearOf(KEY), at()]).toEqual([what, null, 0])
+    }
+    setClear(KEY, was)
+    left()
+    settleKept(session())
+    expect([clearOf(KEY), at()]).toEqual([was, T0])
+  })
+
+  test('the page of another account may have begun by then: what it has noted is its own, and stays', () => {
+    for (const copy of [true, false]) {
+      localStorage.clear()
+      if (copy) keepAccount(visited(), KEY, lastLines)
+      expect(stored() !== null).toBe(copy)
+      for (const key of [KEY, 'acct_b']) setClear(key, was), left(key)
+      settleKept(session({ accountKey: 'acct_b' }))
+      expect([clearOf(KEY), at(), clearOf('acct_b'), at('acct_b'), stored()]).toEqual([null, 0, was, T0, null])
+    }
+  })
+
   test('with a lock, here or in another tab', async () => {
     kept()
     await lockNow(visited(), KEY, () => undefined, async () => true)
@@ -374,6 +437,44 @@ describe('when it goes', () => {
     expect(await over('ops', () => localStorage.setItem(KEPT_KEY, JSON.stringify({ ...JSON.parse(stored()!), ops: { at: Date.now(), data: { ops: [] } } })))).toEqual([0, ALL, true, true, false, true])
   })
 
+  describe('one read goes from the copy, and nothing else', () => {
+    /** A page whose history is over, and what its storage does meanwhile. */
+    const over = async (storage: Partial<Storage>) => {
+      const was = visited({ at: Date.now() - 60_000 })
+      was.setQueryData(queryKeys.ops(KEY), was.getQueryData(queryKeys.ops(KEY)), { updatedAt: Date.now() - KEEP_MS + 20 })
+      keepAccount(was, KEY, lastLines)
+      const qc = new QueryClient()
+      expect(openKept(qc)).toBe(true)
+      keptShown()
+      const own = localStorage
+      put({ ...own, ...storage } as Storage)
+      const stop = onKeptOver(qc, () => undefined, 5)
+      await new Promise((r) => setTimeout(r, 60))
+      stop()
+      put(own)
+      return { qc, left: JSON.parse(stored()!) }
+    }
+    test('another tab keeps a newer one in between: that one stays', async () => {
+      const now = Date.now()
+      const own = localStorage
+      let read = 0
+      const { left } = await over({
+        getItem: (k) => {
+          const had = own.getItem(k)
+          // Right after this page has read the old one.
+          if (k === KEPT_KEY && !read++) own.setItem(k, JSON.stringify({ ...JSON.parse(had!), ops: { at: now, data: { ops: [] } } }))
+          return had
+        },
+      })
+      expect([read > 1, left.ops]).toEqual([true, { at: now, data: { ops: [] } }])
+    })
+    test('a storage that does not write: no other tab hears a sign-out, and the old one is not painted', async () => {
+      const gone: string[] = []
+      const { qc, left } = await over({ setItem: () => { throw new Error('full') }, removeItem: (k) => void gone.push(k) })
+      expect([gone, Object.keys(left), qc.getQueryData(queryKeys.ops(KEY))]).toEqual([[], ['v', 'accountKey', 'mark', 'session', 'funding', 'ops', 'vsIdle'], undefined])
+    })
+  })
+
   test('and the history or the earnings that are too old are not painted with the rest', () => {
     const was = visited()
     was.setQueryData(queryKeys.ops(KEY), { ops: ops(3) }, { updatedAt: T0 - KEEP_MS + 30_000 })
@@ -444,6 +545,8 @@ test('a page that breaks on the copy opens again with none of it; one that break
 test('the history of an earlier visit is not what a found approval is added to', async () => {
   keepAccount(visited(), KEY, lastLines)
   const { qc } = next()
+  // Also where a reading counts as fresh for a while.
+  qc.setDefaultOptions({ queries: { staleTime: Infinity } })
   const mine = op(5, { prepareId: 'p_5a7e' } as never)
   const api = { ops: async () => ({ ops: ops(4) }), approval: async () => ({ state: 'sent', prepareId: 'p_5a7e', op: mine }) } as never
   const lost = new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })

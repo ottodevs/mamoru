@@ -29,6 +29,31 @@ export const queryKeys = {
   strategy: (accountKey: string) => ['strategy', accountKey] as const,
 }
 
+/**
+ * Reads again what the page shows, and says whether a read that left after this call is in. The page asks for the same by itself when the account
+ * changes, and drops the one on its way: the one in its place counts (after a second time the first one is told that it was dropped).
+ */
+export async function readNow(qc: QueryClient, queryKey: readonly unknown[]): Promise<boolean> {
+  const cache = qc.getQueryCache()
+  const mine = () => cache.find({ queryKey, exact: true })
+  // That one came, and not when: one that fails can end in the millisecond of the one before it. What this page writes in its place is none.
+  let came = false
+  const off = cache.subscribe((e) => {
+    if (e.type === 'updated' && e.action.type === 'success' && !e.action.manual && e.query === mine()) came = true
+  })
+  try {
+    await qc.refetchQueries({ queryKey, exact: true })
+    for (;;) {
+      if (came) return true
+      const q = mine()
+      if (q?.state.fetchStatus !== 'fetching' || !q.promise) return false
+      await q.promise.catch(() => undefined)
+    }
+  } finally {
+    off()
+  }
+}
+
 const TERMINAL = new Set(['confirmed', 'failed'])
 
 /** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. */
@@ -453,20 +478,22 @@ export function useEthereumSibling(accountKey: string | undefined) {
 /**
  * Operations on the account. Polls every 4 s while any operation is not confirmed or failed; otto/mamoru#340: every
  * 30 s while only a deposit is arriving (it turns confirmed about 10 minutes later, once its block is deep enough).
+ * `owed`: how often for what this history does not have yet (otto/mamoru#682, lib/at-once.ts owedTo).
  */
-export function opsInterval(ops: readonly Pick<OpView, 'kind' | 'state'>[] | undefined): number | false {
+export function opsInterval(ops: readonly Pick<OpView, 'kind' | 'state'>[] | undefined, owed: number | false = false): number | false {
   const open = (ops ?? []).filter((op) => !TERMINAL.has(op.state))
-  if (open.some((op) => op.kind !== 'deposit')) return 4_000
-  return open.length ? 30_000 : false
+  const own = open.some((op) => op.kind !== 'deposit') ? 4_000 : open.length ? 30_000 : false
+  return own && owed ? Math.min(own, owed) : own || owed
 }
 
-export function useOps(accountKey: string | undefined, enabled: boolean) {
+/** `owed`: this history does not have yet what it should, and is read until it does, also after a read that failed. */
+export function useOps(accountKey: string | undefined, enabled: boolean, owed: (ops: readonly OpView[]) => number | false = () => false) {
   const api = useApi()
   return useQuery({
     queryKey: queryKeys.ops(accountKey ?? ''),
     queryFn: () => api.ops(accountKey as string),
     enabled: enabled && accountKey !== undefined,
-    refetchInterval: (q) => opsInterval(q.state.data?.ops),
+    refetchInterval: (q) => opsInterval(q.state.data?.ops, owed(q.state.data?.ops ?? [])),
   })
 }
 

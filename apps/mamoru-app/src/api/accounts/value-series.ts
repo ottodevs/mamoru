@@ -88,7 +88,7 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
  * The series plus, per day, the uncollected fees inside each day's total (account_daily.fees_close_usdc, carried the
  * same way, raw USDC): vs-idle.ts takes them out of a total, since pending fees are shown apart, not as earned.
  */
-type Detail = { view: ValueSeriesView; pending: Map<string, number>; flows: Flow[]; /** Some chain's latest row was written in the last minutes. */ fresh?: boolean }
+type Detail = { view: ValueSeriesView; pending: Map<string, number>; flows: Flow[]; /** Some chain's latest row was written in the last minutes. */ fresh?: boolean; /** The block on Base that the last point is of. */ block?: number }
 
 /** How long after a read's row was written the figure may still be waiting for the rest of its pull (the Worker pulls every 10 minutes). */
 const FRESH_MS = 10 * 60_000
@@ -273,7 +273,7 @@ async function readValueSeries(db: Db, sleeves: Awaited<ReturnType<typeof sleeve
   const known = reads.filter((r): r is string => r !== null).sort()
   const stale = reads.some((r) => r === null || now.getTime() - Date.parse(r) > VALUE_STALE_MS)
   if (stale && points.length) points[points.length - 1] = { ...points[points.length - 1]!, partial: true }
-  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending, flows, fresh: [...rowsOf.values()].some((r) => r.fresh) }
+  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending, flows, fresh: [...rowsOf.values()].some((r) => r.fresh), block: rowsOf.get(BASE)?.newestBlock || undefined }
 }
 
 /** `token`: what a deposit brought, when the record names it (account_flows records USDC only today). */

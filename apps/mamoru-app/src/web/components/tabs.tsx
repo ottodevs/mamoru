@@ -214,17 +214,19 @@ export function TabSkeleton() {
   )
 }
 
-/** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. */
-export function EngineLine({ line, tier = 'acting' }: { line: ReactNode; /** otto/mamoru#549: the dot pulses only while Mamoru acts. */ tier?: 'acting' | 'waiting' | 'working' }) {
+/** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. `top`: on a phone, over the tab and on all of them, where the way is not needed. */
+export function EngineLine({ line, tier = 'acting', top, onTop = false }: { /** otto/mamoru#682 */ top?: true; /** Said there: not here too. */ onTop?: boolean; line: ReactNode; /** otto/mamoru#549: the dot pulses only while Mamoru acts. */ tier?: 'acting' | 'waiting' | 'working' }) {
   return (
-    <div className={`pf-pulse is-${tier}`} data-testid="engine-line" data-tier={tier} role="status">
+    <div className={`pf-pulse is-${tier}${onTop ? ' off-phone' : ''}`} data-testid={top ? 'engine-line-top' : 'engine-line'} data-tier={tier} role="status">
       <span className="pf-pulse-line">
         <span className="pf-pulse-dot" aria-hidden="true" />
         <span>{line}</span>
       </span>
-      <Link to={TAB_PATH.positions} className="pf-pulse-go">
-        {tabCopy.positions.label} →
-      </Link>
+      {top ? null : (
+        <Link to={TAB_PATH.positions} className="pf-pulse-go">
+          {tabCopy.positions.label} →
+        </Link>
+      )}
     </div>
   )
 }

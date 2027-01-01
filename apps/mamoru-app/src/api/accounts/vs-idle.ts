@@ -72,6 +72,8 @@ export type NotCounted = 'flows' | 'fees' | 'vault-yield' | 'history' | 'costs' 
 export type AprView = { pct: number | null; reason: 'first-30-days' | 'not-measured' | null }
 export type VsIdleView = {
   asOf: string | null
+  /** otto/mamoru#682: the block on Base that the value is of: the page tells by it whether a withdrawal is in it. Absent with no day read there. */
+  block?: number
   /** Total value now, USDC (2 decimals). Null before the first read. */
   totalUsd: number | null
   netDeposited: NetDeposited
@@ -138,11 +140,11 @@ export type RunningPoint = { day: string; yieldUsd: number; costsUsd: number; fe
  * report computes a period from them and the period's own recorded moves). Absent while the income cannot be read.
  */
 export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComplete?: boolean, snapshot?: { flows?: Flow[]; running?: RunningPoint[] }): Promise<VsIdleView> {
-  const { view, pending, flows } = await loadValueSeriesDetail(db, userId, now)
+  const { view, pending, flows, block } = await loadValueSeriesDetail(db, userId, now)
   if (snapshot) snapshot.flows = flows
   const complete = baselineComplete ?? isComplete(view.netDeposited)
   const last = view.points.at(-1)
-  const empty: VsIdleView = { ...(view.netDeposited.wait ? { wait: view.netDeposited.wait } : {}), asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: 0, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
+  const empty: VsIdleView = { ...(view.netDeposited.wait ? { wait: view.netDeposited.wait } : {}), asOf: view.asOf, ...(block !== undefined ? { block } : {}), totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: 0, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
   if (!last) return empty
   const notCounted = new Set<NotCounted>()
   // The value itself is stale or carries a chain forward (value-series `partial`): the figure is an estimate.

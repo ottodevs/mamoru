@@ -26,7 +26,7 @@ export function WithdrawProgress({ op }: { op: OpView }) {
             <Step key={s.text} label={maskText(s.text)} state={s.state} link={link} />
           ))}
         </ol>
-        <p className="m-0 font-mono text-[0.72rem] tracking-[0.04em] text-stone">{tierCopy.oneTx}</p>
+        <p className="m-0 font-mono text-[0.72rem] tracking-[0.04em] text-stone">{tierCopy.together}</p>
       </div>
     </details>
   )

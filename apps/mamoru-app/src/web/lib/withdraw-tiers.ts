@@ -20,10 +20,8 @@ export const tierCopy = {
   savingsShort: (amount: string) => `Savings can pay $${amount} right now. Take this amount from everything (Mamoru unwinds part of your positions), or enter a smaller amount.`,
   takeFromEverything: 'Take it from everything',
   unexpectedUnwind: 'This withdrawal would unwind positions, so it is not the savings path. Nothing was signed. Close and try again.',
-  noteKicker: (done: boolean) => (done ? 'Done' : 'In progress'),
-  oneTx: 'All steps run in one transaction: they land together, or nothing moves.',
-  waiting: 'waiting for the network',
-  done: 'done',
+  noteKicker: (done: boolean) => (done ? 'Done' : 'On its way'),
+  together: 'All of it happens together, or nothing moves.',
 }
 
 /** One cent, the smallest step an amount is shown in. */
@@ -138,10 +136,9 @@ export function withdrawInFlight(ops: readonly OpView[], now: number = Date.now(
   return last
 }
 
-/** The note's closed line: "Withdrawing 120.00 USDC to 0x12…ab · 4 steps, one transaction · waiting for the network". */
+/** The note's closed line, after the word that says whether it is on its way: "120.00 USDC to 0x12…ab · 4 steps". */
 export function withdrawNoteLine(op: OpView): string {
   const n = withdrawSteps(op).length
   const amount = op.amountUsdc ? `${usd(op.amountUsdc)} USDC` : 'USDC'
-  const verb = op.state === 'confirmed' ? 'Withdrew' : 'Withdrawing'
-  return `${verb} ${amount} to ${op.to ? shortHex(op.to) : 'your address'} · ${n} step${n === 1 ? '' : 's'}, one transaction · ${op.state === 'confirmed' ? tierCopy.done : tierCopy.waiting}`
+  return `${op.state === 'confirmed' ? 'Withdrew ' : ''}${amount} to ${op.to ? shortHex(op.to) : 'your address'} · ${n} step${n === 1 ? '' : 's'}`
 }

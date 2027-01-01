@@ -167,6 +167,25 @@ test('the report and the two Max have their place from the first paint, and wait
   await expect(total(page)).toContainText('1,039.16')
 })
 
+test('two ways to take it out in the last visit, and one in this one: one Max, and no way is asked for', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&withdrawtiers&kept')
+  await page.goto('/?dashboard=v7&kept&late=session:3000')
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  await page.getByTestId('withdraw-button').locator('visible=true').first().click()
+  const sheet = page.locator('dialog[open]')
+  await expect(sheet.getByTestId('max-savings')).toBeDisabled()
+  await expect(sheet.getByTestId('max-savings')).toHaveCount(0, { timeout: 10_000 })
+  await expect(sheet.getByRole('button', { name: /^Max/ })).toHaveCount(1)
+  await page.getByPlaceholder('0.00').fill('10')
+  await page.getByPlaceholder('0x… or name.eth').fill(`0x${'5a7e'.repeat(10)}`)
+  await expect(async () => {
+    if (!(await page.getByTestId('review').isVisible())) await page.locator('form button[type=submit]').click({ timeout: 1_000 })
+    await expect(page.getByTestId('review')).toBeVisible({ timeout: 2_000 })
+  }).toPass()
+  const asked = await page.evaluate(() => (window as { transferAsked?: Record<string, unknown> }).transferAsked)
+  expect([asked?.amountUsdc, 'tier' in asked!]).toEqual(['10000000', false])
+})
+
 test('the session cannot be read: what the account could do in the last visit is not offered', async ({ page }) => {
   await visit(page, '/positions?dashboard=v7&strategies=kept&kept')
   await expect(page.getByTestId('strategy-row').getByRole('button')).toBeVisible()
@@ -263,13 +282,13 @@ test('no signature is asked for on it', async ({ page }) => {
   await expect(page.locator('dialog[open]')).toHaveCount(1)
 })
 
-/** An approval of the last visit that was on its way then. */
-const renewalOnItsWay = (page: Page) =>
-  page.evaluate((k) => {
-    const v = JSON.parse(localStorage.getItem(k)!)
-    v.ops.data.ops.push({ opId: 'own-91-renew', kind: 'renew', state: 'submitted', updatedAt: new Date(Date.now() - 20 * 3_600_000).toISOString() })
-    localStorage.setItem(k, JSON.stringify(v))
-  }, KEPT)
+/** An approval of the last visit, some minutes ago, that was on its way then. */
+const renewalOnItsWay = (page: Page, ago = 5) =>
+  page.evaluate(([k, min]) => {
+    const v = JSON.parse(localStorage.getItem(k as string)!)
+    v.ops.data.ops.push({ opId: 'own-91-renew', kind: 'renew', state: 'submitted', updatedAt: new Date(Date.now() - (min as number) * 60_000).toISOString() })
+    localStorage.setItem(k as string, JSON.stringify(v))
+  }, [KEPT, ago])
 
 for (const [how, why] of [['late=ops:4000', 'the history is in'], ['down=ops', 'the history cannot be read']] as const)
   test(`a renewal that was on its way in the last visit does not hide the next one (${why})`, async ({ page }) => {
@@ -294,6 +313,15 @@ test('nor for longer than a few seconds where the history never comes', async ({
   await expect(page.getByTestId('renew')).toHaveCount(0)
   await expect(page.getByTestId('renew')).toBeVisible({ timeout: 6_000 })
   await expect(page.locator('dialog[open]')).toHaveCount(1)
+})
+
+test('and one of long before holds nothing back', async ({ page }) => {
+  await visit(page, '/?renewdue&kept')
+  await renewalOnItsWay(page, 20 * 60)
+  await page.evaluate(() => sessionStorage.clear())
+  await page.goto('/?renewdue&kept&late=funding:800,ops:600000')
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 1_500 })
 })
 
 test('a copy that the page breaks on: it opens without it, in the same visit', async ({ page }) => {

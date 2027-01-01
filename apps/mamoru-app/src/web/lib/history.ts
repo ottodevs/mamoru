@@ -1,8 +1,10 @@
 import type { OpView, StrategyChoiceView } from '@mamoru/domain'
 import { formatAmount } from './format.ts'
+import { lostCopy } from './lost-answer.ts'
 import { usd } from './money.ts'
 import { feesOf, historyEntries, moveLine, moveState, stepOf, type Entry, type Step, type StrategyChange } from './moves.ts'
-import { historyOps, opLine, opTone } from './ops.ts'
+import { CHECKING } from './at-once.ts'
+import { historyOps, ON_ITS_WAY, opLine, opTone } from './ops.ts'
 import { moveSteps, pair, stepLabels } from './plan.ts'
 import { chainLabel, pairLabel, poolTokens, vaultName, vaultProtocol } from './positions.ts'
 import { bucketOf } from './rates.ts'
@@ -124,12 +126,13 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
     const fee = op.feeUsdc && BigInt(op.feeUsdc) > 0n ? `Mamoru fee ${usd(op.feeUsdc)} USDC` : null
     // otto/mamoru#486: one line per operation; what the vault paid toward it goes on the line under it.
     const vault = (op.vaultOut ?? []).map((v) => `${op.state === 'confirmed' ? 'took' : 'taking'} ${usd(v.amountUsdc)} USDC out of ${vaultName(v.vault)}`)
-    const detail = [fee, ...vault].filter(Boolean).join(' · ') || null
+    const way = op.state === 'confirmed' || op.state === 'failed' ? null : op.code === CHECKING ? lostCopy.busy : ON_ITS_WAY
+    const detail = [way, fee, ...vault].filter(Boolean).join(' · ') || null
     // otto/mamoru#202 (withdraw_tiers): a withdrawal that unwound positions is still one row (one transaction); its line
     // says how many steps, and its sheet lists them, as a finished range move does.
     if (op.state !== 'failed' && op.tier && (op.unwind?.length || op.swapBack?.length)) {
       const steps = withdrawSteps(op).map((x, i, all) => `${i + 1} of ${all.length} · ${x.text}`)
-      return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: `${steps.length} steps`, steps, usdc: amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
+      return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: [way, `${steps.length} steps`].filter(Boolean).join(' · '), steps, usdc: amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
     }
     return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: op.state === 'failed' ? null : detail, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
   }
@@ -187,10 +190,10 @@ export function changeStepLine(op: OpView): string {
  * change of strategy is one row, with every step in its sheet (otto/mamoru#617).
  * `chainName`: the chain these ops are on (one sleeve's GET /ops).
  */
-export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null; /** otto/mamoru#617: what the owner chose. */ choices?: readonly StrategyChoiceView[] } = {}): HistoryRow[] {
+export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null; /** otto/mamoru#617: what the owner chose. */ choices?: readonly StrategyChoiceView[]; /** otto/mamoru#682: a failure that is still to be said (lib/ops.ts historyOps). */ owed?: (op: OpView) => boolean } = {}): HistoryRow[] {
   const chainName = opts.chainName ?? 'Base'
   const rows: HistoryRow[] = []
-  for (const e of historyEntries(historyOps([...ops]), opts.now, opts.choices)) {
+  for (const e of historyEntries(historyOps([...ops], opts.owed), opts.now, opts.choices)) {
     if (e.type === 'move') {
       const m = e.move
       if (m.id === opts.live) continue

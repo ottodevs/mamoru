@@ -403,6 +403,7 @@ test('what is signed is asked for once a strategy is picked, once for each, and 
   await page.getByTestId('strategy-change').click()
   const card = (s: 'vault' | 'mix') => page.locator(`[data-card="${s}"] label`)
   const asked = async () => (await calls(page)).filter((c) => /^(challenge|move-prepare)/.test(c))
+  await expect(card('mix')).toBeVisible()
   await page.waitForTimeout(400)
   expect(await asked()).toEqual([])
   // On the way to another one it is not asked about.
@@ -418,6 +419,8 @@ test('what is signed is asked for once a strategy is picked, once for each, and 
   expect(await asked()).toHaveLength(2)
   await page.getByTestId('strategies-back').click()
   await expect(stage(page)).toHaveAttribute('data-scene', 'choose')
+  // The stage is on the choice again once the pick has settled (PICKED_MS), and only then may the time jump.
+  await page.clock.runFor(500)
   await page.clock.fastForward('03:30')
   await page.waitForTimeout(300)
   expect(await asked()).toHaveLength(2)

@@ -1,6 +1,6 @@
 import type { FundingView, OpView } from '@mamoru/domain'
 import { DUST_USDC, moneyTotal, wholeMoney } from './money.ts'
-import { TERMINAL } from './ops.ts'
+import { neverSigned, TERMINAL } from './ops.ts'
 
 /**
  * otto/mamoru#521: when a signed-in account counts as empty, and which kind of empty.
@@ -31,7 +31,7 @@ export type EmptyInputs = {
 
 /** An op the owner or the engine still has on its way. An owner prepare never signed is not one (as Home's poll). */
 export function opOnItsWay(o: OpView): boolean {
-  return !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash)
+  return !TERMINAL.has(o.state) && !neverSigned(o)
 }
 
 /** Money ever went through the account: a deposit, a withdrawal or an engine move that confirmed. */

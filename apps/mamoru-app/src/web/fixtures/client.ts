@@ -11,7 +11,7 @@ import { RECOVERY_CASES, recoveryFixture as recoveryScreensFixture, type Recover
 import { fixtureApprovalId, STRATEGY_CASES, strategiesFixture, type StrategyCase } from './strategies.ts'
 import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
-import { isMove, ROW, type LostSend } from '../lib/lost-answer.ts'
+import { isMove, ROW, type Answered, type LostSend } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { savingsMax } from '../lib/withdraw-tiers.ts'
 import { mixSeries, type MixEvent } from '../lib/mix-basket.ts'
@@ -615,12 +615,14 @@ if (wtop === 'flight' || wtop === 'done') {
 // ?lost=landed|failed|never|unchecked (dev only, otto/mamoru#680): the answer to what the owner approved never comes, and for 6 s it is
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
 // through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute.
-// ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left; &slowsend=<ms>: that takes so long.
+// ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left. ?slowsend=<ms>: the answer takes so long.
+// ?sent=fails: it was taken, and 3 s later it did not go through. ?sent=first-fails: so the first one, after 14 s, and the ones after it do.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
 const LATER_MS = 6_000
 const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
-const refused = answerAs?.get('sent') === 'refused' ? <T>(): Promise<T> => later(null, Number(answerAs.get('slowsend') ?? 0)).then(() => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))) : null
+const SEND_MS = Number(answerAs?.get('slowsend') ?? 0)
+const refused = answerAs?.get('sent') === 'refused' ? <T>(): Promise<T> => later(null, SEND_MS).then(() => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))) : null
 function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, prepareId, kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }
@@ -638,13 +640,14 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   const amount = kind === 'transfer' ? String(liveState.transferUsdc) : undefined
   leftAt.set(id, Date.now())
   if (refused) return refused()
-  if (answerAs?.get('sent') === 'failed') return delay(didNot(kind, id, amount))
+  if (answerAs?.get('sent') === 'failed') return later(null, SEND_MS).then(() => delay(didNot(kind, id, amount)))
   const taken = () => {
-    const op = Object.assign(take(), { prepareId: id })
+    const fails = answerAs?.get('sent') === 'fails' ? 3_000 : answerAs?.get('sent') === 'first-fails' && leftAt.size === 1 ? 14_000 : 0
+    const op = Object.assign(fails ? fixtureOp(kind, () => undefined, fails) : take(), { prepareId: id, ...(amount ? { amountUsdc: amount } : {}) })
     if (ops !== liveState.ops) ops.push(liveState.ops.pop()!)
     return op
   }
-  if (!lostAs) return delay(taken())
+  if (!lostAs) return SEND_MS ? later(null, SEND_MS).then(() => delay(taken())) : delay(taken())
   if (lostAs === 'landed' || lostAs === 'failed') setTimeout(() => (lostAs === 'failed' ? didNot(kind, id, amount) : taken()), LATER_MS)
   const then = answerAs?.get('then')
   if (then === 'sent' || then === 'failed') thenOf.set(id, () => (then === 'failed' ? didNot(kind, id, amount) : taken()))
@@ -677,17 +680,43 @@ if ((lostAs === 'landed' || lostAs === 'failed') && typeof localStorage !== 'und
     }
   }, LATER_MS)
 }
-function fixtureOp(kind: OpView['kind'], after: () => void): OpView {
+// What another tab approved, or this one before it was loaded again, is in the history of this one too, and ends as it does there (otto/mamoru#682).
+function fromOthers(): void {
+  if (typeof localStorage === 'undefined') return
+  for (const key of Object.keys(localStorage).filter((k) => k.startsWith('mamoru:lost:'))) {
+    const l = JSON.parse(localStorage.getItem(key)!) as Answered | LostSend
+    if (l.state !== 'answered' || leftAt.has(l.id) || isMonad(l.accountKey) || liveState.ops.some((o) => o.prepareId === l.id)) continue
+    const op: OpView = { ...l.op, prepareId: l.id }
+    liveState.ops.push(op)
+    if (op.state === 'confirmed' || op.state === 'failed') continue
+    setTimeout(() => {
+      Object.assign(op, { state: 'confirmed', block: (liveState.funding.block += 3), txHash: `0x${'e'.repeat(64)}`, updatedAt: new Date().toISOString() })
+      if (op.kind === 'transfer') spend(BigInt(op.amountUsdc ?? 0))
+    },Math.max(0, Date.parse(op.updatedAt) + 5_000 - Date.now()))
+  }
+}
+/** A withdrawal is out of the demo's money: of the USDC that sits idle, and the rest of the vault. */
+function spend(amount: bigint): void {
+  const f = liveState.funding
+  const idle = BigInt(f.usdc)
+  const cut = (v: string, by: bigint) => String(BigInt(v) > by ? BigInt(v) - by : 0n)
+  const rest = amount > idle ? amount - idle : 0n
+  f.usdc = cut(f.usdc, amount)
+  if (f.idle) f.idle = f.idle.map((t) => (t.token === 'USDC' && !t.held ? { ...t, amount: cut(t.amount, amount), valueUsdc: cut(t.valueUsdc, amount) } : t))
+  f.positions = f.positions.map((p) => (p.vault ? { ...p, amountUsdc: cut(p.amountUsdc, rest), valueUsdc: cut(p.valueUsdc ?? p.amountUsdc, rest), amounts: p.amounts?.map((a) => ({ ...a, amount: cut(a.amount, rest), valueUsdc: cut(a.valueUsdc ?? '0', rest) })), vault: { ...p.vault, withdrawableUsdc: cut(p.vault.withdrawableUsdc ?? '0', rest) } } : p))
+}
+function fixtureOp(kind: OpView['kind'], after: () => void, fails = 0): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, kind, state: 'submitted', updatedAt: new Date().toISOString() }
   liveState.ops.push(op)
   setTimeout(() => {
+    if (fails) return void Object.assign(op, { state: 'failed', code: 'OWNER_TX_ERROR', updatedAt: new Date().toISOString() })
     op.state = 'confirmed'
     op.block = (liveState.funding.block += 3)
     op.txHash = `0x${String(liveState.n).padStart(64, 'b')}`
     op.updatedAt = new Date().toISOString()
     after()
-  }, 5000)
+  }, fails || 5000)
   return op
 }
 
@@ -853,7 +882,7 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => read('ops', () => ({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) })),
+  ops: (k) => read('ops', () => (fromOthers(), { ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) })),
   ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
     delay(
@@ -899,6 +928,7 @@ export const fixtureClient: ApiClient = {
       ],
     }),
   transferPrepare: (_k, body) => {
+    if (typeof window !== 'undefined') (window as { transferAsked?: TransferRequest }).transferAsked = body
     liveState.transferUsdc = BigInt(body.amountUsdc)
     liveState.transferBody = body
     // otto/mamoru#202: with a path, the savings figure decides (the operator's rule); a savings path never unwinds.
@@ -921,8 +951,8 @@ export const fixtureClient: ApiClient = {
         tieredTransfer() ??
         fixtureOp('transfer', () => {
           const f = liveState.funding
-          const left = BigInt(f.usdc) - liveState.transferUsdc
-          Object.assign(f, { deployed: true }, f.active ? { usdc: String(left > 0n ? left : 0n) } : capState(String(left > 0n ? left : 0n)))
+          spend(liveState.transferUsdc)
+          Object.assign(f, { deployed: true }, f.active ? {} : capState(f.usdc))
         }),
     ),
   stopPrepare: () => delay(fixtureTx(['Revoke every engine grant', 'Close every position', 'Swap cbBTC to USDC. USDC stays in the Safe'])),

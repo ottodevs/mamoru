@@ -1,12 +1,12 @@
-import { readApproval, type ApprovalAnswer, type ApprovedMove, type OpView, type SessionView } from '@mamoru/domain'
+import { isOpView, readApproval, type ApprovalAnswer, type ApprovedMove, type OpView, type SessionView } from '@mamoru/domain'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useReducer, useState, useSyncExternalStore } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { fromKept } from './kept.ts'
+import { fromKept, withoutWhose } from './kept.ts'
 import { onForeignLockChange } from './lock.ts'
 import { usd } from './money.ts'
-import { opLine } from './ops.ts'
+import { opLine, ownSeq } from './ops.ts'
 import { clockTime } from './time.ts'
 
 // otto/mamoru#680: one approval, from the tap to what came of it. Once its signature left, its own operation is an answer, and anything
@@ -40,6 +40,11 @@ export type LostSend = {
   /** One that could not be checked, whose line was closed: it is said no more, and another one of its kind still asks about it first. */
   closed?: boolean
 }
+/**
+ * otto/mamoru#682: one that was answered, with the operation that it is. Nobody looks for it any more. It stays for every tab of this browser, as
+ * each has it in its own history only when it has read that again, which can take long or fail (lib/at-once.ts withSent).
+ */
+export type Answered = Pick<LostSend, 'id' | 'accountKey' | 'kind' | 'amountUsdc' | 'at'> & { state: 'answered'; op: OpView }
 const STATES: readonly unknown[] = ['asked', 'sent', 'lost', 'never', 'unchecked'] satisfies LostSend['state'][]
 /** Nobody waits for it any more: what is left is the line that says what came of looking. */
 export const isOver = (l: Pick<LostSend, 'state'>): boolean => l.state === 'never' || l.state === 'unchecked'
@@ -97,6 +102,8 @@ export const lostCopy = {
   meta: (l: Pick<LostSend, 'at' | 'amountUsdc'>): string => [l.amountUsdc ? `${usd(l.amountUsdc)} USDC` : null, clockTime(new Date(l.at).toISOString())].filter(Boolean).join(' · '),
 }
 export const isMove = (kind: LostSend['kind']): kind is MoveKind => Object.hasOwn(MOVE, kind)
+/** otto/mamoru#682: those that the account's history has from the moment they leave. The others have a screen of their own that follows them. */
+export const inHistory = (kind: LostSend['kind']): kind is 'activate' | 'transfer' | 'exit' | 'renew' => kind === 'activate' || kind === 'transfer' || kind === 'exit' || kind === 'renew'
 const sentence = (t: string): string => t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.')
 /** What is said of one that left. "Not sent" is only ever the operator's word. */
 export const lostLine = (l: Pick<LostSend, 'kind' | 'state' | 'amountUsdc' | 'why'>): string =>
@@ -129,11 +136,6 @@ const LATER_MS = MINUTE
 const DAY_MS = 24 * 60 * MINUTE
 const KEEP_MS = 7 * DAY_MS
 
-/** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */
-export function ownSeq(opId: string): number | null {
-  const m = /^own-(\d+)-/.exec(opId)
-  return m ? Number(m[1]) : null
-}
 /** The ids begin with the time of their prepare (apps/mamoru-operator/src/approvals.ts), so their order is that of the approvals. */
 const later = (a: string | undefined, b: string): boolean => a?.length === 44 && b.length === 44 && a > b
 /** It is in the history after all, or the owner did it again since, from here or from another device: what was said of it is over. */
@@ -158,6 +160,14 @@ function parse(key: string, raw: string, now: number): LostSend | null {
     return null
   }
 }
+function parseAnswered(key: string, raw: string, now: number): Answered | null {
+  try {
+    const l = JSON.parse(raw) as Answered
+    return l.state === 'answered' && KEY + l.id === key && typeof l.accountKey === 'string' && inHistory(l.kind) && isOpView(l.op) && l.op.kind === ROW[l.kind] && Number.isFinite(l.at) && l.at <= now + MINUTE && now - l.at < DAY_MS ? l : null
+  } catch {
+    return null
+  }
+}
 function rows(): [string, string][] {
   const all = new Map<string, string>()
   try {
@@ -171,20 +181,21 @@ function rows(): [string, string][] {
   for (const [k, v] of pageOnly) all.set(k, v)
   return [...all].sort(([a], [b]) => (a < b ? -1 : 1))
 }
-type Snapshot = { raw: string; until: number; all: readonly LostSend[]; by: Map<string, readonly LostSend[]> }
-let snap: Snapshot = { raw: '[]', until: Infinity, all: [], by: new Map() }
-/** What is kept now: read each time, as another tab writes too, and each goes after seven days. */
+type Snapshot = { raw: string; until: number; all: readonly LostSend[]; answered: readonly Answered[]; by: Map<string, readonly LostSend[]>; way: Map<string, readonly (LostSend | Answered)[]> }
+let snap: Snapshot = { raw: '[]', until: Infinity, all: [], answered: [], by: new Map(), way: new Map() }
+/** What is kept now: read each time, as another tab writes too, and each goes after seven days, or one where it is answered. */
 function kept(): Snapshot {
   const now = Date.now()
   const found = rows()
   const raw = JSON.stringify([found, [...here]])
   if (raw !== snap.raw || now >= snap.until) {
     const all = found.map(([k, v]) => parse(k, v, now)).filter((l): l is LostSend => !!l && now - l.at < KEEP_MS).sort((a, b) => a.at - b.at)
-    snap = { raw, until: Math.min(...all.map((l) => l.at + KEEP_MS)), all, by: new Map() }
+    const answered = found.map(([k, v]) => parseAnswered(k, v, now)).filter((l) => l !== null)
+    snap = { raw, until: Math.min(...all.map((l) => l.at + KEEP_MS), ...answered.map((l) => l.at + DAY_MS)), all, answered, by: new Map(), way: new Map() }
   }
   return snap
 }
-function put(l: LostSend): void {
+function put(l: LostSend | Answered): void {
   const raw = JSON.stringify(l)
   try {
     if (typeof localStorage === 'undefined') throw new Error('no storage')
@@ -209,6 +220,12 @@ function remove(gone: (l: LostSend) => boolean): void {
   if (out.length) tell()
 }
 const byId = (id: string): LostSend | undefined => kept().all.find((l) => l.id === id)
+/** It is known what it became: its operation takes its place, in one step, or it goes where a screen of its own follows it. No whole address stays. */
+function answered(l: LostSend, op: unknown): void {
+  if (!inHistory(l.kind) || !isOpView(op) || op.kind !== ROW[l.kind]) return lostSends.drop(l.id)
+  const { id, accountKey, kind, amountUsdc, at } = l
+  put({ id, accountKey, kind, ...(amountUsdc ? { amountUsdc } : {}), at, state: 'answered', op: JSON.parse(JSON.stringify(op, withoutWhose)) as OpView })
+}
 const change = (id: string, patch: Partial<LostSend>): void => {
   const l = byId(id)
   if (l) put({ ...l, ...patch })
@@ -235,6 +252,13 @@ export const lostSends = {
     if (!mine) s.by.set(accountKey, (mine = s.all.filter((l) => l.accountKey === accountKey && !here.has(l.id))))
     return mine
   },
+  /** By account, those that left: the ones that nobody knows yet what came of, also those that a screen of this page is sending, and the answered. */
+  onTheWay(accountKey: string): readonly (LostSend | Answered)[] {
+    const s = kept()
+    let mine = s.way.get(accountKey)
+    if (!mine) s.way.set(accountKey, (mine = [...s.all.filter((l) => l.state === 'sent' || l.state === 'lost'), ...s.answered].filter((l) => l.accountKey === accountKey)))
+    return mine
+  },
   /** The one of this kind that left, from here or from another tab, while nobody knows what came of it: nothing of it is approved meanwhile. */
   open: (accountKey: string, kind: LostSend['kind']): LostSend | undefined => kept().all.filter(alike({ accountKey, kind })).find((l) => l.state === 'sent' || l.state === 'lost'),
   checking: (accountKey: string, kind: LostSend['kind']): boolean => !!lostSends.open(accountKey, kind),
@@ -247,6 +271,7 @@ export const lostSends = {
   forget(): void {
     stop()
     remove((l) => isOver(l) || l.state === 'asked')
+    for (const l of kept().answered) forgetKey(KEY + l.id)
     for (const l of kept().all) if (l.amountUsdc || l.why) put({ ...l, amountUsdc: undefined, why: undefined })
   },
   subscribe(l: () => void): () => void {
@@ -333,6 +358,7 @@ async function pause(ms: number, clock: Clock): Promise<void> {
   await Promise.race([clock.wait(ms), woken])
   sleeping.delete(wake)
 }
+const withOp = (v: { ops: OpView[] }, op: OpView): { ops: OpView[] } => ({ ...v, ops: [...v.ops.filter((o) => o.opId !== op.opId), op] })
 function stop(): void {
   epoch++
   shutAll()
@@ -356,9 +382,9 @@ async function shown(api: ApiClient, qc: QueryClient, l: LostSend, said: Extract
     const queryKey = queryKeys.ops(k)
     const read = { queryKey, queryFn: () => api.ops(k) }
     // The lines of an earlier visit (otto/mamoru#682) are not the history that it is added to.
-    const had = await (fromKept('ops', qc.getQueryState(queryKey)?.dataUpdatedAt ?? 0) ? qc.fetchQuery(read) : qc.ensureQueryData(read)).catch(() => null)
+    const had = await (fromKept('ops', qc.getQueryState(queryKey)?.dataUpdatedAt ?? 0) ? qc.fetchQuery({ ...read, staleTime: 0 }) : qc.ensureQueryData(read)).catch(() => null)
     if (mine !== epoch) return null
-    if (had) qc.setQueryData<{ ops: OpView[] }>(queryKey, (v = had) => ({ ...v, ops: [...v.ops.filter((o) => o.opId !== said.op.opId), said.op] }))
+    if (had) qc.setQueryData<{ ops: OpView[] }>(queryKey, (v = had) => withOp(v, said.op))
     again(queryKeys.ops(k), queryKeys.funding(k), ...(l.kind === 'strategy' ? [queryKeys.strategy(k)] : []))
     return said.op
   }
@@ -409,7 +435,7 @@ async function ask(api: ApiClient, qc: QueryClient, l: LostSend, clock: Clock): 
     if (said === 'out') return null
     if (typeof said === 'object') {
       // First what was read, and then the line goes: what waits for it is never free in between.
-      lostSends.drop(l.id)
+      answered(l, said.found)
       return said
     }
     unreadable = said === 'unreadable' ? unreadable + 1 : said === 'away' ? unreadable : 0
@@ -443,7 +469,7 @@ async function askLater(api: ApiClient, qc: QueryClient, id: string, clock: Cloc
     const said = await question(api, qc, l)
     if (said === 'out') return
     if (said === 'never') return byId(id)?.closed ? lostSends.drop(id) : change(id, { state: 'never', overAt: clock.now() })
-    if (typeof said === 'object') return lostSends.drop(id)
+    if (typeof said === 'object') return answered(l, said.found)
   }
 }
 /** Those that this page asked about before it prepared the next one, and nobody could say: each time that they ended so. */
@@ -479,7 +505,7 @@ export async function beforeNext(api: ApiClient, qc: QueryClient, accountKey: st
       return lostCopy.checking(kind)
     }
     if (typeof said === 'object') {
-      lostSends.drop(l.id)
+      answered(l, said.found)
       if ((said.found as Partial<OpView>).state === 'failed') return opLine(said.found as OpView)
       return said.found === 'failed' && isMove(kind) ? lostCopy.failed[kind] : lostCopy.sent(kind, l.amountUsdc)
     }
@@ -512,7 +538,7 @@ async function takeOver(api: ApiClient, qc: QueryClient, id: string, accountKey:
  */
 export function goOnLooking(api: ApiClient, qc: QueryClient, accountKeys: readonly string[], clock: Clock = CLOCK): void {
   const now = Date.now()
-  for (const [key, raw] of rows()) if (now - (parse(key, raw, now)?.at ?? now) >= KEEP_MS) forgetKey(key)
+  for (const [key, raw] of rows()) if (now - (parse(key, raw, now)?.at ?? now) >= KEEP_MS || (raw.includes('"state":"answered"') && !parseAnswered(key, raw, now))) forgetKey(key)
   for (const l of accountKeys.flatMap((k) => lostSends.get(k))) {
     if (l.state === 'never' || asking.has(l.id)) continue
     const mine = epoch
@@ -610,7 +636,10 @@ export async function approveOnce<S, T>(d: {
     put(l)
     d.onSend?.()
     try {
-      return await d.send(signed)
+      const answer = await d.send(signed)
+      // In the place of what stood for it, for every tab: no page goes back in between, whatever it has read of the history. Not for who signed out meanwhile.
+      if (mine === epoch) answered(l, answer)
+      return answer
     } catch (e) {
       // From here on it stays until it is known. Signed out or locked meanwhile: the next sign-in asks.
       keep = true
@@ -664,6 +693,10 @@ export async function approveOnce<S, T>(d: {
 
 // ---- on screen -------------------------------------------------------------------------------------------------------
 
+const NONE: readonly LostSend[] = []
+/** What left in this account, from this page or another, with what was answered. */
+export const useOnTheWay = (accountKey: string): readonly (LostSend | Answered)[] => useSyncExternalStore(lostSends.subscribe, () => lostSends.onTheWay(accountKey), () => NONE)
+
 /** The prompts of a screen: `next` is the signal of one, and all of them close with the screen, or with `close`. */
 export function usePrompt(): { next: () => AbortSignal; close: () => void } {
   const [prompt] = useState(() => {
@@ -674,7 +707,6 @@ export function usePrompt(): { next: () => AbortSignal; close: () => void } {
   return prompt
 }
 
-const NONE: readonly LostSend[] = []
 export function useLostSends(accountKey: string | undefined): readonly LostSend[] {
   const read = () => (accountKey ? lostSends.get(accountKey) : NONE)
   return useSyncExternalStore(lostSends.subscribe, read, () => NONE)
