@@ -6,7 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, pad, parseAbi, slice, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, ReturnHomeStatus, WhatsNew } from '@mamoru/domain'
-import { address as registryAddress, baseRegistry, smartSessionAbi } from '@mamoru/registry'
+import { address as registryAddress, baseRegistry, erc20Abi, smartSessionAbi } from '@mamoru/registry'
 import { encodeVaultFamilyInit, grantKey } from '@mamoru/policy'
 import { remoteInput, remoteSafe } from '@mamoru/account/remote'
 import { resolveV4Policy, resolveV5Policy, resolveV6Policy, resolveV7Policy, resolveV8Policy } from '../src/boot.ts'
@@ -248,13 +248,15 @@ describe('review r2: a v2 account moves to v8 in one owner transaction', () => {
 })
 
 describe('a Start activates on v8 wherever base_v8 is in scope', () => {
-  async function start(flags: Flags, scoped: Scoped) {
+  async function start(flags: Flags, scoped: Scoped, opts: { startCost?: boolean } = {}) {
     const w = world(0n, { policy: v5, ...cfg7(flags, scoped) })
+    // ~2,700 USD/ETH, for the sign-up's price.
+    for (const pool of ['pool:WETH/USDC/500', 'pool:WETH/USDC/3000'] as const) w.knobs.twapByPool.set(registryAddress(pool, baseRegistry).toLowerCase(), -197_311)
     w.state.accounts.k = { accountKey: 'k', ctx, active: false, trusted: false, grants: [], ops: [], revoked: [] } as unknown as AccountState
     chain(w, 0n)
-    const t = await w.op.prepareActivate(ctx)
+    const t = await w.op.prepareActivate(ctx, opts)
     const held = priv(w.op).prepared.get(t.prepareId)!
-    return { t, names: held.grants!.map((g) => g.name), policyIds: new Set(held.grants!.map((g) => g.grant.policyId)) }
+    return { t, calls: unpack(held.tx.data), relayer: w.op.relayer.address as Hex, names: held.grants!.map((g) => g.name), policyIds: new Set(held.grants!.map((g) => g.grant.policyId)) }
   }
 
   test('base_v8 for everyone: v8 in one approval, no Safe on Monad, no bridge-out, even with vaults_v7 on (no Monad operator needed)', async () => {
@@ -263,6 +265,18 @@ describe('a Start activates on v8 wherever base_v8 is in scope', () => {
     expect(r.t.remote).toBeUndefined()
     expect(r.names).not.toContain('bridge-out')
     expect([...r.names].sort()).toEqual(v8.session.grants.filter((g) => !g.perPosition).map(grantKey).sort())
+  })
+
+  test('otto/mamoru#667: a sign-up that pays for itself: the same approval, and a USDC transfer to the relayer as its last call', async () => {
+    const plain = await start({ base_v8: true }, { base_v8: null })
+    const paid = await start({ base_v8: true }, { base_v8: null }, { startCost: true })
+    expect(paid.t.summary.filter((l) => !plain.t.summary.includes(l) && !l.startsWith('Engine key'))).toEqual([expect.stringMatching(/^Pay 1\.64 USDC from your first deposit to Mamoru's relayer 0x[0-9a-fA-F]{40}, once: /)])
+    expect(paid.calls.length).toBe(plain.calls.length + 1)
+    expect(paid.calls.slice(0, -1).map((c) => c.to)).toEqual(plain.calls.map((c) => c.to))
+    const pay = paid.calls.at(-1)!
+    expect(pay.to.toLowerCase()).toBe(registryAddress('USDC', baseRegistry).toLowerCase())
+    expect(decodeFunctionData({ abi: erc20Abi, data: pay.data })).toEqual({ functionName: 'transfer', args: [paid.relayer, 1_640_000n] })
+    expect(paid.names).toEqual(plain.names)
   })
 
   test('out of scope: v7 as before (#368)', async () => {

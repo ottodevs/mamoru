@@ -146,6 +146,19 @@ export const OPS_FLAGS = {
     description: 'Withdrawals of accounts in scope pay Mamoru 10 % of the yield collected since 5 Nov 2026, to the relayer, shown in the approval (otto/mamoru#371). Scopable to accounts.',
   },
   /**
+   * otto/mamoru#667, default off: a new account pays its own sign-up. The activation it signs carries a USDC transfer to the
+   * relayer for the network fees of creating the account and for the gas reserve the relayer puts in it, at most 3 USDC, paid
+   * when the first deposit lands; the screens say so before the signature and before the deposit. Scopable by environment, not
+   * by account (there is no account yet): `beta`, `prod`, or `*` for both. The Worker decides it and tells the operator with
+   * each prepare (api/accounts/operator.ts startCostGate). An approval signed while it was off is never charged; one signed
+   * while it was on pays what it says even if the flag is turned off before its deposit.
+   */
+  start_cost: {
+    scopable: true,
+    label: 'Sign-up paid from the first deposit',
+    description: 'New accounts pay back, in USDC and from their first deposit, the network fees and the gas reserve of their sign-up: at most 3 USDC, shown before they sign (otto/mamoru#667). Scope by environment: beta, prod or * (both).',
+  },
+  /**
    * otto/mamoru#495, default off: a new account must prove a second method (recovery file or own wallet) before it is
    * created, with owners [passkey signer, backup], so no deposit address is ever answered for a one-owner Safe. Scopable
    * by environment, not by account (there is no account yet): scope `beta` turns it on for beta.mamoru.lol alone, `prod`

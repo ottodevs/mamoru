@@ -11,6 +11,8 @@ policies, about 1.35 USD at 2,700 USD/ETH. This page says who pays it.
 | Safe deploy and the activation `execTransaction` | relayer, reserved against `activationWeiPerDay` (`sponsorship.ts`) | yes, spent on chain |
 | The reserve, 0.0005 ETH, left in the Safe | the Safe itself when it can (below), else the relayer's top-up, reserved against the same `activationWeiPerDay` | no, it stays the owner's |
 
+With the `/ops` flag `start_cost` on, a new account pays both back in USDC from its first deposit (below).
+
 Before anything is sent, `executeOwner` reserves the relayer's spend on the activation against the daily activation
 budget across all accounts (`chargeActivation`): the deploy (an undeployed Safe), the exec gas, and the top-up the
 Safe still lacks. A self-funded activation counts the swap's minimum out as held, so it reserves only the deploy and
@@ -69,6 +71,35 @@ The batch has no swap, and the relayer tops the reserve up (within `activationWe
 - there is no quote, the pool cannot answer `observe` for the 30-minute window, the spot is more than 1% dearer than
   the TWAP, the quote for the exact amount is short, or the reserve would cost more than 3 USDC;
 - the Safe already holds its reserve (nothing to buy, nothing to pay).
+
+## A new account pays for its own sign-up (otto/mamoru#667, flag `start_cost`, off)
+
+Nearly everyone approves before depositing, so the swap above almost never runs and the relayer pays for the sign-up:
+the Safe, the activation and the 0.0005 ETH reserve. With `start_cost` on, the activation of a Safe that does not exist
+yet ends in a plain `USDC.transfer(relayer, cost)`. A transfer has no quote and no deadline, so it waits armed with the
+approval and runs in the same batch when the deposit lands (`start-cost.ts`).
+
+| | Value | Where |
+|---|---|---|
+| Network fees | 10.7M gas (what a sign-up uses, not its limits) at the gas price of the prepare, at most 0.0002 ETH | `START_GAS`, `START_GAS_MAX_WEI` |
+| Reserve | what the relayer has to add to the Safe's ETH; nothing when the batch's own swap buys it | `startCostOf` |
+| Price | the 30-minute TWAP of WETH/USDC, each part rounded up to the cent; no TWAP, nothing is charged | `usdcForWeiAtTick` |
+| Most in all | 3 USDC | `START_COST_MAX_USDC` |
+| Least to start | 1 USDC after the cost | `startMinimum`, `funding.deployMinUsdc` |
+
+At 0.006 gwei and 2,700 USD/ETH that is 1.53 USDC: 0.18 of network fees and 1.35 that the account keeps as ETH. The
+figure is fixed by the signature: what the network fee or ETH do before the deposit is Mamoru's, either way.
+
+- The Worker decides, by the account's environment (`beta`, `prod` or `*` in the flag's scope), and says so in the
+  prepare it signs; what the caller says is dropped. An approval signed with the flag off is never charged. One signed
+  with it on pays what it says, even if the flag goes off before the deposit.
+- A deposit that does not cover the cost and the minimum waits: an armed approval is not sent, a Start with the money
+  already there is refused before anything is signed. It never reaches a batch that would revert.
+- Shown before signing (the most it can be), on the deposit screen (the exact figure) and in History once paid. In the
+  Portfolio's Costs only the network fees count: the reserve counts when an operation spends it.
+- Not charged: an account whose Safe exists already, a start on one approval (`one_auth_v4`, rebuilt by the Worker from
+  its own builder), any chain but Base.
+- The relayer is paid in USDC and spends ETH: converting it is not automatic.
 
 ## Bootstrapping the first gas
 

@@ -500,6 +500,16 @@ function dayGas(ops: readonly StoredOp[]): Map<string, Gas> {
     const pick = sum.wei > t.whole.wei || (sum.wei === t.whole.wei && t.whole.usdc === null && sum.usdc !== null) ? sum : t.whole
     days.set(t.day, addGas(days.get(t.day) ?? zero, pick))
   }
+  // otto/mamoru#667: a sign-up the account paid for itself is a network cost of its own, in USDC and with no wei of the Safe.
+  // Only what was spent: the part that became its ETH reserve counts when an operation spends that ETH, as above.
+  const starts = new Set<string>()
+  for (const op of ops) {
+    const tx = txOf(op)
+    if (!op.facts || op.kind !== 'activate' || op.state !== 'confirmed' || !op.startCostUsdc || !tx || starts.has(tx)) continue
+    starts.add(tx)
+    const day = op.facts.at.slice(0, 10)
+    days.set(day, addGas(days.get(day) ?? zero, { wei: 0n, usdc: BigInt(op.startCostUsdc) - BigInt(op.startReserveUsdc ?? 0) }))
+  }
   return days
 }
 

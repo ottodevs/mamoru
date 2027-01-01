@@ -218,6 +218,9 @@ const withdrawTiers = param('withdrawtiers')
 const visitorOn = param('visitor')
 // ?kitcopy (dev only, otto/mamoru#490): the recovery_kit_copy flag on, for the config (before an account) and the session.
 const kitCopyOn = param('kitcopy')
+// ?startcost (dev only, otto/mamoru#667): the start_cost flag on: the sign-up's cost on the create card and, exact, on the deposit screen. Pair it with &fresh.
+const startCostOn = param('startcost')
+const startCostState = { startCostUsdc: '1530000', startReserveUsdc: '1350000', deployMinUsdc: '2530000' }
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
@@ -470,7 +473,7 @@ const dfFunding = (): Partial<FundingView> => ({
     : {}),
 })
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (statusLine ? statusLineAccount(statusLine as 'a' | 'b') : dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(startCostOn ? startCostState : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (statusLine ? statusLineAccount(statusLine as 'a' | 'b') : dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
   ops: (dfWithdrawn
     ? dfOps()
     : stoppedOn
@@ -646,7 +649,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 }
 
 export const fixtureClient: ApiClient = {
-  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
+  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(startCostOn ? { startCostMaxUsdc: '3000000' } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
   session: () => delay(liveState.owner ? sessionNow() : null),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),

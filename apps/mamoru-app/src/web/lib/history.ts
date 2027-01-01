@@ -153,6 +153,11 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
     const fees = feesOf(op)
     return { ...row, text: opLine(op), detail: collected(op), usdc: fees !== null && fees > 0n ? { amount: fees.toString(), sign: '+' } : null }
   }
+  // otto/mamoru#667: a sign-up the account paid for itself: what it took, and what of it stayed in the account.
+  if (op.kind === 'activate' && op.state === 'confirmed' && op.startCostUsdc) {
+    const kept = BigInt(op.startReserveUsdc ?? 0)
+    return { ...row, text: opLine(op), detail: `Set-up ${usd(op.startCostUsdc)} USDC${kept > 0n ? ` · ${usd(kept)} of it kept in your account for network fees` : ''}`, usdc: null }
+  }
   return { ...row, text: opLine(op), detail: null, usdc: null }
 }
 

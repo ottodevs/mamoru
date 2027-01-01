@@ -194,6 +194,9 @@ export type ArmedActivation = {
   reserveWei?: string
   /** otto/mamoru#15: unix time after which that swap reverts: an approval never sent is dropped near it. */
   reserveDeadline?: string
+  /** otto/mamoru#667: USDC the signed batch pays the relayer for the sign-up (it waits for a deposit that covers it), and the part that is the Safe's ETH reserve. */
+  startCostUsdc?: string
+  startReserveUsdc?: string
 }
 
 /**

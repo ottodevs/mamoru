@@ -17,7 +17,7 @@ import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
-import { accountFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
+import { accountFlagsFor, envFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
 import { defaultRemoteRegistry, remoteOf, upsertRemoteSleeve, verifyRemote, type RemoteRegistry } from '../remote.ts'
 import { answerWithCredentials, approvalsOf, approverNamed, credentialNamed, prepareFor, type ApproverKey } from './approver.ts'
 import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain-funding.ts'
@@ -490,7 +490,14 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  /**
+   * otto/mamoru#667: whether this sign-up pays for itself is the Worker's word, never the caller's: what the body says of it
+   * is dropped, and it is added only on Base while start_cost covers the account's environment. Flags unread: not charged.
+   */
+  const startCostGate = async (c: Context<AppEnv>, row: AccountRow, body: string): Promise<string> =>
+    withStartCost(body, row.chain_id === BASE && (await envFlagsFor(c.env.DB, ['start_cost'], row.env)).start_cost === true)
+
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; /** otto/mamoru#667: this route forwards to the operator's activate prepare. */ startCostGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -514,6 +521,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     // Worker drops it and the operator plans as it always did.
     // Tied to the route, not to the request's spelling of the path.
     if (opts.tierGate && method !== 'GET') body = await tierGate(c, row, body)
+    if (opts.startCostGate && method !== 'GET') body = await startCostGate(c, row, body)
 
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
@@ -588,13 +596,14 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
 
   const forward = forwardWith()
   const transferPrepare = forwardWith({ tierGate: true })
+  const activatePrepare = forwardWith({ startCostGate: true })
   routes.get('/:accountKey/funding', forwardWith(chain ? { timeoutMs: (c, row) => (fundingRpcUrls(c.env, row.chain_id).length > 0 ? FUNDING_TIMEOUT_MS : OPERATOR_TIMEOUT_MS), fallback: (c, row) => chainFundingResponse(c, row, chain) } : {}))
   routes.get('/:accountKey/ops', forward)
   routes.get('/:accountKey/withdraw-assets', forward)
   routes.get('/:accountKey/bridge-out', forward)
   routes.get('/:accountKey/ethereum-sibling', forward)
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
-    routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
+    routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : action === 'activate' ? activatePrepare : forward)
     routes.post(`/:accountKey/${action}`, forward)
   }
   if (guards) {
@@ -602,6 +611,19 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     routes.post('/:accountKey/strategy-move', forwardWith({ guard: guards.strategyMove.submit }))
   }
   return routes
+}
+
+/** otto/mamoru#667: an activate prepare's body as forwarded: unchanged when it says nothing and nothing is charged, else with the Worker's own `startCost`. */
+export function withStartCost(body: string, on: boolean): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body || '{}')
+  } catch {
+    return body
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || (!on && !('startCost' in parsed))) return body
+  const { startCost: _said, ...rest } = parsed as Record<string, unknown>
+  return JSON.stringify(on ? { ...rest, startCost: true } : rest)
 }
 
 /** otto/mamoru#202: a withdrawal's path is honoured on the Base sleeve with withdraw_tiers on for the account, nowhere else. */

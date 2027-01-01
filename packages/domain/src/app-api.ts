@@ -18,6 +18,11 @@ export type AppConfig = {
   recoveryKitCopy?: true
   /** otto/mamoru#495: the /ops flag second_method_required covers this host's environment: a new account proves a second way in before its address exists. Absent = off. */
   secondMethodRequired?: true
+  /**
+   * otto/mamoru#667: the /ops flag start_cost covers this host's environment: a new account pays its own sign-up out of its
+   * first deposit, at most this much (USDC base units). Absent = off, Mamoru pays it.
+   */
+  startCostMaxUsdc?: string
   /** otto/mamoru#497: the sign-in card offers to recover an account with its recovery file. Absent = off, and not set anywhere yet: it comes with the routes of otto/mamoru#613, behind the /ops flags guardian_recovery and second_passkey_live. */
   recovery?: true
   /** otto/mamoru#593: the public WalletConnect (Reown) project id, for a wallet on a phone. Absent = only injected wallets. */
@@ -239,6 +244,9 @@ export type ApiError = { error: string; code?: string }
 // Real happy path (sprint amendment 2026-09-26 21:10). Owner actions are signed by the passkey
 // in the browser; engine actions are signed by the engine's session key. A relayer submits both.
 
+/** otto/mamoru#667: the most a new account pays for its own sign-up, USDC base units (3 USDC). The operator charges what it costs, never more. */
+export const START_COST_MAX_USDC = 3_000_000n
+
 // GET /api/accounts/:accountKey/funding -> FundingView (what the Safe holds now, at a block)
 export type FundingView = {
   /**
@@ -265,7 +273,11 @@ export type FundingView = {
   // and nothing new is placed until it is read.
   exposure?: { totalUsdc: string; capUsdc: string; overUsdc: string; peerUnavailable?: boolean; vaultUnavailable?: boolean }
   // The relayer deploys the Safe only once it holds this much USDC (base units); below it nothing starts and nothing can be sent.
+  // otto/mamoru#667: with an approval waiting for its deposit that pays for the sign-up, that cost is in it.
   deployMinUsdc?: string
+  /** otto/mamoru#667: what the approval waiting for its deposit pays for the sign-up, and the part of it that stays in the account as its ETH reserve. Absent: nothing. */
+  startCostUsdc?: string
+  startReserveUsdc?: string
   cbbtc: string           // base units
   gasReserveWei: string   // the relayer tops the Safe up to this at activation
   active: boolean         // engine grants enabled and the engine loop running
@@ -732,6 +744,9 @@ export type OpView = {
   amountUsdc?: string
   /** transfer (otto/mamoru#371): Mamoru's yield fee this withdrawal pays to the relayer, USDC base units, on top of amountUsdc. */
   feeUsdc?: string
+  /** activate (otto/mamoru#667): USDC the approval pays for the sign-up, and the part of it that stays in the account as its ETH reserve. Paid only once confirmed. */
+  startCostUsdc?: string
+  startReserveUsdc?: string
   asset?: string
   to?: Hex0x
   /** deposit: the address that sent it. */

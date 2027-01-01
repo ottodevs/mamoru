@@ -172,3 +172,21 @@ describe('POST /recovery-release/<key> (otto/mamoru#613): what the signed body a
     }
   })
 })
+
+describe('otto/mamoru#667: whether a sign-up pays for itself is in the signed prepare', () => {
+  test('only the exact word of the Worker turns it on; an older Worker, or any other value, leaves it off', async () => {
+    const asked: unknown[] = []
+    const { server, base } = boot({ prepareActivate: async (_c: AccountContext, opts: unknown) => (asked.push(opts), {}) } as unknown as Operator)
+    try {
+      const path = '/api/accounts/acc-1/activate/prepare'
+      for (const body of ['', '{}', 'null', '{"startCost":"true"}', '{"startCost":true}']) {
+        const ts = Math.floor(Date.now() / 1000).toString()
+        const res = await fetch(`${base}${path}`, { method: 'POST', body, headers: { 'x-mamoru-account': header(), 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(SECRET, 'POST', path, header(), body, ts) } })
+        expect(res.status).toBe(200)
+      }
+      expect(asked).toEqual([{ startCost: false }, { startCost: false }, { startCost: false }, { startCost: false }, { startCost: true }])
+    } finally {
+      server.stop(true)
+    }
+  })
+})

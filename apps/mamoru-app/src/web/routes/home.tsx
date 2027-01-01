@@ -36,7 +36,7 @@ import { useMaskText } from '../lib/mask.ts'
 import { activePlan, recentMovePool, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
-import { activateLine, signatureCopy } from '../lib/signature.ts'
+import { activateLine, activateNever, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-banner.tsx'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
@@ -2008,7 +2008,7 @@ function MonadUpgradeDialog({ accountKey, approval, open, onClose, onDone }: { a
 export function ActivateScope({ summary }: { summary: string[] }) {
   return (
     <>
-      {activateLine(summary)} <strong>{signatureCopy.activate.never}</strong>
+      {activateLine(summary)} <strong>{activateNever(summary)}</strong>
     </>
   )
 }
@@ -2639,6 +2639,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <ExampleAccount stats={exampleStats.data} view="portfolio" />
         ) : empty && f ? (
           <DepositFirst
+            start={f}
             kind={empty}
             address={f.address}
             capUsdc={f.capUsdc}
@@ -2713,6 +2714,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <Modal open={dialog === 'add'} onClose={() => setDialog(null)} title={homeCopy.add}>
             <DepositDetails
               address={f.address}
+              start={f}
               capUsdc={f.source === 'chain' && !f.chainRead?.capKnown ? undefined : f.capUsdc}
               onConfirmed={() => {
                 // otto/mamoru#191: no Sent screen to close by hand. Base confirmed (and said so): close, read the balance now.

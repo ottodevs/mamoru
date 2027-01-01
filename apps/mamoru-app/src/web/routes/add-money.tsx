@@ -31,11 +31,19 @@ export const addCopy = {
   onlyOnLead: (c: SleeveChain) => `Only USDC on ${c.name}.`,
   onlyOnRest: (c: SleeveChain) => `Any other token or network won't reach this ${c.name} balance.`,
   addressOn: (c: SleeveChain) => `Your address on ${c.name}`,
+  // otto/mamoru#667: the exact figure the owner signed, before they deposit; the part that stays in the account is said apart.
+  startCost: (cost: string, reserve: string | undefined) => {
+    const kept = BigInt(reserve ?? 0)
+    return `${usd(cost)} USDC of your first deposit sets up your account, once${kept > 0n ? `: ${usd(BigInt(cost) - kept)} USDC of network fees, and ${usd(kept)} USDC that stays in your account for the next ones` : ', in network fees'}.`
+  },
+  startMin: (min: string) => `Send at least ${usdPlain(min)} USDC to start.`,
   usdcContract: (c: SleeveChain) => `USDC on ${c.name}`,
 }
 
+export type StartCostOf = Pick<FundingView, 'startCostUsdc' | 'startReserveUsdc' | 'deployMinUsdc'>
+
 /** Address, QR and Connect wallet. Shared by the Add money screen and the Home modal. */
-export function DepositDetails({ address, capUsdc, onConfirmed }: { address: string; capUsdc?: string; onConfirmed?: () => void }) {
+export function DepositDetails({ address, capUsdc, start, onConfirmed }: { address: string; capUsdc?: string; /** otto/mamoru#667: what this deposit pays for the sign-up, when the signed approval says so. */ start?: StartCostOf; onConfirmed?: () => void }) {
   const wallets = useInjectedWallets()
   const chain = useChain()
   const base = chain.chainId === BASE_SLEEVE.chainId
@@ -44,6 +52,11 @@ export function DepositDetails({ address, capUsdc, onConfirmed }: { address: str
       <p className="m-0 border-2 border-ink px-4 py-3 text-[1rem] leading-[1.45] text-ink" data-testid="base-only">
         <strong className="font-bold">{base ? addCopy.baseOnlyLead : addCopy.onlyOnLead(chain)}</strong> {base ? addCopy.baseOnlyRest : addCopy.onlyOnRest(chain)}
       </p>
+      {start?.startCostUsdc ? (
+        <p className="m-0 text-[0.95rem] leading-[1.45]" data-testid="start-cost">
+          {addCopy.startCost(start.startCostUsdc, start.startReserveUsdc)} {start.deployMinUsdc ? addCopy.startMin(start.deployMinUsdc) : null}
+        </p>
+      ) : null}
       {/* The wallet send is wired to Base (lib/wallet-client.ts); a Monad sleeve takes the address or the QR. */}
       {base ? <ConnectWallet to={address} wallets={wallets} onConfirmed={onConfirmed} /> : null}
       <div className="grid gap-5 sm:grid-cols-[auto_1fr] sm:items-center sm:gap-7">
@@ -134,6 +147,7 @@ export function AddMoneyPage() {
         {f ? (
           <DepositDetails
             address={f.address}
+            start={f}
             capUsdc={f.source === 'chain' && !f.chainRead?.capKnown ? undefined : f.capUsdc}
             onConfirmed={() => void navigate({ to: '/', replace: true })}
           />
