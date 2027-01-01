@@ -68,6 +68,15 @@ describe('the history has it at once', () => {
     const none = [withSent(before, [send({ state: 'lost' })]), [op({ state: 'failed' })], [op({ state: 'proposed', prepareId: undefined })]].map((ops) => goingOut(ops, T + 60_000))
     expect([...none, goingOut([op({ state: 'submitted', prepareId: 'p9' })], T + 31 * 60_000)]).toEqual([null, null, null, null])
   })
+  test('the half hour is from its last movement, in the browser that sent it as in any other', () => {
+    const at = (min: number) => T + min * 60_000
+    const going = (id: string, moved: number, now: number) => goingOut([op({ state: 'submitted', prepareId: id, updatedAt: iso(at(moved)) })], at(now)) !== null
+    // Signed here at 0 by this clock, and elsewhere: one in steps that moved at 20, and is seen at 40 and at 51.
+    withSent([], [send({ id: 'p-here' })])
+    for (const id of ['p-here', 'p-there']) expect([id, going(id, 20, 40), going(id, 20, 51)]).toEqual([id, true, false])
+    // Mamoru's clock is an hour behind this one: here it is known when it left.
+    expect([going('p-here', -60, 20), going('p-there', -60, 20)]).toEqual([true, false])
+  })
   test('what its sheet says, from the signature to the end', () => {
     expect([withSent([], [send()])[0]!, taken, op({ to: '0x5a7e' as never, feeUsdc: '200000' }), op({ state: 'failed' })].map(withdrawalLine)).toEqual([
       '50.00 USDC on its way.',

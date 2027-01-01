@@ -196,12 +196,14 @@ export const TERMINAL = new Set<OpView['state']>(['confirmed', 'failed'])
 export const OPEN_MS = 30 * 60_000
 /** When each of those that this browser sent left, by its own clock (lib/at-once.ts withSent): the time of their operation is by Mamoru's, which may be far from it. */
 export const leftAt = new Map<string, number>()
+/** When it last moved: by its operation, and not before it left from here. */
+const movedAt = (o: OpView): number => Math.max(leftAt.get(o.prepareId ?? '') ?? 0, Date.parse(o.updatedAt))
 /**
  * Signed, and not over as far as anybody knows. An operator that starts again says what came of those it had, but not of one that it took more
  * than a day before (apps/mamoru-operator/src/operator.ts start): without an end that one would be on its way for ever. Start that waits for money has none.
  */
 export const underWay = (o: OpView, now: number = Date.now()): boolean =>
-  !TERMINAL.has(o.state) && !neverSigned(o) && (!owner(o) || o.code === 'ARMED' || now - (leftAt.get(o.prepareId ?? '') ?? Date.parse(o.updatedAt)) < OPEN_MS)
+  !TERMINAL.has(o.state) && !neverSigned(o) && (!owner(o) || o.code === 'ARMED' || now - movedAt(o) < OPEN_MS)
 
 /** True when the latest activation is armed or running (not failed). */
 export function activationLive(ops: OpView[]): boolean {
