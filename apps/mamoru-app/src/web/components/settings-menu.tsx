@@ -8,6 +8,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSignInChallenge } from '../api/queries.ts'
+import { forgetKept } from '../lib/kept.ts'
 import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
 import { lostSends } from '../lib/lost-answer.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
@@ -121,6 +122,8 @@ export async function lockNow(qc: QueryClient, accountKey: string, done: () => v
   if (!(await lock(accountKey))) return showToast({ text: settingsCopy.lockFailed })
   // otto/mamoru#680: first what is still looking for an approval, so it writes nothing back.
   lostSends.forget()
+  // After the lock: nothing is kept again under one.
+  forgetKept()
   done()
   await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])

@@ -64,7 +64,8 @@ export function SafeRef({ chainId, safe }: { chainId: number; safe: string }) {
           {shortHex(safe)}
         </span>
       </span>
-      <CopyAddress text={safe} chain={chain} />
+      {/* otto/mamoru#682: in its short form (what the browser kept) there is nothing to copy. */}
+      {/^0x[0-9a-fA-F]{40}$/.test(safe) ? <CopyAddress text={safe} chain={chain} /> : null}
       {link && explorer ? (
         <a className="mm-link" href={link} target="_blank" rel="noreferrer" title={safeRefCopy.view(explorer)}>
           {explorer}

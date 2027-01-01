@@ -5,6 +5,7 @@ import { navCopy, TopNav } from '../components/nav.tsx'
 import { TAB_PATH, tabOf, useTab, type Tab } from '../components/tabs.tsx'
 import { VisitorView, visitorCopy } from '../components/visitor.tsx'
 import { ChainProvider } from '../lib/chain.tsx'
+import { fromKept, hasKept, settleKept } from '../lib/kept.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { knownCredentials } from '../lib/passkey-sign.ts'
 import { StatsPage } from './stats.tsx'
@@ -18,7 +19,7 @@ const HomeView = lazyPreload(() => import('./home.tsx').then((m) => m.HomeView))
 const Onboarding = lazyPreload(() => import('./onboarding.tsx').then((m) => m.Onboarding))
 const SignIn = lazyPreload(() => import('./signin.tsx').then((m) => m.SignIn))
 if (typeof location !== 'undefined' && tabOf(location.pathname) !== 'stats') {
-  if (knownCredentials().length > 0) for (const c of [HomeView, SignIn]) void c.preload().catch(() => undefined)
+  if (knownCredentials().length > 0 || hasKept()) for (const c of [HomeView, SignIn]) void c.preload().catch(() => undefined)
   else whenIdle(() => void Onboarding.preload().catch(() => undefined))
 }
 
@@ -45,6 +46,10 @@ export function AppShell() {
   useEffect(() => {
     if (session.isSuccess && !accountKey) setBoarding(true)
   }, [session.isSuccess, accountKey])
+  // otto/mamoru#682: this visit's own session decides whether what the browser kept still stands.
+  useEffect(() => {
+    if (session.isSuccess && !fromKept('session', session.dataUpdatedAt)) settleKept(session.data ?? null)
+  }, [session.isSuccess, session.data, session.dataUpdatedAt])
   // A returning owner: the link said so, this browser used a passkey here before, or the session ended while Home was open.
   const [known] = useState(() => knownCredentials().length > 0)
   const had = useRef(false)

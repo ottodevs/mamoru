@@ -80,7 +80,7 @@ function useReportDownload(accountKey: string, now: () => number = Date.now) {
 }
 
 /** The REPORT text button and, open, its card. `since`: the account's first day with a value (vs-idle), for Since start. */
-export function ReportAction({ accountKey, since }: { accountKey: string; since: string | null }) {
+export function ReportAction({ accountKey, since, off = false }: { accountKey: string; since: string | null; /** Not before this visit's session is read (otto/mamoru#682). */ off?: boolean }) {
   const [open, setOpen] = useState(false)
   const { status, download } = useReportDownload(accountKey)
   const wrap = useRef<HTMLSpanElement>(null)
@@ -102,7 +102,7 @@ export function ReportAction({ accountKey, since }: { accountKey: string; since:
   }, [open])
   return (
     <span className="tr-rep-wrap" ref={wrap}>
-      <button type="button" className="tr-rep" aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)} data-testid="report-button">
+      <button type="button" className="tr-rep" disabled={off} aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)} data-testid="report-button">
         <DownIcon />
         <span>{reportCopy.button}</span>
       </button>

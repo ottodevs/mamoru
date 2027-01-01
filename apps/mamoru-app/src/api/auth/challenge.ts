@@ -25,7 +25,7 @@ export function b64url(bytes: Uint8Array): string {
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-async function hmac(key: Uint8Array | string, message: string): Promise<Uint8Array> {
+export async function hmac(key: Uint8Array | string, message: string): Promise<Uint8Array> {
   const k = await crypto.subtle.importKey('raw', plain(typeof key === 'string' ? enc.encode(key) : key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   return new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode(message)))
 }

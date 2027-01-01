@@ -1,6 +1,8 @@
+import { SESSION_MARK } from '@mamoru/domain'
 import type { Context } from 'hono'
-import { getSignedCookie, setSignedCookie } from 'hono/cookie'
+import { deleteCookie, getSignedCookie, setCookie, setSignedCookie } from 'hono/cookie'
 import type { Db } from '../env.ts'
+import { b64url, hmac } from './challenge.ts'
 import type { ProductAuthPort, ProductSession } from './port.ts'
 import { viewAllowsRequest } from './ops-view.ts'
 import type { AppEnv } from '../context.ts'
@@ -17,6 +19,14 @@ export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 export const SESSION_REFRESH_AFTER_SECONDS = 24 * 60 * 60
 const COOKIE_PREFIX = 'host' as const
 const USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** otto/mamoru#682: what SESSION_MARK holds for this user. Under a key of its own, so it never passes for a signature of the session. */
+export const markOf = async (secret: string, userId: string): Promise<string> => b64url((await hmac(await hmac(secret, 'mamoru session mark v1'), userId)).slice(0, 16))
+
+/** Takes the session off this browser, and its mark with it. */
+export function clearSession(c: Context): void {
+  for (const name of [SESSION_COOKIE, SESSION_MARK]) deleteCookie(c, name, { prefix: COOKIE_PREFIX, path: '/', secure: true })
+}
 
 export class DeviceSessionAuth implements ProductAuthPort {
   /** Whose cookie is reissued when the response is committed, and at which epoch; set by current() and keep(). */
@@ -113,13 +123,8 @@ export class DeviceSessionAuth implements ProductAuthPort {
   }
 
   private async setCookie(c: Context, userId: string, epoch: number): Promise<void> {
-    await setSignedCookie(c, SESSION_COOKIE, `${userId}:${Math.floor(this.now().getTime() / 1000)}${epoch > 0 ? `:${epoch}` : ''}`, this.secret, {
-      prefix: COOKIE_PREFIX,
-      path: '/',
-      httpOnly: true,
-      secure: true,
-      sameSite: 'Lax',
-      maxAge: SESSION_TTL_SECONDS,
-    })
+    const same = { prefix: COOKIE_PREFIX, path: '/', secure: true, sameSite: 'Lax', maxAge: SESSION_TTL_SECONDS } as const
+    await setSignedCookie(c, SESSION_COOKIE, `${userId}:${Math.floor(this.now().getTime() / 1000)}${epoch > 0 ? `:${epoch}` : ''}`, this.secret, { ...same, httpOnly: true })
+    setCookie(c, SESSION_MARK, await markOf(this.secret, userId), same)
   }
 }

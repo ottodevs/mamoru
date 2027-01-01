@@ -222,8 +222,9 @@ describe('session', () => {
     now = new Date('2026-10-25T18:00:00Z')
     const res = await h.request('/api/session', { cookie })
     expect(res.status).toBe(200)
-    expect(res.headers.getSetCookie()).toHaveLength(1)
-    const set = res.headers.get('set-cookie') ?? ''
+    const [set = '', ...rest] = res.headers.getSetCookie()
+    // Beside it, its mark (otto/mamoru#682).
+    expect(rest.map((c) => c.split('=')[0])).toEqual(['__Host-mamoru_mark'])
     expect(set).toStartWith('__Host-mamoru_session=')
     for (const attr of ['Max-Age=2592000', 'Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax']) expect(set).toContain(attr)
     expect(set).not.toContain('Domain=')
@@ -266,8 +267,45 @@ describe('session', () => {
     expect((await h.request('/api/session', { cookie })).headers.get('set-cookie')).not.toBeNull()
     const res = await h.post('/api/auth/signout', {}, { cookie })
     const set = res.headers.getSetCookie()
-    expect(set).toHaveLength(1)
+    expect(set).toHaveLength(2)
     expect(set[0]).toMatch(/^__Host-mamoru_session=;/)
+    expect(set[1]).toMatch(/^__Host-mamoru_mark=;/)
+  })
+
+  // otto/mamoru#682: what the browser kept of an account is painted only while it holds this mark, so it lives and goes with the session.
+  const marksOf = (res: Response) => res.headers.getSetCookie().filter((c) => c.startsWith('__Host-mamoru_mark='))
+  const markIn = (res: Response) => marksOf(res)[0]!.split(';')[0]!.split('=')[1]!
+
+  test('the session has a mark that the page can read: set, renewed and cleared with it, and the same that the session says', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const h = harness(() => now)
+    const { cookie } = await onboard(h)
+    const said = async (c: string) => ((await (await h.request('/api/session', { cookie: c })).json()) as SessionView).mark
+    const mark = (await said(cookie))!
+    expect(mark).toMatch(/^[\w-]{22}$/)
+    now = new Date('2026-09-28T18:00:00Z')
+    const renewed = await h.request('/api/session', { cookie })
+    expect([marksOf(renewed).length, markIn(renewed), await said(sessionCookie(renewed))]).toEqual([1, mark, mark])
+    const attributes = (c: string) => c.split('; ').slice(1).sort()
+    const session = renewed.headers.getSetCookie().find((c) => c.startsWith('__Host-mamoru_session='))!
+    expect(attributes(marksOf(renewed)[0]!)).toEqual(attributes(session).filter((a) => a !== 'HttpOnly'))
+    const out = await h.post('/api/auth/signout', {}, { cookie })
+    expect(marksOf(out)).toHaveLength(1)
+    expect(marksOf(out)[0]).toMatch(/^__Host-mamoru_mark=;.*Max-Age=0/)
+  })
+
+  test('the mark is of the user and says nothing of them; alone it is no session', async () => {
+    const h = harness()
+    const a = await onboard(h, PASSKEY_A)
+    const b = await onboard(h, PASSKEY_B)
+    const view = async (cookie: string) => (await (await h.request('/api/session', { cookie })).json()) as SessionView
+    const [x, y] = [await view(a.cookie), await view(b.cookie)]
+    expect(x.mark).not.toBe(y.mark)
+    const plain = new Bun.CryptoHasher('sha256').update(x.userId).digest('base64url')
+    for (const known of [x.userId, x.accountKey!, plain.slice(0, 21)]) expect(x.mark).not.toContain(known)
+    // Nor is it a piece of the cookie's signature.
+    expect(decodeURIComponent(a.cookie)).not.toContain(x.mark!)
+    expect((await h.request('/api/session', { cookie: `__Host-mamoru_mark=${x.mark}` })).status).toBe(401)
   })
 
   test('a route that answers with a Response it built itself still carries the renewed cookie', async () => {
@@ -635,7 +673,7 @@ describe('signout and recoverySaved', () => {
     const out = await h.post('/api/auth/signout', {}, { cookie })
     expect(out.status).toBe(200)
     expect(await out.json()).toEqual({ ok: true })
-    const set = out.headers.get('set-cookie') ?? ''
+    const set = out.headers.getSetCookie()[0] ?? ''
     expect(set).toMatch(/^__Host-mamoru_session=;/)
     expect(set).toContain('Max-Age=0')
     expect(set).toContain('Path=/')

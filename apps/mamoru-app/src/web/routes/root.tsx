@@ -1,9 +1,11 @@
 import { Link, Outlet } from '@tanstack/react-router'
-import { Suspense, useEffect, useRef, useState } from 'react'
+import { Component, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
+import type { SessionView } from '@mamoru/domain'
 import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
+import { forgetKept, onKeptGone, onKeptOver, openWithout, sessionAgain } from '../lib/kept.ts'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
 import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
@@ -14,6 +16,7 @@ import { Brand } from '../components/ui.tsx'
 const LockScreen = lazyPreload(() => import('../components/settings-menu.tsx').then((m) => m.LockScreen))
 
 export function RootLayout() {
+  const qc = useQueryClient()
   return (
     <div className="flex min-h-dvh flex-col pt-[env(safe-area-inset-top)]">
       {import.meta.env.VITE_FIXTURES === '1' ? (
@@ -27,11 +30,29 @@ export function RootLayout() {
       ) : null}
       <OpsViewBanner />
       <Toast />
-      <LockGate />
+      <WithoutKept qc={qc}>
+        <LockGate />
+      </WithoutKept>
       {/* Last: a sibling before the page would shift its ids (useId follows the tree path). */}
       <PasskeyProblemHost />
     </div>
   )
+}
+
+/**
+ * otto/mamoru#682: a page that breaks on what the browser kept opens again without it, in the same visit. What breaks with nothing kept
+ * on it goes on to the router, as ever.
+ */
+class WithoutKept extends Component<{ qc: QueryClient; children: ReactNode }, { broke: { error: unknown; again: boolean } | null }> {
+  override state: { broke: { error: unknown; again: boolean } | null } = { broke: null }
+  static getDerivedStateFromError = (error: unknown) => ({ broke: { error, again: false } })
+  override componentDidCatch(error: unknown) {
+    this.setState({ broke: openWithout(this.props.qc) ? null : { error, again: true } })
+  }
+  override render() {
+    if (this.state.broke?.again) throw this.state.broke.error
+    return this.state.broke ? null : this.props.children
+  }
 }
 
 /**
@@ -41,7 +62,7 @@ export function RootLayout() {
  * changed in another tab drops this tab's cached reads first (foreignLockChange).
  */
 function LockGate() {
-  const session = useSession()
+  const session = useSession(true, sessionAgain)
   const lock = useLock()
   const qc = useQueryClient()
   // A lock dropped in another tab: nothing paints from the storage event until this tab's reads are reset and the session
@@ -55,6 +76,14 @@ function LockGate() {
       }),
     [qc],
   )
+  // otto/mamoru#682: signed out in another tab, or another account there: this one drops its reads and reads its session again. So does a
+  // page whose kept session or balance is over and was not read since. Nothing is held back for it: that read may take minutes to end on
+  // a connection that does not answer, and the page is meanwhile the one of any opening with no session read.
+  useEffect(() => {
+    const again = () => void afterForeignLockChange(qc, 'unlocked')
+    const stops = [onKeptGone(() => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey, again), onKeptOver(qc, again)]
+    return () => stops.forEach((stop) => stop())
+  }, [qc])
   // A session read in error keeps the gate closed even with an earlier answer cached.
   const gate = lockGate(lock, session.isPending ? undefined : session.isError ? 'error' : (session.data ?? null))
   if (resync || gate === 'pending') return null
@@ -74,6 +103,7 @@ function LockGate() {
  */
 export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
   if (change === 'locked') {
+    forgetKept()
     // Every read in flight is cancelled first, then the account's reads go: a rejection or a slow step later leaves nothing behind.
     await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])

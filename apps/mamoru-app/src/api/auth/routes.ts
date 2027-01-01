@@ -1,5 +1,4 @@
 import { Hono, type Context } from 'hono'
-import { deleteCookie } from 'hono/cookie'
 import type { Hex0x, SessionView, SignInChallenge } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import { apiError } from '../errors.ts'
@@ -7,7 +6,7 @@ import { accountByCredential, markPasskeyVerified, passkeyFlagsView, recordPassk
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from './rate-limit.ts'
 import { assertionShape } from '@mamoru/account/live'
-import { SESSION_COOKIE } from './device-session.ts'
+import { clearSession } from './device-session.ts'
 import { assertionOf, readBody, verifyOwner, type AssertionBody } from './owner-assertion.ts'
 import { backupFlagsOf } from './webauthn.ts'
 import { ownCredentialState, recoveredAccount } from '../recovery/binding.ts'
@@ -141,6 +140,6 @@ async function signedIn(c: Context<AppEnv>, s: Signer, flags: ReturnType<typeof 
 // still lapses at its 30-day expiry. Answers the same with or without a session, and the origin check (sameOrigin)
 // keeps another site from logging the owner out.
 signIn.post('/signout', (c) => {
-  deleteCookie(c, SESSION_COOKIE, { prefix: 'host', path: '/', secure: true })
+  clearSession(c)
   return c.json({ ok: true as const })
 })

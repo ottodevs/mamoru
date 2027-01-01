@@ -4,6 +4,8 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ApiContext, earlyStatsView, httpClient, type ApiClient } from './api/client.ts'
 import { queryKeys } from './api/queries.ts'
+import { tabOf } from './components/tabs.tsx'
+import { openKept } from './lib/kept.ts'
 import { applyPreferences } from './lib/preferences.ts'
 import { buildRouter } from './router.tsx'
 import './styles.css'
@@ -22,6 +24,10 @@ const router = buildRouter()
 // otto/mamoru#595: on /stats the figures index.html asked for may be here already: the first paint shows them.
 const early = fixtures ? undefined : earlyStatsView()
 if (early) queryClient.setQueryData(queryKeys.stats, early)
+
+// otto/mamoru#682: a returning owner's page is painted from what this browser kept, while its own reads are on their way. Only the
+// account's own tabs: no other page is made for it.
+if (tabOf(location.pathname)) openKept(queryClient)
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root is missing from index.html')

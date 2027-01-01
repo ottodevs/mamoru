@@ -7,6 +7,7 @@ import { Link } from '@tanstack/react-router'
 import { Suspense, useEffect, useRef, type ReactNode } from 'react'
 import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { useExampleFrame } from '../lib/example-frame.ts'
+import { fromKept } from '../lib/kept.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { shortAddress } from '../lib/passkey.ts'
 import { connectionNow, preloadSigningCode, shouldPreload } from '../lib/signing-code.ts'
@@ -63,7 +64,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   const envHint = config?.envHint
   const address = accountKey ? session.data?.address : undefined
   // otto/mamoru#493, behind the /ops flag account_security: the security panel, mounted once here (every tab has this bar).
-  const security = !!accountKey && session.data?.accountSecurity === true
+  const security = !!accountKey && session.data?.accountSecurity === true && !fromKept('session', session.dataUpdatedAt)
   // otto/mamoru#632: the signing screens' code (with the Security panel four chunks: account security, guardian, signers and the
   // panel; with the recovery band alone, the first) arrives while the app is idle, once the first reads have settled, never signed
   // out, for an /ops view or on a saver's or 2g connection, and only for an account that has a screen that needs it. A screen that opens before it landed loads it itself (use-signing-code.ts).
