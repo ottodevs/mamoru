@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { ApiRequestError } from '../../src/web/api/client.ts'
-import { lostSends, sendKept } from '../../src/web/lib/lost-answer.ts'
+import { approveOnce, lostSends } from '../../src/web/lib/lost-answer.ts'
 import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
 import { afterForeignLockChange } from '../../src/web/routes/root.tsx'
 import { clearForUnlock, lockNow } from '../../src/web/components/settings-menu.tsx'
@@ -329,7 +329,8 @@ for (const [name, leave] of [
   ['a sign-out (afterSignOut)', (qc: QueryClient) => afterSignOut(qc, async () => undefined, () => undefined)],
 ] as const)
   test(`${name}: a lost approval is still looked for, and how much it was is gone`, async () => {
-    void sendKept({ api: {} as never, qc: new QueryClient(), what: { id: 'p_5a7e', accountKey: 'acct-a', kind: 'transfer', amountUsdc: '50000000', preparedAt: Date.now() }, send: () => Promise.reject(new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })) }).catch(() => undefined)
+    const api = { approval: async () => ({ state: 'in-hand' }) } as never
+    void approveOnce({ api, qc: new QueryClient(), what: { id: 'p_5a7e', accountKey: 'acct-a', kind: 'transfer', amountUsdc: '50000000' }, sign: async () => 'signed', send: () => Promise.reject(new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })) }).catch(() => undefined)
     await new Promise((r) => setTimeout(r, 1))
     expect(lostSends.checking('acct-a', 'transfer')).toBe(true)
     await leave(new QueryClient())

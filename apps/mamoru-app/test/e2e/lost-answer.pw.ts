@@ -20,6 +20,9 @@ async function passkey(page: Page) {
 }
 async function withdraw(page: Page, query: string) {
   await passkey(page)
+  await fill(page, query)
+}
+async function fill(page: Page, query: string) {
   await page.clock.install()
   await page.goto(query)
   await button(page).click()
@@ -64,7 +67,7 @@ test('closed while it is being sent: Withdraw waits for it, and nothing can be s
   await expect(note(page)).toHaveCount(0)
   await page.clock.fastForward(30_000)
   await expect(button(page)).toBeDisabled()
-  // It is in the history long before its answer is known to be lost: from then on it is looked for.
+  // It was taken long before its answer is known to be lost: from then on it is asked about.
   await page.clock.fastForward(40_000)
   await page.clock.fastForward(5_000)
   await expect(button(page)).toBeEnabled()
@@ -81,9 +84,8 @@ test('locked and opened again: it is still looked for, and how much it was is go
   await page.getByRole('button', { name: /unlock/i }).click()
   await expect(note(page)).toHaveText(/^Mamoru is checking your withdrawal\.\s*\d\d:\d\d$/)
   await expect(button(page)).toBeDisabled()
-  await page.clock.fastForward(370_000)
-  await page.clock.fastForward(5_000)
-  await expect(note(page)).toContainText('Your withdrawal was not sent. Your money is still in your account.')
+  await page.clock.fastForward(12_000)
+  await expect(note(page)).toContainText('Your withdrawal was not sent.')
   await expect(button(page)).toBeEnabled()
 })
 
@@ -95,9 +97,8 @@ test('one notice at a time: what can wait is not above the line, and comes back 
   await close(page)
   await expect(note(page)).toContainText('Mamoru is checking your withdrawal.')
   await expect(band).toHaveCount(0)
-  await page.clock.fastForward(370_000)
-  await page.clock.fastForward(5_000)
-  await expect(note(page)).toContainText('Your withdrawal was not sent.')
+  await page.clock.fastForward(12_000)
+  await expect(note(page)).toContainText('Your withdrawal of 10.00 USDC was not sent.')
   await expect(band).toHaveCount(0)
   await note(page).getByRole('button', { name: 'Close' }).click()
   await expect(band).toBeVisible()
@@ -106,15 +107,10 @@ test('one notice at a time: what can wait is not above the line, and comes back 
 test('it never arrived: said once it is known, and only then can it be approved again', async ({ page }) => {
   await lose(page, '/?dashboard=v7&lost=never')
   await page.getByTestId('checking').getByRole('button', { name: 'Close' }).click()
-  // The page's clock also runs by itself: a slow machine must not reach the six minutes here.
-  for (let i = 0; i < 4; i++) {
-    await page.clock.fastForward(60_000)
-    await expect(note(page)).toContainText('Mamoru is checking your withdrawal.')
-    await expect(button(page)).toBeDisabled()
-  }
-  await page.clock.fastForward(130_000)
-  await page.clock.fastForward(5_000)
-  await expect(note(page)).toContainText('Your withdrawal was not sent. Your 10.00 USDC are still in your account.')
+  await expect(note(page)).toContainText('Mamoru is checking your withdrawal.')
+  await expect(button(page)).toBeDisabled()
+  await page.clock.fastForward(12_000)
+  await expect(note(page)).toContainText('Your withdrawal of 10.00 USDC was not sent.')
   await expect(button(page)).toBeEnabled()
   await note(page).getByRole('button', { name: 'Approve again' }).click()
   await expect(note(page)).toHaveCount(0)
@@ -122,11 +118,42 @@ test('it never arrived: said once it is known, and only then can it be approved 
   expect(await prompts(page)).toBe(1)
 })
 
+test('nobody can say: it says what to do, offers nothing, and holds nothing up', async ({ page }) => {
+  await lose(page, '/?dashboard=v7&lost=unchecked')
+  await close(page)
+  await page.clock.fastForward(60_000)
+  await expect(note(page)).toContainText('Mamoru is checking your withdrawal.')
+  await expect(button(page)).toBeDisabled()
+  await page.clock.fastForward(125_000)
+  await expect(note(page)).toContainText('Mamoru could not check your withdrawal. Look at History before you approve it again.')
+  await expect(page.locator('body')).not.toContainText(/not sent/i)
+  await expect(note(page).getByRole('button')).toHaveText(['Close'])
+  await expect(button(page)).toBeEnabled()
+})
+
+test('approved in two tabs: the second opens no prompt, and says where it is', async ({ page, context }) => {
+  // The first one stays at its passkey.
+  await passkey(page)
+  await page.addInitScript(() => Object.defineProperty(navigator, 'credentials', { configurable: true, value: { get: () => new Promise(() => undefined) } }))
+  await fill(page, '/?dashboard=v7')
+  const second = await context.newPage()
+  await passkey(second)
+  const tried = fill(second, '/?dashboard=v7')
+  await expect(second.getByRole('dialog')).toContainText('Finish it in the other tab.')
+  await expect(button(second)).toBeEnabled()
+  expect(await prompts(second)).toBe(0)
+  // That tab is closed: nothing had left it, and this one goes on.
+  await page.close()
+  await second.clock.fastForward(5_000)
+  await tried
+  await expect(second.getByRole('dialog')).toContainText('Sent.')
+  expect(await prompts(second)).toBe(1)
+})
+
 test('the dialog left open says what came of it', async ({ page }) => {
   await lose(page, '/?dashboard=v7&lost=never')
-  await page.clock.fastForward(370_000)
-  await page.clock.fastForward(5_000)
-  await expect(page.getByRole('dialog')).toContainText('Your withdrawal was not sent.')
+  await page.clock.fastForward(12_000)
+  await expect(page.getByRole('dialog')).toContainText('Your withdrawal of 10.00 USDC was not sent.')
   await expect(page.getByPlaceholder('0.00')).toHaveValue('10')
   await expect(note(page)).toHaveCount(0)
 })
@@ -197,9 +224,8 @@ test('a renewal that did not go through is said where it is approved again, and 
 test('the line that says it was not sent can be closed, and stays closed', async ({ page }) => {
   await lose(page, '/?dashboard=v7&lost=never')
   await close(page)
-  await page.clock.fastForward(370_000)
-  await page.clock.fastForward(5_000)
-  await expect(note(page)).toContainText('Your withdrawal was not sent.')
+  await page.clock.fastForward(12_000)
+  await expect(note(page)).toContainText('Your withdrawal of 10.00 USDC was not sent.')
   await note(page).getByRole('button', { name: 'Close' }).click()
   await expect(note(page)).toHaveCount(0)
   await page.reload()
@@ -237,8 +263,8 @@ test('the move from Ethereum: its button waits, also after the page is loaded ag
   await page.reload()
   await expect(move.getByRole('button')).toHaveText('Checking')
   await expect(move.getByRole('button')).toBeDisabled()
-  await page.clock.fastForward(370_000)
-  await page.clock.fastForward(5_000)
-  await expect(move).toContainText('It was not sent. Nothing moved.')
+  // The page before this one may have had its answer at the last moment.
+  await page.clock.fastForward(12_000)
+  await expect(move).toContainText('It was not sent.')
   await expect(move.getByRole('button')).toBeEnabled()
 })

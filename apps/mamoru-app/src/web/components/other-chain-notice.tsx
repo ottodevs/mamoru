@@ -1,11 +1,11 @@
 import type { BridgeOutRoute, BridgeOutToSign, EthConvert, EthConvertToSign, EthereumSiblingView, OtherChainFunds, OtherChainsView } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useRef, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
-import { lostCopy, moveBefore, NotSent, sendKept, useLostMove } from '../lib/lost-answer.ts'
+import { approveOnce, lostCopy, SearchOver, useLostMove } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
@@ -124,7 +124,6 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
   const [prepared, setPrepared] = useState<BridgeOutToSign | null>(null)
-  const preparedAt = useRef(0)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
   const lost = useLostMove(accountKey, 'bridge', busy !== null)
@@ -137,7 +136,6 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setBusy('preparing')
     try {
       setPrepared(await api.bridgeOutPrepare(accountKey))
-      preparedAt.current = Date.now()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -154,17 +152,19 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     }
     setError(null)
     setBusy('signing')
-    // Which move was there before this one, to tell it from that if its answer is lost (otto/mamoru#680).
-    const before = moveBefore(api, qc, accountKey, 'bridge')
     try {
-      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const what = { id: prepared.prepareId, accountKey, kind: 'bridge' as const, preparedAt: preparedAt.current, ...(await before()) }
-      const view = await sendKept({ api, qc, what, send: () => api.bridgeOut(accountKey, sig) })
+      const view = await approveOnce({
+        api,
+        qc,
+        what: { id: prepared.prepareId, accountKey, kind: 'bridge' },
+        sign: (signal) => signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)), signal),
+        send: (sig) => api.bridgeOut(accountKey, sig),
+      })
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
     } catch (e) {
-      // It ran out; what is said of it is what is kept.
-      if (e instanceof NotSent) setPrepared(null)
+      // It is spent; what is said of it is what is kept.
+      if (e instanceof SearchOver) setPrepared(null)
       else setError(errorText(e))
     } finally {
       setBusy(null)
@@ -214,7 +214,6 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
   const [prepared, setPrepared] = useState<EthConvertToSign | null>(null)
-  const preparedAt = useRef(0)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
   const lost = useLostMove(accountKey, 'convert', busy !== null)
@@ -227,7 +226,6 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setBusy('preparing')
     try {
       setPrepared(await api.ethConvertPrepare(accountKey))
-      preparedAt.current = Date.now()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -244,16 +242,19 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     }
     setError(null)
     setBusy('signing')
-    const before = moveBefore(api, qc, accountKey, 'convert')
     try {
-      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const what = { id: prepared.prepareId, accountKey, kind: 'convert' as const, preparedAt: preparedAt.current, ...(await before()) }
-      const view = await sendKept({ api, qc, what, send: () => api.ethConvert(accountKey, sig) })
+      const view = await approveOnce({
+        api,
+        qc,
+        what: { id: prepared.prepareId, accountKey, kind: 'convert' },
+        sign: (signal) => signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)), signal),
+        send: (sig) => api.ethConvert(accountKey, sig),
+      })
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
     } catch (e) {
-      // It ran out; what is said of it is what is kept.
-      if (e instanceof NotSent) setPrepared(null)
+      // It is spent; what is said of it is what is kept.
+      if (e instanceof SearchOver) setPrepared(null)
       else setError(errorText(e))
     } finally {
       setBusy(null)

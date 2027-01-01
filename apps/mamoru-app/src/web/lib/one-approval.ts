@@ -1,9 +1,9 @@
-import type { EthereumSiblingToSign, EthereumSiblingView, OpView, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
+import type { EthereumSiblingToSign, EthereumSiblingView, OpView, OwnerTxToSign } from '@mamoru/domain'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { historyBefore, lostCopy, lostLine, lostSends, moveBefore, NotSent, sendKept, useLostHere, useSaidHere } from './lost-answer.ts'
+import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostHere, useSaidHere } from './lost-answer.ts'
 import { opLine } from './ops.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
@@ -19,8 +19,7 @@ import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
  * up, the operator has no Ethereum), the approval is Base alone and says nothing about Ethereum.
  */
 export type ApprovalPart = 'base' | 'ethereum'
-/** `at`: when `tx` got here, by this device's clock. */
-export type PreparedPart = { part: ApprovalPart; tx: OwnerTxToSign; at?: number; signed: boolean }
+export type PreparedPart = { part: ApprovalPart; tx: OwnerTxToSign; signed: boolean }
 
 /** Codes for which the Ethereum part is simply not needed now: the approval goes on with Base alone, silently. */
 const NOT_NEEDED = new Set(['SIBLING_NOTHING', 'SIBLING_IN_PROGRESS', 'SIBLING_NOT_OFFERED', 'NOT_FOUND'])
@@ -48,13 +47,14 @@ export function ethereumNote(e: unknown): string | null {
   return code === 'SIBLING_FILE_THERE' ? oneApprovalCopy.ethereumFile : oneApprovalCopy.ethereumLater
 }
 
-/** Sends the Ethereum approval; when its answer is lost, what Ethereum says of it is the answer (otto/mamoru#680). */
-export async function sendSibling(d: { api: ApiClient; qc: QueryClient; accountKey: string; tx: OwnerTxToSign; preparedAt: number; sig: OwnerSignature; before: ReturnType<typeof moveBefore>; onLost?: () => void }): Promise<EthereumSiblingView> {
-  const view = await sendKept({
+/** The Ethereum approval: its passkey prompt, and what Ethereum says of it (otto/mamoru#680). */
+export async function approveSibling(d: { api: ApiClient; qc: QueryClient; accountKey: string; tx: OwnerTxToSign; onLost?: () => void }): Promise<EthereumSiblingView> {
+  const view = await approveOnce({
     api: d.api,
     qc: d.qc,
-    what: { id: d.tx.prepareId, accountKey: d.accountKey, kind: 'sibling', preparedAt: d.preparedAt, ...(await d.before()) },
-    send: () => d.api.ethereumSibling(d.accountKey, d.sig),
+    what: { id: d.tx.prepareId, accountKey: d.accountKey, kind: 'sibling' },
+    sign: (signal) => signOwnerTx(d.tx, askedFor(d.tx, storedCredential(d.accountKey)), signal),
+    send: (sig) => d.api.ethereumSibling(d.accountKey, sig),
     onLost: d.onLost,
   })
   d.qc.setQueryData(queryKeys.ethereumSibling(d.accountKey), view)
@@ -105,21 +105,21 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
 
   const prepare = useCallback(async () => {
     if (!accountKey) return null
-    if (lostSends.checking(accountKey, 'activate')) {
-      setError(lostCopy.checking.activate)
+    const other = lostSends.open(accountKey, 'activate')
+    if (other) {
+      setError(lostLine(other))
       return null
     }
     setError(null)
     setNote(null)
     setLostId(null)
     setFailed(null)
-    lostSends.dropGone(accountKey, 'activate')
+    lostSends.dropOver(accountKey, 'activate')
     setBusy('preparing')
     setParts(null)
     try {
       const [base, eth] = await Promise.all([api.activatePrepare(accountKey), withEthereum ? prepareEthereum() : Promise.resolve(null)])
-      const at = Date.now()
-      const next: PreparedPart[] = [{ part: 'base', tx: base, at, signed: false }, ...(eth ? [{ part: 'ethereum' as const, tx: eth, at, signed: false }] : [])]
+      const next: PreparedPart[] = [{ part: 'base', tx: base, signed: false }, ...(eth ? [{ part: 'ethereum' as const, tx: eth, signed: false }] : [])]
       setParts(next)
       return next
     } catch (e) {
@@ -145,15 +145,13 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
   const approve = useCallback(async () => {
     const cur = nextPart(parts)
     if (!accountKey || !parts || !cur) return
-    // Sent from another tab, and nobody knows yet what came of it.
-    if (lostSends.checking(accountKey, cur.part === 'base' ? 'activate' : 'sibling')) {
-      setError(cur.part === 'base' ? lostCopy.checking.activate : lostCopy.checkingMove)
-      return
-    }
+    // Approved in another tab, or nobody knows yet what came of it.
+    const other = lostSends.open(accountKey, cur.part === 'base' ? 'activate' : 'sibling')
+    if (other) return setError(lostLine(other))
     setError(null)
     setLostId(null)
     setFailed(null)
-    lostSends.dropGone(accountKey, cur.part === 'base' ? 'activate' : 'sibling')
+    lostSends.dropOver(accountKey, cur.part === 'base' ? 'activate' : 'sibling')
     if (Date.parse(cur.tx.expiresAt) < Date.now()) {
       setBusy('preparing')
       try {
@@ -165,7 +163,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
           refresh()
           return
         }
-        setParts(parts.map((p) => (p === cur ? { ...p, tx, at: Date.now() } : p)))
+        setParts(parts.map((p) => (p === cur ? { ...p, tx } : p)))
         setError(oneApprovalCopy.expired)
       } catch (e) {
         setError(errorText(e))
@@ -175,33 +173,20 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
       return
     }
     setBusy('signing')
-    // What was there before this one, to tell it from that if its answer is lost (otto/mamoru#680).
-    const history = cur.part === 'base' ? historyBefore(api, qc, accountKey) : null
-    const sibling = cur.part === 'base' ? null : moveBefore(api, qc, accountKey, 'sibling')
+    const onLost = () => {
+      setLostId(cur.tx.prepareId)
+      setBusy('checking')
+    }
     try {
-      // Only the prompt may open the passkey dialog; the submits below have their own error (never "nothing was signed").
-      let sig: OwnerSignature
-      try {
-        sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(accountKey)))
-      } catch (e) {
-        const problem = promptProblemOf(e)
-        if (!problem) throw e
-        // Base already went through when the Ethereum prompt is the one that stopped: say what is true.
-        const baseDone = cur.part === 'ethereum' && parts.some((p) => p.part === 'base' && p.signed)
-        report(
-          { problem, step: 'sign', retry: () => void approveRef.current?.(), ...(baseDone ? { lead: oneApprovalCopy.ethereumStopped } : {}) },
-          () => latest.current.accountKey === accountKey && latest.current.parts === parts,
-        )
-        return
-      }
-      const preparedAt = cur.at ?? Date.now()
-      const onLost = () => {
-        setLostId(cur.tx.prepareId)
-        setBusy('checking')
-      }
-      if (history) {
-        const what = { id: cur.tx.prepareId, accountKey, kind: 'activate' as const, preparedAt, ...(await history()) }
-        const op = await sendKept({ api, qc, what, send: () => api.activate(accountKey, sig), onLost })
+      if (cur.part === 'base') {
+        const op = await approveOnce({
+          api,
+          qc,
+          what: { id: cur.tx.prepareId, accountKey, kind: 'activate' },
+          sign: (signal) => signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(accountKey)), signal),
+          send: (sig) => api.activate(accountKey, sig),
+          onLost,
+        })
         // It was taken and did not go through: nothing starts, and both parts are approved again.
         if (op.state === 'failed') {
           setParts(null)
@@ -210,8 +195,8 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
           return
         }
         setResult(op)
-      } else if (sibling) {
-        const view = await sendSibling({ api, qc, accountKey, tx: cur.tx, preparedAt, sig, before: sibling, onLost })
+      } else {
+        const view = await approveSibling({ api, qc, accountKey, tx: cur.tx, onLost })
         if (view.state === 'failed') {
           setParts(expire(parts, cur))
           setError(oneApprovalCopy.ethereumFailed)
@@ -224,8 +209,19 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
       if (!nextPart(next)) setFinished(true)
       refresh()
     } catch (e) {
-      // It ran out: the next tap prepares it again. What is said of it is what is kept.
-      if (e instanceof NotSent) setParts(parts.some((p) => p.signed) ? expire(parts, cur) : null)
+      // Only the prompt may open the passkey dialog; the submits have their own error (never "nothing was signed").
+      const problem = promptProblemOf(e)
+      if (problem) {
+        // Base already went through when the Ethereum prompt is the one that stopped: say what is true.
+        const baseDone = cur.part === 'ethereum' && parts.some((p) => p.part === 'base' && p.signed)
+        report(
+          { problem, step: 'sign', retry: () => void approveRef.current?.(), ...(baseDone ? { lead: oneApprovalCopy.ethereumStopped } : {}) },
+          () => latest.current.accountKey === accountKey && latest.current.parts === parts,
+        )
+        return
+      }
+      // It is spent: the next tap prepares it again. What is said of it is what is kept.
+      if (e instanceof SearchOver) setParts(parts.some((p) => p.signed) ? expire(parts, cur) : null)
       else setError(errorText(e))
     } finally {
       setBusy(null)
@@ -241,7 +237,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     setFinished(true)
   }, [])
 
-  return { parts, busy, error: error ?? (failed ? opLine(failed) : lost?.gone ? lostLine(lost) : null), note, result, finished, prepare, approve, skipRest }
+  return { parts, busy, error: error ?? (failed ? opLine(failed) : lost && isOver(lost) ? lostLine(lost) : null), note, result, finished, prepare, approve, skipRest }
 }
 
 export type OneApproval = ReturnType<typeof useOneApproval>

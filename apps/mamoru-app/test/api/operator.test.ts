@@ -194,8 +194,8 @@ describe('operator proxy', () => {
     }
   })
 
-  test('a prepare without an answer, and a send that never left: nothing was sent', async () => {
-    const said = { error: 'Mamoru is not answering. Nothing was sent.', code: 'OPERATOR_UNAVAILABLE' }
+  test('a prepare without an answer, and a send that never left: Mamoru is not answering', async () => {
+    const said = { error: 'Mamoru is not answering. Try again in a minute.', code: 'OPERATOR_UNAVAILABLE' }
     const h = harness(undefined, { env: LIVE, operatorFetch: async () => { throw new TypeError('connect ECONNREFUSED') } })
     const { cookie, owner } = await onboard(h)
     const res = await h.post(`/api/accounts/${owner.accountKey}/transfer/prepare`, {}, { cookie })

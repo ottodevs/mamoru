@@ -1,13 +1,12 @@
-import type { EthereumSiblingToSign, EthereumSiblingView, OwnerSignature } from '@mamoru/domain'
+import type { EthereumSiblingToSign, EthereumSiblingView } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { lostCopy, moveBefore, NotSent, useLostMove } from '../lib/lost-answer.ts'
-import { nextPart, oneApprovalCopy, sendSibling, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
+import { lostCopy, SearchOver, useLostMove } from '../lib/lost-answer.ts'
+import { approveSibling, nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
-import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from './sign-banner.tsx'
 
@@ -117,7 +116,6 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
-  const preparedAt = useRef(0)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const lost = useLostMove(accountKey, 'sibling', busy !== null)
   const [error, setError] = useState<string | null>(null)
@@ -135,7 +133,6 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     setBusy('preparing')
     try {
       setPrepared(await api.ethereumSiblingPrepare(accountKey))
-      preparedAt.current = Date.now()
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -152,22 +149,14 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     }
     setError(null)
     setBusy('signing')
-    const before = moveBefore(api, qc, accountKey, 'sibling')
     try {
-      // Only the prompt may open the passkey dialog; the submit has its own error and never offers a second signature.
-      let sig: OwnerSignature
-      try {
-        sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      } catch (e) {
-        const problem = promptProblemOf(e)
-        if (!problem) throw e
-        report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
-        return
-      }
-      await sendSibling({ api, qc, accountKey, tx: prepared, preparedAt: preparedAt.current, sig, before })
+      await approveSibling({ api, qc, accountKey, tx: prepared })
       setPrepared(null)
     } catch (e) {
-      if (e instanceof NotSent) setPrepared(null)
+      // Only the prompt may open the passkey dialog; the submit has its own error and never offers a second signature.
+      const problem = promptProblemOf(e)
+      if (problem) report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
+      else if (e instanceof SearchOver) setPrepared(null)
       else setError(errorText(e))
     } finally {
       setBusy(null)

@@ -47,6 +47,9 @@ const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 
 type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge' | 'strategyChoose' | 'strategyMovePrepare' | 'strategyMove'>
 
+/** As the operator makes them: the time first, so a later one is greater. */
+export const fixtureApprovalId = (n: number): string => Date.now().toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
+
 export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
   const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
     const c = choiceOf(s)
@@ -151,7 +154,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
           'Whatever it takes out, buys or sells stays in your Safe, never with anyone else',
         ],
         expiresAt: new Date(Date.now() + 600_000).toISOString(),
-        prepareId: `prep_strategy_${calls.length}`,
+        prepareId: fixtureApprovalId(calls.length),
         policyId: MIX_POLICY,
         strategyMove: { policyId: MIX_POLICY, ...(start === 'paused' ? { pauseEnds: true } : {}) } as StrategyMoveInput,
       }

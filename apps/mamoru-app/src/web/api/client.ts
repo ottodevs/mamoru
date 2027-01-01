@@ -7,6 +7,7 @@ import type { BackupProof } from '@mamoru/account/backup-owner'
 import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone, SentWithBase } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import type { RecoveryClient } from '../lib/recovery-flow.ts'
+import { isMoveState, isOpView } from '@mamoru/domain'
 import type {
   ApiError,
   ApyView,
@@ -139,6 +140,8 @@ export type ApiClient = {
   /** otto/mamoru#475, #476: the one-page PDF of the account for UTC days `from`..`to`, as a file to save. */
   report(accountKey: string, q: { from: string; to: string; preset: 'last' | 'start' | 'custom' }): Promise<{ blob: Blob; filename: string }>
   ops(accountKey: string): Promise<{ ops: OpView[] }>
+  /** otto/mamoru#680: what came of an approval, by its id. `readApproval` says whether it is an answer. */
+  approval(accountKey: string, prepareId: string): Promise<unknown>
   activatePrepare(accountKey: string): Promise<OwnerTxToSign>
   activate(accountKey: string, sig: OwnerSignature): Promise<OpView>
   withdrawAssets(accountKey: string): Promise<{ assets: { asset: WithdrawAsset; available: boolean; reason?: string }[] }>
@@ -236,11 +239,11 @@ export class ApiRequestError extends Error {
 /** The Worker answers within 90 s, or twice that where it asks two things. A connection that hangs longer than this is cut: what waits for it ends. */
 const REQUEST_LIMIT_MS = 3 * 60_000
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, limitMs = REQUEST_LIMIT_MS): Promise<T> {
   noteApproval(path, typeof init?.body === 'string' ? init.body : undefined)
   const res = await fetch(path, {
     ...init,
-    signal: AbortSignal.timeout(REQUEST_LIMIT_MS),
+    signal: AbortSignal.timeout(limitMs),
     credentials: 'same-origin',
     headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}), ...passkeyHint(path) },
   })
@@ -298,21 +301,27 @@ const refused = (e: unknown): boolean => e instanceof ApiRequestError && ((e.sta
 
 /**
  * otto/mamoru#680: a signed action, sent once. A cut connection, half an answer, a proxy's page or a failure along the way do not say
- * what came of it: it may be on its way, and the flow that sent it looks for it (lib/lost-answer.ts).
+ * what came of it: it may be on its way, and the flow that sent it looks for it (lib/lost-answer.ts). Nor does a 200 with something else in it.
  */
-async function send<T>(path: string, body: unknown): Promise<T> {
+async function send<T>(path: string, body: unknown, is: (v: unknown, prepareId: unknown) => boolean): Promise<T> {
   // The browser may be wrong about being offline, so a small read decides, before anything signed leaves: any answer to it will do.
   if (typeof navigator !== 'undefined' && navigator.onLine === false)
     await request('/api/config').catch((e: unknown) => {
-      if (!(e instanceof ApiRequestError || e instanceof SyntaxError)) throw new ApiRequestError(0, { error: 'You are offline. Nothing was sent.', code: 'OFFLINE' })
+      if (!(e instanceof ApiRequestError || e instanceof SyntaxError)) throw new ApiRequestError(0, { error: 'You are offline. Try again when you are back.', code: 'OFFLINE' })
     })
   try {
-    return await post<T>(path, body)
+    const answer = await post<T>(path, body)
+    if (is(answer, (body as { prepareId?: unknown }).prepareId)) return answer
   } catch (e) {
     if (refused(e)) throw e
-    throw new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })
   }
+  throw new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })
 }
+/** The operation of this approval. An operator from before they had names says none. */
+const sendOp = (path: string, body: unknown) => send<OpView>(path, body, (v, prepareId) => isOpView(v) && (v.prepareId === undefined || v.prepareId === prepareId))
+/** The move that was approved, as its own status has it. */
+const sendMove = <T extends BridgeOutView | EthereumSiblingView>(path: string, body: unknown, of: (v: T) => { state: string } | null | undefined) =>
+  send<T>(path, body, (v) => !!v && isMoveState(of(v as T)?.state))
 
 /**
  * otto/mamoru#155 (security review on 1c54819): the client boundary, where a prepare response's `divergence` is
@@ -380,32 +389,34 @@ export const httpClient: ApiClient = {
   // otto/mamoru#340: with the deposit rows (the operator leaves them out for apps that do not ask).
   ops: (k) => request<{ ops: OpView[] }>(acct(k, 'ops?deposits=1')),
   activatePrepare: (k) => post<OwnerTxToSign>(acct(k, 'activate/prepare')),
-  activate: (k, sig) => send<OpView>(acct(k, 'activate'), sig),
+  activate: (k, sig) => sendOp(acct(k, 'activate'), sig),
+  // otto/mamoru#680: the Worker asks the operator for 15 s at most (ASK_TIMEOUT_MS).
+  approval: (k, prepareId) => request<unknown>(acct(k, 'approval'), { method: 'POST', body: JSON.stringify({ prepareId }) }, 20_000),
   withdrawAssets: (k) => request<{ assets: { asset: WithdrawAsset; available: boolean; reason?: string }[] }>(acct(k, 'withdraw-assets')),
   transferPrepare: (k, body) => transferPrepareValidated(acct(k, 'transfer/prepare'), body),
-  transfer: (k, sig) => send<OpView>(acct(k, 'transfer'), sig),
+  transfer: (k, sig) => sendOp(acct(k, 'transfer'), sig),
   stopPrepare: (k) => post<OwnerTxToSign>(acct(k, 'stop/prepare')),
-  stop: (k, sig) => send<OpView>(acct(k, 'stop'), sig),
+  stop: (k, sig) => sendOp(acct(k, 'stop'), sig),
   renewPrepare: (k) => post<OwnerTxToSign>(acct(k, 'renew/prepare')),
   strategy: (k) => request<StrategyView>(acct(k, 'strategy')),
   strategyKeep: (k) => post<StrategyView>(acct(k, 'strategy/keep')),
   strategyChallenge: (k, choice) => post<StrategyChallenge>(acct(k, 'strategy/challenge'), choice),
   strategyChoose: (k, body) => post<StrategyView>(acct(k, 'strategy'), body),
   strategyMovePrepare: (k, body) => post<OwnerTxToSign>(acct(k, 'strategy-move/prepare'), body),
-  strategyMove: (k, body) => send<OpView>(acct(k, 'strategy-move'), body),
-  renew: (k, sig) => send<OpView>(acct(k, 'renew'), sig),
+  strategyMove: (k, body) => sendOp(acct(k, 'strategy-move'), body),
+  renew: (k, sig) => sendOp(acct(k, 'renew'), sig),
   returnHomePrepare: (k, home) => post<OwnerTxToSign>(acct(k, 'return-home/prepare'), { home }),
-  returnHome: (k, sig) => send<OpView>(acct(k, 'return-home'), sig),
+  returnHome: (k, sig) => sendOp(acct(k, 'return-home'), sig),
   monadSellPrepare: (k) => post<OwnerTxToSign>(acct(k, 'monad-sell/prepare')),
-  monadSell: (k, sig) => send<OpView>(acct(k, 'monad-sell'), sig),
+  monadSell: (k, sig) => sendOp(acct(k, 'monad-sell'), sig),
   bridgeOutPrepare: (k) => post<BridgeOutToSign>(acct(k, 'bridge-out/prepare')),
-  bridgeOut: (k, sig) => send<BridgeOutView>(acct(k, 'bridge-out'), sig),
+  bridgeOut: (k, sig) => sendMove<BridgeOutView>(acct(k, 'bridge-out'), sig, (v) => v.route),
   bridgeOutStatus: (k) => request<BridgeOutView>(acct(k, 'bridge-out')),
   ethConvertPrepare: (k) => post<EthConvertToSign>(acct(k, 'eth-convert/prepare')),
-  ethConvert: (k, sig) => send<BridgeOutView>(acct(k, 'eth-convert'), sig),
+  ethConvert: (k, sig) => sendMove<BridgeOutView>(acct(k, 'eth-convert'), sig, (v) => v.convert),
   ethereumSiblingStatus: (k) => request<EthereumSiblingView>(acct(k, 'ethereum-sibling')),
   ethereumSiblingPrepare: (k) => post<EthereumSiblingToSign>(acct(k, 'ethereum-sibling/prepare')),
-  ethereumSibling: (k, sig) => send<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig),
+  ethereumSibling: (k, sig) => sendMove<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig, (v) => v),
   guardianStatus: async (k) => withBuiltTeam(await request<GuardianStatusJson>(acct(k, 'guardian'))),
   backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
   backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),

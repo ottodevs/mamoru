@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { historyBefore, lostCopy, lostLine, lostSends, NotSent, sendKept, useLostHere, useSaidHere } from './lost-answer.ts'
+import { approveOnce, isOver, lostLine, lostSends, SearchOver, useLostHere, useSaidHere } from './lost-answer.ts'
 import { opLine } from './ops.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
@@ -36,8 +36,7 @@ export function errorText(e: unknown): string {
 }
 
 export type OwnerKind = 'activate' | 'transfer' | 'stop' | 'renew'
-/** `at`: when it got here, by this device's clock. */
-type Prepared = { tx: OwnerTxToSign; at: number; reduce?: TransferPlan['reduce']; receive?: TransferPlan['receive']; divergence?: TransferPlan['divergence']; held?: TransferPlan['held'] }
+type Prepared = { tx: OwnerTxToSign; reduce?: TransferPlan['reduce']; receive?: TransferPlan['receive']; divergence?: TransferPlan['divergence']; held?: TransferPlan['held'] }
 
 const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
   activate: (api) => api.activate,
@@ -49,7 +48,7 @@ const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
 /** What each one is in the account's history. */
 const SENT_AS = { activate: 'activate', transfer: 'transfer', stop: 'exit', renew: 'renew' } as const satisfies Record<OwnerKind, string>
 
-const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, at: Date.now(), reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence, held: plan.held })
+const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence, held: plan.held })
 
 /**
  * otto/mamoru#155 (security review on 1c54819): the only thing ever allowed out of `accept` and into the submit
@@ -145,11 +144,11 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
   latest.current = { accountKey, prepared }
   useEffect(() => forget, [accountKey, prepared, forget])
 
-  /** otto/mamoru#680: nothing of this kind is approved while nobody knows what came of the last one, sent from here or from another tab. */
+  /** otto/mamoru#680: nothing of this kind is approved while another one is, in any tab, or while nobody knows what came of it. */
   const waits = useCallback((): boolean => {
-    if (!accountKey || !lostSends.checking(accountKey, SENT_AS[kind])) return false
-    setError(lostCopy.checking[SENT_AS[kind]])
-    return true
+    const other = accountKey ? lostSends.open(accountKey, SENT_AS[kind]) : undefined
+    if (other) setError(lostLine(other))
+    return !!other
   }, [accountKey, kind])
 
   const prepare = useCallback(
@@ -162,7 +161,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
       setBusy('preparing')
       setLostId(null)
       setFailed(null)
-      lostSends.dropGone(accountKey, SENT_AS[kind])
+      lostSends.dropOver(accountKey, SENT_AS[kind])
       // otto/mamoru#155: clear whatever was prepared (and so whatever was ticked) before requesting a fresh
       // plan. Normally already null here (the form isn't shown while a Review is up), but this makes it true
       // unconditionally rather than assumed.
@@ -174,8 +173,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
           lastTransferBody.current = body
           p = toPrepared(await api.transferPrepare(accountKey, body))
         } else {
-          p = { at: 0, tx: kind === 'activate' ? await api.activatePrepare(accountKey) : kind === 'renew' ? await api.renewPrepare(accountKey) : await api.stopPrepare(accountKey) }
-          p.at = Date.now()
+          p = { tx: kind === 'activate' ? await api.activatePrepare(accountKey) : kind === 'renew' ? await api.renewPrepare(accountKey) : await api.stopPrepare(accountKey) }
         }
         if (!gate.current.current(id)) return null
         setPrepared(p)
@@ -206,33 +204,15 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
       const shown = () => gate.current.current(id)
       const body = kind === 'transfer' ? lastTransferBody.current : undefined
       try {
-        // What the account had done before this one, to tell it from them if its answer is lost (otto/mamoru#680).
-        const before = historyBefore(api, qc, accountKey)
-        // otto/mamoru#587: only the prompt may open the passkey dialog. The submit below has its own error: a request that
-        // fails after the signature is not "you closed the prompt", and Try again must never sign and send twice.
-        let sig: OwnerSignature
-        try {
-          sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
-        } catch (e) {
-          const problem = promptProblemOf(e)
-          if (!problem) throw e
-          setStopped(true)
-          report(
-            { problem, step: 'sign', retry: () => void approveRef.current?.(accept), ...(opts.lead ? { lead: opts.lead } : {}) },
-            () => latest.current.accountKey === accountKey && latest.current.prepared === prepared,
-          )
-          return null
-        }
-        const id = prepared.tx.prepareId
-        const op = await sendKept({
+        const op = await approveOnce({
           api,
           qc,
-          what: { id, accountKey, kind: SENT_AS[kind], preparedAt: prepared.at, ...(body ? { amountUsdc: body.amountUsdc } : {}), ...(await before()) },
-          send: () => SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept)),
-          to: body?.to,
+          what: { id: prepared.tx.prepareId, accountKey, kind: SENT_AS[kind], ...(body ? { amountUsdc: body.amountUsdc } : {}) },
+          sign: (signal) => signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)), signal),
+          send: (sig) => SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept)),
           onLost: () => {
             if (!shown()) return
-            setLostId(id)
+            setLostId(prepared.tx.prepareId)
             setBusy('checking')
           },
         })
@@ -247,9 +227,20 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         ])
         return op
       } catch (e) {
+        // otto/mamoru#587: only the prompt may open the passkey dialog. A submit that fails after the signature is not "you closed the
+        // prompt", and Try again must never sign and send twice.
+        const problem = promptProblemOf(e)
+        if (problem) {
+          if (shown()) setStopped(true)
+          report(
+            { problem, step: 'sign', retry: () => void approveRef.current?.(accept), ...(opts.lead ? { lead: opts.lead } : {}) },
+            () => latest.current.accountKey === accountKey && latest.current.prepared === prepared,
+          )
+          return null
+        }
         // Closed meanwhile: Home says what came of it.
         if (!shown()) return null
-        if (e instanceof NotSent) {
+        if (e instanceof SearchOver) {
           // Said from what is kept of it, for as long as it is so.
           setPrepared(null)
           return null
@@ -281,7 +272,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
   const reset = useCallback(() => {
     gate.current.cancel()
     // Read here: not said again on Home.
-    if (said.current?.gone) lostSends.drop(said.current.id)
+    if (said.current && isOver(said.current)) lostSends.drop(said.current.id)
     setLostId(null)
     setFailed(null)
     setPrepared(null)
@@ -291,7 +282,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
     setBusy(null)
   }, [])
 
-  const why = error ?? (failed ? opLine(failed) : lost?.gone ? lostLine(lost) : null)
+  const why = error ?? (failed ? opLine(failed) : lost && isOver(lost) ? lostLine(lost) : null)
   return { prepared, busy, error: why, stopped: stopped || why !== null, result, prepare, approve, reset }
 }
 

@@ -1,82 +1,138 @@
-import { afterAll, beforeEach, describe, expect, test } from 'bun:test'
-import type { BridgeOutView, OpView } from '@mamoru/domain'
+import { afterAll, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
+import type { ApprovalAnswer, BridgeOutView, OpView } from '@mamoru/domain'
 import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
 import type { LostSend } from '../../src/web/lib/lost-answer.ts'
 
-// otto/mamoru#680: a signed action whose answer was lost. What came of it is found, never guessed.
+// otto/mamoru#680: a signed action whose answer was lost. What came of it is asked by its own id, never guessed.
 type Lib = typeof import('../../src/web/lib/lost-answer.ts')
 /** What the browser keeps: shared by its tabs, and still there when a page is loaded again. */
 const store = new Map<string, string>()
-const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-Object.defineProperty(globalThis, 'localStorage', {
-  configurable: true,
-  value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) },
+const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k), key: (i: number) => [...store.keys()][i] ?? null, get length() { return store.size } }
+/** Its locks: one holder for each name, and a page that is lost leaves its own. */
+const locked = new Map<string, { tab: string }>()
+let tab = 'first'
+const locks = {
+  request: async (name: string, _o: unknown, run: (l: unknown) => unknown) => {
+    const mine = { tab }
+    await Promise.resolve()
+    if (locked.has(name)) return run(null)
+    locked.set(name, mine)
+    await run({ name })
+    if (locked.get(name) === mine) locked.delete(name)
+  },
+  query: async () => ({ held: [...locked.keys()].map((name) => ({ name })) }),
+}
+const lose = (t: string) => [...locked].forEach(([k, l]) => l.tab === t && locked.delete(k))
+const was = [Object.getOwnPropertyDescriptor(globalThis, 'localStorage'), Object.getOwnPropertyDescriptor(navigator, 'locks')] as const
+const has = (v: unknown, l: unknown) => {
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: v })
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: l })
+}
+afterAll(() => {
+  if (was[0]) Object.defineProperty(globalThis, 'localStorage', was[0])
+  else delete (globalThis as { localStorage?: unknown }).localStorage
+  if (was[1]) Object.defineProperty(navigator, 'locks', was[1])
+  else delete (navigator as { locks?: unknown }).locks
 })
-afterAll(() => (before ? Object.defineProperty(globalThis, 'localStorage', before) : delete (globalThis as { localStorage?: unknown }).localStorage))
 let pages = 0
 /** Another page of the same browser: the module as it starts. */
 const page = async (): Promise<Lib> => (await import(`../../src/web/lib/lost-answer.ts?page=${++pages}`)) as Lib
 
 const MIN = 60_000
 const K = 'acct_5a7e'
-const TO = `0x${'5a7e'.repeat(10)}` as const
+const idAt = (n: number) => (1_800_000_000_000 + n).toString(16).padStart(12, '0') + '5a7e'.repeat(8)
+const ID = idAt(1)
 const lost = () => new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })
-const no = (status: number, code: string) => new ApiRequestError(status, { error: 'no', code })
-const op = (opId: string, kind: OpView['kind'] = 'transfer', more: Partial<OpView> = {}): OpView => ({ opId, kind, state: 'submitted', updatedAt: new Date().toISOString(), ...more })
+const no = (status: number, code?: string) => new ApiRequestError(status, code ? { error: `said ${code}`, code } : null)
+const op = (opId: string, kind: OpView['kind'] = 'transfer', more: Partial<OpView> = {}): OpView => ({ opId, kind, state: 'submitted', updatedAt: new Date().toISOString(), prepareId: ID, ...more })
+const sent = (o: OpView = op('own-3-transfer')): ApprovalAnswer => ({ state: 'sent', prepareId: o.prepareId!, op: o })
+const NEVER: ApprovalAnswer = { state: 'never' }
+const HAND: ApprovalAnswer = { state: 'in-hand' }
 
-/** A clock that only moves when the search waits. It starts at the real time, as what is kept has an age. */
+const turn = () => new Promise((r) => setTimeout(r, 0))
+/** A clock that only moves when something waits. It starts at the real time, as what is kept has an age. */
 const clock = () => {
   let at = Date.now()
-  return { now: () => at, wait: async (ms: number) => void (at += ms), to: (t: number) => void (at = t) }
+  return { now: () => at, wait: async (ms: number): Promise<void> => void (await turn(), (at += ms)), to: (t: number): void => void (at = t) }
 }
 type Clock = ReturnType<typeof clock>
-/** An account whose history answers `says`, and when it was asked. */
-function account(c: Clock, says: (read: number) => OpView[] | Error | Promise<OpView[]>) {
-  const reads: number[] = []
+/** An account whose approvals are answered by `says`, when each was asked about, and what else was read. */
+function account(c: Clock, says: (asked: number) => unknown, ops: OpView[] = []) {
+  const asked: number[] = []
+  const ids: string[] = []
+  let reads = 0
   const api = {
-    ops: async () => {
-      reads.push(c.now())
-      const v = await says(reads.length)
+    approval: async (_k: string, id: string) => {
+      asked.push(c.now())
+      ids.push(id)
+      const v = await says(asked.length)
       if (v instanceof Error) throw v
-      return { ops: v }
+      return v
     },
+    ops: async () => (reads++, { ops }),
   } as unknown as ApiClient
-  return { api, reads, qc: new QueryClient() }
+  return { api, asked, ids, reads: () => reads, qc: new QueryClient() }
 }
-const what = (c: Clock, more: Partial<LostSend> = {}) => ({ id: 'p_mine', accountKey: K, kind: 'transfer' as const, amountUsdc: '50000000', preparedAt: c.now(), after: 0, ...more })
+type Over = Partial<Parameters<Lib['approveOnce']>[0]> & { more?: Partial<LostSend>; c: Clock; a: ReturnType<typeof account> }
+/** An approval of 50.00 USDC out, whose answer never comes unless `send` says otherwise. */
+const approve = (L: Lib, { c, a, more, ...over }: Over): Promise<unknown> =>
+  L.approveOnce<unknown, unknown>({ api: a.api, qc: a.qc, what: { id: ID, accountKey: K, kind: 'transfer', amountUsdc: '50000000', ...more }, sign: async () => 'signed', send: () => Promise.reject(lost()), clock: c, ...over })
+const caught = (p: Promise<unknown>) => p.then((v) => ({ answered: v }) as never, (e: unknown) => e as Error)
 const until = async (done: () => boolean) => {
-  for (let i = 0; i < 5_000 && !done(); i++) await new Promise((r) => setTimeout(r, 0))
+  for (let i = 0; i < 5_000 && !done(); i++) await turn()
   expect(done()).toBe(true)
 }
+const kept = () => [...store.values()].map((v) => JSON.parse(v) as LostSend)
+const waits = (asked: number[]) => asked.slice(1).map((t, i) => (t - asked[i]!) / 1_000)
 
 let L: Lib
 beforeEach(async () => {
   store.clear()
+  locked.clear()
+  tab = 'first'
+  has(storage, locks)
   L = await page()
 })
 
 describe('an approval is sent once', () => {
-  test('an answer is the answer, and a refusal is a refusal: nothing is looked for or kept', async () => {
+  test('the passkey is asked for at once, inside the tap, with the approval already written down', () => {
     const c = clock()
-    const a = account(c, () => [])
-    expect(await L.sendKept({ ...a, what: what(c), send: async () => 'op', clock: c })).toBe('op')
-    const e = no(409, 'INSUFFICIENT_FUNDS')
-    await expect(L.sendKept({ ...a, what: what(c), send: () => Promise.reject(e), clock: c })).rejects.toBe(e)
-    expect([a.reads.length, store.size]).toEqual([0, 0])
+    let seen: unknown
+    void approve(L, { c, a: account(c, () => HAND), sign: () => ((seen = kept()), new Promise(() => undefined)) })
+    // Nothing was waited for.
+    expect(seen).toEqual([{ id: ID, accountKey: K, kind: 'transfer', amountUsdc: '50000000', at: c.now(), state: 'asked' }])
   })
 
-  test('its answer is lost: said once, looked for, and what is found is the answer', async () => {
+  test('an answer is the answer, and a refusal is a refusal: nobody is asked, and nothing is kept', async () => {
     const c = clock()
-    const mine = op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })
-    const a = account(c, (n) => (n === 2 ? new Error('not read') : n < 4 ? [] : [mine]))
-    let sent = 0
-    let said = 0
-    expect(await L.sendKept<unknown>({ ...a, what: what(c), send: () => (sent++, Promise.reject(lost())), onLost: () => void said++, clock: c })).toEqual(mine)
-    expect([sent, said, a.reads.length, store.size]).toEqual([1, 1, 4, 0])
-    // What was read is what the app has, without a second reading and without waiting for the balance.
-    expect(a.qc.getQueryData<unknown>(queryKeys.ops(K))).toEqual({ ops: [mine] })
+    const a = account(c, () => HAND)
+    const states: unknown[] = []
+    expect(await approve(L, { c, a, sign: async () => (c.to(c.now() + 9_000), 'mine'), send: async (x) => (states.push(x, kept()[0]!.state, kept()[0]!.at === c.now(), locked.size), 'op') })).toBe('op')
+    expect(states).toEqual(['mine', 'sent', true, 1])
+    const e = no(409, 'INSUFFICIENT_FUNDS')
+    expect(await caught(approve(L, { c, a, send: () => Promise.reject(e) }))).toBe(e)
+    await turn()
+    expect([a.asked.length, store.size, locked.size]).toEqual([0, 0, 0])
+  })
+
+  test('the prompt is closed, by the owner or by the screen that asked: nothing is sent, and nothing is kept', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    let out = 0
+    const send = async () => out++
+    const closed = new DOMException('closed', 'NotAllowedError')
+    expect(await caught(approve(L, { c, a, send, sign: () => Promise.reject(closed) }))).toBe(closed)
+    // Closed under it, whether the passkey answered or not.
+    for (const answers of [true, false]) {
+      const screen = new AbortController()
+      const sign = (s: AbortSignal) => new Promise<string>((yes, gone) => (s.addEventListener('abort', () => (answers ? yes('late') : gone(s.reason)))))
+      const e = caught(approve(L, { c, a, send, sign, signal: screen.signal }))
+      screen.abort()
+      expect((await e).name).toBe('AbortError')
+    }
+    expect([out, store.size]).toEqual([0, 0])
   })
 
   test('only an unknown send is a lost answer', () => {
@@ -85,370 +141,412 @@ describe('an approval is sent once', () => {
   })
 })
 
-describe('which operation it became', () => {
-  const at = Date.now()
-  const mine = { id: 'p_mine', kind: 'transfer' as const, amountUsdc: '50000000', after: 2, at }
-
-  test('the one that names this approval, and no other that looks like it', () => {
-    // The same withdrawal, approved on another device a moment before.
-    const other = op('own-3-transfer', 'transfer', { prepareId: 'p_other', amountUsdc: '50000000' })
-    expect(L.landed([other], mine)).toBeNull()
-    expect(L.landed([other, op('own-4-transfer', 'transfer', { prepareId: 'p_mine', amountUsdc: '50000000' })], mine)?.opId).toBe('own-4-transfer')
-  })
-
-  test('an operator that does not name them yet: kind, amount and address, among those after the last one', () => {
-    const is = (o: OpView, l: object = {}, to?: string) => L.landed([o], { ...mine, ...l }, to)?.opId ?? null
-    expect(is(op('own-2-transfer', 'transfer', { amountUsdc: '50000000' }))).toBeNull()
-    expect(is(op('own-3-transfer', 'transfer', { amountUsdc: '50000000' }))).toBe('own-3-transfer')
-    expect(is(op('own-3-transfer', 'transfer', { amountUsdc: '20000000' }))).toBeNull()
-    // Everything: the fee comes out of it.
-    expect(is(op('own-3-transfer', 'transfer', { amountUsdc: '49120000', feeUsdc: '880000' }))).toBe('own-3-transfer')
-    expect(is(op('own-3-transfer', 'transfer', { amountUsdc: '50000000', to: `0x${'5a7f'.repeat(10)}` }), {}, TO)).toBeNull()
-    expect(is(op('own-3-transfer', 'transfer', { amountUsdc: '50000000', to: TO }), {}, TO.toUpperCase())).toBe('own-3-transfer')
-    expect(is(op('own-3-exit', 'exit'))).toBeNull()
-    // A change of strategy is a renewal that says so.
-    expect(is(op('own-3-renew', 'renew', { strategyMove: true }), { kind: 'renew', amountUsdc: undefined })).toBeNull()
-    expect(is(op('own-3-renew', 'renew', { strategyMove: true }), { kind: 'strategy', amountUsdc: undefined })).toBe('own-3-renew')
-  })
-
-  test("never one of Mamoru's own, nor a deposit, whatever it says", () => {
-    const sale = { ...mine, kind: 'sale' as const, amountUsdc: undefined }
-    expect(L.landed([op('eng-9-reduce', 'reduce', { prepareId: 'p_mine' }), op('eng-9-2-op-3-reduce', 'reduce'), op('dep-0x1-2', 'deposit')], sale)).toBeNull()
-    expect(L.landed([op('own-4-reduce', 'reduce')], sale)?.opId).toBe('own-4-reduce')
-  })
-
-  test('the history was never read before it was sent: only one from about then', () => {
-    const old = op('own-2-transfer', 'transfer', { updatedAt: new Date(at - 60 * MIN).toISOString() })
-    expect(L.landed([old], { ...mine, after: undefined })).toBeNull()
-    expect(L.landed([old, op('own-3-transfer')], { ...mine, after: undefined })?.opId).toBe('own-3-transfer')
-  })
-})
-
-describe('when it can be said that it was not sent', () => {
-  test('approved 4:50 after it was prepared, and the answer lost after that: not before nobody can be at it any more', async () => {
+describe('its answer is lost', () => {
+  test('it is asked about at once, by its id, and what it became is the answer', async () => {
     const c = clock()
-    const t0 = c.now()
-    const a = account(c, () => [])
-    c.to(t0 + 290_000)
-    const e = await L.sendKept({ ...a, what: what(c, { preparedAt: t0 }), send: async () => (c.to(t0 + 380_000), Promise.reject(lost())), clock: c }).catch((x: unknown) => x)
-    expect(e).toBeInstanceOf(L.NotSent)
-    const said = t0 + 380_000 + 150_000
-    // The approval ran out at 6:00, before its answer was lost: the readings until 2:30 after that say nothing.
-    expect(a.reads.filter((r) => r <= said).length).toBeGreaterThan(30)
-    expect(L.lostSends.get(K)[0]).toMatchObject({ gone: 'unsent' })
-    expect(L.lostSends.get(K)[0]!.goneAt!).toBeGreaterThan(said)
+    const mine = op('own-3-transfer')
+    const old = op('own-2-transfer', 'transfer', { prepareId: idAt(0) })
+    const a = account(c, () => sent(mine), [old])
+    let out = 0
+    let said = 0
+    const t = c.now()
+    expect(await approve(L, { c, a, send: () => (out++, Promise.reject(lost())), onLost: () => void (said++, expect(L.lostSends.get(K)).toMatchObject([{ state: 'lost' }])) })).toEqual(mine)
+    expect([out, said, a.asked, a.ids, store.size]).toEqual([1, 1, [t], [ID], 0])
+    // The app has it in its history before the line goes, beside what was there.
+    expect(a.qc.getQueryData<unknown>(queryKeys.ops(K))).toEqual({ ops: [old, mine] })
   })
 
-  test('lost at once: not before the approval has run out', async () => {
+  test('the operation that the page had is replaced, and its history is not read for it', async () => {
     const c = clock()
-    const t0 = c.now()
-    const a = account(c, () => [])
-    await L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c }).catch(() => undefined)
-    expect(L.lostSends.get(K)[0]!.goneAt! - t0).toBeGreaterThan(6 * MIN)
+    const a = account(c, () => sent(op('own-3-transfer', 'transfer', { state: 'failed', code: 'OWNER_TX_REVERTS' })))
+    a.qc.setQueryData(queryKeys.ops(K), { ops: [op('own-3-transfer')] })
+    expect(await approve(L, { c, a })).toMatchObject({ state: 'failed' })
+    expect([a.reads(), a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.map((o) => o.state)]).toEqual([0, ['failed']])
   })
 
-  test('it comes after all: the line that said it was not sent goes', async () => {
+  test('the history cannot be read yet: it is looked for until it is there', async () => {
     const c = clock()
-    const t0 = c.now()
-    const a = account(c, () => (c.now() > t0 + 9 * MIN ? [op('own-3-transfer', 'transfer', { prepareId: 'p_mine', state: 'confirmed' })] : []))
-    const said: string[] = []
-    const stop = L.lostSends.subscribe(() => void said.push(L.lostSends.get(K).map((l) => l.gone ?? 'checking').join() || 'nothing'))
-    await expect(L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })).rejects.toBeInstanceOf(L.NotSent)
-    await until(() => L.lostSends.get(K).length === 0)
-    stop()
-    expect(said).toEqual(['nothing', 'checking', 'unsent', 'nothing'])
+    const a = account(c, () => sent())
+    let down = true
+    ;(a.api as { ops: unknown }).ops = async () => (down ? ((down = false), Promise.reject(new TypeError('down'))) : { ops: [] })
+    await approve(L, { c, a })
+    expect([a.asked.length, a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.length]).toEqual([2, 1])
   })
 
-  test('an account that cannot be read says nothing, however long it takes', async () => {
+  test('it is being worked on: it goes on for as long as that is said', async () => {
     const c = clock()
-    const mine = op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })
-    const a = account(c, (n) => (n < 400 ? new Error('down') : [mine]))
-    expect(await L.sendKept<unknown>({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })).toEqual(mine)
+    const a = account(c, (n) => (n < 200 ? HAND : sent()))
+    const t = c.now()
+    expect(await approve(L, { c, a })).toMatchObject({ opId: 'own-3-transfer' })
+    expect(waits(a.asked).slice(0, 5)).toEqual([1, 2, 4, 4, 4])
+    expect(c.now() - t).toBeGreaterThan(10 * MIN)
   })
 
-  test('a history older than the one it was sent after says nothing either', async () => {
+  test('it was never sent: said at once, as it is the operator who knows it', async () => {
     const c = clock()
-    // It was the owner's second one that was there before.
-    for (const [last, gone] of [['own-1-transfer', 'unseen'], ['own-2-transfer', 'unsent']] as const) {
-      const P = await page()
-      const a = account(c, () => [op(last, 'transfer', { prepareId: 'p_other' })])
-      await P.sendKept({ ...a, what: what(c, { after: 2 }), send: () => Promise.reject(lost()), clock: c }).catch(() => undefined)
-      expect(P.lostSends.get(K)[0]).toMatchObject({ gone })
-    }
+    const a = account(c, () => NEVER)
+    const t = c.now()
+    const e = await caught(approve(L, { c, a }))
+    expect([e instanceof L.SearchOver, e.message, c.now() - t]).toEqual([true, 'Your withdrawal of 50.00 USDC was not sent.', 0])
+    expect(L.lostSends.get(K)).toMatchObject([{ state: 'never', overAt: t }])
+    expect(L.lostSends.open(K, 'transfer')).toBeUndefined()
   })
 
-  test('a history that cannot be understood says nothing, and the search goes on', async () => {
+  test('nobody answers: nothing is said, however long it takes', async () => {
+    const aways = [no(503, 'OPERATOR_UNAVAILABLE'), no(502), no(429, 'APPROVAL_RATE_LIMIT'), new TypeError('Failed to fetch'), new DOMException('The operation timed out.', 'TimeoutError')]
     const c = clock()
-    const mine = op('own-4-transfer', 'transfer', { prepareId: 'p_mine' })
-    const a = account(c, (n) => (n < 4 ? [op('own-3-transfer', 'transfer', { amountUsdc: 'x' })] : [mine]))
-    expect(await L.sendKept<unknown>({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })).toEqual(mine)
-    expect(a.reads.length).toBe(4)
+    const a = account(c, (n) => (n < 200 ? aways[n % 5] : sent()))
+    const t = c.now()
+    expect(await approve(L, { c, a })).toMatchObject({ opId: 'own-3-transfer' })
+    expect(waits(a.asked).slice(0, 7)).toEqual([1, 2, 4, 8, 16, 30, 30])
+    expect(c.now() - t).toBeGreaterThan(90 * MIN)
   })
 
-  test('one that can never be understood, or is always refused, ends as not found', async () => {
-    for (const says of [() => [op('own-3-transfer', 'transfer', { amountUsdc: 'x' })], () => no(404, 'NOT_FOUND')]) {
-      const P = await page()
+  const CANNOT: [string, unknown][] = [
+    ['an operator from before the question', no(502, 'APPROVAL_NOT_CHECKED')],
+    ['an app that is newer than the Worker', no(404)],
+    ['"never" with something else', { ...NEVER, code: 'X' }],
+    ['a 200 with something else', { ok: true }],
+    ['nothing', null],
+    ['half an answer', new SyntaxError('Unexpected end of JSON input')],
+    ['what became of another approval', sent(op('own-3-transfer', 'transfer', { prepareId: idAt(9) }))],
+  ]
+  for (const [what, says] of CANNOT)
+    test(`${what}: it could not be checked, and nobody says that it was not sent`, async () => {
       const c = clock()
-      await P.sendKept({ ...account(c, says), what: what(c), send: () => Promise.reject(lost()), clock: c }).catch(() => undefined)
-      expect(P.lostSends.get(K)[0]).toMatchObject({ gone: 'unseen' })
-      P.lostSends.drop('p_mine')
+      const a = account(c, () => says)
+      const t = c.now()
+      const e = await caught(approve(L, { c, a }))
+      expect(e.message).toBe('Mamoru could not check your withdrawal. Look at History before you approve it again.')
+      expect(L.lostSends.get(K)).toMatchObject([{ state: 'unchecked' }])
+      // Not before whoever sent it stopped waiting: the history had the time to show it.
+      expect(a.asked.at(-1)! - t).toBeGreaterThanOrEqual(3 * MIN)
+      expect(a.asked.at(-2)! - t).toBeLessThan(3 * MIN)
+    })
+
+  test('a move from Ethereum: what its notice shows is read again before the line goes', async () => {
+    const c = clock()
+    const view = { enabled: true, route: { state: 'deposited' } } as BridgeOutView
+    const a = account(c, () => ({ state: 'sent', prepareId: ID, move: { kind: 'bridge-out', state: 'deposited' } }))
+    let reads = 0
+    ;(a.api as { bridgeOutStatus: unknown }).bridgeOutStatus = async () => (++reads === 1 ? Promise.reject(new TypeError('down')) : (expect(L.lostSends.checking(K, 'bridge')).toBe(true), view))
+    expect(await approve(L, { c, a, more: { kind: 'bridge', amountUsdc: undefined } })).toEqual(view)
+    expect([reads, a.asked.length, a.qc.getQueryData<unknown>(queryKeys.bridgeOut(K)), store.size]).toEqual([2, 2, view, 0])
+  })
+
+  test('someone wants to know now: it is asked now', async () => {
+    const c = { ...clock(), wait: () => new Promise<void>(() => undefined) }
+    const a = account(c, (n) => (n < 2 ? HAND : sent()))
+    const answer = approve(L, { c, a })
+    await until(() => a.asked.length === 1)
+    await turn()
+    L.askNow()
+    expect(await answer).toMatchObject({ opId: 'own-3-transfer' })
+  })
+})
+
+describe('another tab', () => {
+  test('is at the same thing: no prompt opens, and it says where', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    let close: (e: unknown) => void = () => undefined
+    const first = caught(approve(L, { c, a, sign: () => new Promise((_, r) => (close = r)) }))
+    const second = await page()
+    tab = 'second'
+    let prompts = 0
+    const again = () => caught(approve(second, { c, a, more: { id: idAt(2) }, sign: async () => prompts++ }))
+    expect((await again()).message).toBe('Finish it in the other tab.')
+    // It asks for nothing that left, so nothing waits for it but the same thing.
+    expect([second.lostSends.checking(K, 'transfer'), second.lostSends.open(K, 'renew')]).toEqual([false, undefined])
+    close(new DOMException('closed', 'NotAllowedError'))
+    await first
+    await turn()
+    expect([prompts, await caught(approve(second, { c, a, more: { id: idAt(2) }, sign: async () => prompts++, send: async () => 'op' }))]).toEqual([0, { answered: 'op' }] as never)
+  })
+
+  test('sent it, and nobody knows yet: no prompt opens, and it says what it waits for', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    void approve(L, { c, a, send: () => new Promise(() => undefined) })
+    await turn()
+    const second = await page()
+    expect((await caught(approve(second, { c, a, more: { id: idAt(2) }, sign: () => { throw new Error('asked') } }))).message).toBe('Mamoru is checking your withdrawal.')
+    // Another thing is free, and so is another account.
+    for (const more of [{ kind: 'exit' as const }, { accountKey: 'acct_b' }]) expect(await approve(second, { c, a, more: { id: idAt(3), ...more }, send: async () => 'op' })).toBe('op')
+  })
+
+  test('tapped at the same moment, before either knew: one prompt closes, and nothing is sent from there', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    let out = 0
+    const over = { c, a, send: async () => ++out }
+    // Its prompt is only closed by the tab that cannot have it.
+    const open = (s: AbortSignal) => new Promise<string>((_, gone) => s.addEventListener('abort', () => gone(new DOMException('gone', 'AbortError'))))
+    const second = await page()
+    const first = approve(L, { ...over, sign: () => new Promise((yes) => setTimeout(() => yes('signed'), 20)) })
+    // What the other tab wrote is not here yet.
+    const there = [...store]
+    store.clear()
+    tab = 'second'
+    const other = caught(approve(second, { ...over, sign: open, more: { id: idAt(2) } }))
+    for (const [k, v] of there) store.set(k, v)
+    expect((await other).message).toBe('Finish it in the other tab.')
+    expect(await first).toBe(1)
+    // The same when its passkey answered before the lock did.
+    lose('first')
+    locked.set(`mamoru:send:${K}:transfer`, { tab: 'first' })
+    expect((await caught(approve(second, over))).message).toBe('Finish it in the other tab.')
+    expect([out, store.size]).toEqual([1, 0])
+  })
+
+  test('two approvals written at the same moment: neither goes over the other', async () => {
+    const c = clock()
+    const a = account(c, () => HAND)
+    const second = await page()
+    for (const [P, id, kind] of [[L, idAt(1), 'transfer'], [second, idAt(2), 'renew']] as const) void approve(P, { c, a, more: { id, kind }, send: () => new Promise(() => undefined) })
+    await turn()
+    expect(kept().map((l) => [l.id, l.state])).toEqual([[idAt(1), 'sent'], [idAt(2), 'sent']])
+  })
+
+  test('a browser without locks: what is kept says it', async () => {
+    for (const none of [undefined, { request: () => Promise.reject(new DOMException('no', 'SecurityError')), query: () => Promise.reject(new DOMException('no', 'SecurityError')) }]) {
+      has(storage, none)
+      const c = clock()
+      const P = await page()
+      expect(await approve(P, { c, a: account(c, () => HAND), send: async () => 'op' })).toBe('op')
+      void approve(P, { c, a: account(c, () => HAND), send: () => new Promise(() => undefined) })
+      await turn()
+      const second = await page()
+      expect((await caught(approve(second, { c, a: account(c, () => HAND), more: { id: idAt(2) } }))).message).toBe('Mamoru is checking your withdrawal.')
+      // Nobody can say whether its page is there: after five seconds it is asked about.
+      const b = account(c, () => sent())
+      const t = c.now()
+      second.goOnLooking(b.api, b.qc, [K], c)
+      await until(() => store.size === 0)
+      expect(b.asked[0]! - t).toBeGreaterThanOrEqual(5_000)
     }
-  })
-
-  test('a reading that began before that time and ended after it says nothing', async () => {
-    const c = clock()
-    const t0 = c.now()
-    const a = account(c, (n) => (n === 1 ? (c.to(t0 + 20 * MIN), []) : [op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })]))
-    expect(await L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })).toMatchObject({ opId: 'own-3-transfer' })
-  })
-
-  test('the history was never read before, and it does not name its approvals: nobody says that it was not sent', async () => {
-    const c = clock()
-    const a = account(c, () => [op('own-2-transfer', 'transfer', { updatedAt: new Date(c.now() - 60 * MIN).toISOString() })])
-    const e = (await L.sendKept({ ...a, what: what(c, { after: undefined }), send: () => Promise.reject(lost()), clock: c }).catch((x: unknown) => x)) as Error
-    expect(e.message).toBe('Mamoru could not find your withdrawal. Look at History before you approve it again.')
-    expect(L.lostSends.get(K)[0]).toMatchObject({ gone: 'unseen' })
-  })
-
-  test('the same, with a history that names them: it is known', async () => {
-    const c = clock()
-    const a = account(c, () => [op('own-2-transfer', 'transfer', { prepareId: 'p_old' })])
-    const e = (await L.sendKept({ ...a, what: what(c, { after: undefined }), send: () => Promise.reject(lost()), clock: c }).catch((x: unknown) => x)) as Error
-    expect(e.message).toBe('Your withdrawal was not sent. Your 50.00 USDC are still in your account.')
-  })
-})
-
-test('one that was taken and failed is found as what it is', async () => {
-  const c = clock()
-  const a = account(c, () => [op('own-3-transfer', 'transfer', { prepareId: 'p_mine', state: 'failed', code: 'OWNER_TX_REVERTS' })])
-  expect(await L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })).toMatchObject({ state: 'failed' })
-  expect(store.size).toBe(0)
-})
-
-describe('what was there before', () => {
-  test('the history is read while the passkey is asked for', async () => {
-    const c = clock()
-    const a = account(c, () => [op('own-7-renew', 'renew'), op('eng-12-4-enter', 'enter'), op('own-3-transfer')])
-    const ready = L.historyBefore(a.api, a.qc, K, c)
-    expect(a.reads).toHaveLength(1)
-    expect(await ready()).toEqual({ after: 7 })
-  })
-  test('an account with nothing in it is known too', async () => {
-    const c = clock()
-    expect(await L.historyBefore(account(c, () => []).api, new QueryClient(), K, c)()).toEqual({ after: 0 })
-  })
-  test('one that does not come holds nothing up, and what the page had is used', async () => {
-    const c = clock()
-    const a = account(c, () => new Promise<OpView[]>(() => undefined))
-    expect(await L.historyBefore(a.api, a.qc, K, c)()).toEqual({})
-    a.qc.setQueryData(queryKeys.ops(K), { ops: [op('own-4-exit', 'exit')] })
-    expect(await L.historyBefore(a.api, a.qc, K, c)()).toEqual({ after: 4 })
-  })
-})
-
-describe('the moves from Ethereum', () => {
-  const route = (at: string, more: object = {}) => ({ enabled: true, route: { state: 'filled', amountUsdc: '1', outputUsdc: '1', at, ...more } }) as unknown as BridgeOutView
-  const old = route('2026-12-30T10:00:00.000Z', { l1Tx: '0xold' })
-  const eth = (c: Clock, says: () => BridgeOutView | Error) =>
-    ({
-      bridgeOutStatus: async () => {
-        c.now()
-        const v = says()
-        if (v instanceof Error) throw v
-        return v
-      },
-    }) as unknown as ApiClient
-  const move = (c: Clock, b: object) => ({ id: 'p_mine', accountKey: K, kind: 'bridge' as const, preparedAt: c.now(), ...b })
-
-  test('the status could not be read: the move that the page knew is not taken for this one', async () => {
-    const c = clock()
-    const qc = new QueryClient()
-    qc.setQueryData(queryKeys.bridgeOut(K), old)
-    const was = await L.moveBefore(eth(c, () => new Error('down')), qc, K, 'bridge', c)()
-    expect(was).toEqual({ before: '0xold' })
-    // The old one again, as one more step of it was written down; then this one.
-    const answers = [new Error('down'), old, route(new Date(c.now() + 1_000).toISOString(), { l1Tx: '0xold' }), route(new Date(c.now()).toISOString(), { l1Tx: '0xnew' })]
-    const got = await L.sendKept<BridgeOutView>({ api: eth(c, () => answers.shift()!), qc, what: move(c, was), send: () => Promise.reject(lost()), clock: c })
-    expect(got.route).toMatchObject({ l1Tx: '0xnew' })
-  })
-
-  test('nothing was ever read: only one later than the send counts, and nobody says that it was not sent', async () => {
-    const c = clock()
-    const qc = new QueryClient()
-    expect(await L.moveBefore(eth(c, () => new Error('down')), qc, K, 'bridge', c)()).toEqual({})
-    await expect(L.sendKept({ api: eth(c, () => old), qc, what: move(c, {}), send: () => Promise.reject(lost()), clock: c })).rejects.toThrow('Mamoru could not find it. Look at your account before you approve it again.')
-    const later = route(new Date(c.now() + 5_000).toISOString(), { l1Tx: '0xnew' })
-    expect(await L.sendKept<BridgeOutView>({ api: eth(c, () => later), qc, what: move(c, { id: 'p_2' }), send: () => Promise.reject(lost()), clock: c })).toBe(later)
-  })
-
-  test('there was none, and there is still none', async () => {
-    const c = clock()
-    const none = { enabled: true, route: null } as BridgeOutView
-    await expect(L.sendKept({ api: eth(c, () => none), qc: new QueryClient(), what: move(c, { before: '' }), send: () => Promise.reject(lost()), clock: c })).rejects.toThrow('It was not sent. Nothing moved.')
-  })
-
-  test('the setup on Ethereum: what it was says whether it is this one', () => {
-    const l = { kind: 'sibling' as const, at: 0 }
-    const v = (state: string, l1Tx?: string) => ({ state, offered: false, ...(l1Tx ? { l1Tx } : {}) }) as never
-    expect([L.moved(v('none'), { ...l, before: '' }), L.moved(v('sending'), { ...l, before: '' }), L.moved(v('failed', '0xa'), { ...l, before: 'failed:0xa' }), L.moved(v('failed', '0xb'), { ...l, before: 'failed:0xa' })]).toEqual([false, true, false, true])
-    expect([L.moved(v('failed'), l), L.moved(v('done'), l)]).toEqual([false, true])
   })
 })
 
 describe('the page is lost on the way', () => {
-  /** Sent by a page that never hears of it: its connection, its timers and its memory go with it. */
-  const gone = (c: Clock) => {
-    const a = account(c, () => [])
-    void L.sendKept({ ...a, what: what(c), send: () => new Promise(() => undefined), clock: c })
-  }
-
-  test('loaded again, it knows what it sent: it waits, looks, and ends when the history has it', async () => {
+  test('loaded again, it knows what it sent: it waits, asks, and ends when it is known', async () => {
     const c = clock()
-    gone(c)
+    void approve(L, { c, a: account(c, () => HAND), send: () => new Promise(() => undefined) })
+    await turn()
     const again = await page()
-    expect(again.lostSends.checking(K, 'transfer')).toBe(true)
-    expect(again.lostSends.checking(K, 'renew')).toBe(false)
-    const a = account(c, (n) => (n < 5 ? [] : [op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })]))
-    again.lookForLost(a.api, a.qc, K, c)
-    await until(() => again.lostSends.get(K).length === 0)
-    expect([store.size, a.reads.length]).toEqual([0, 5])
+    expect([again.lostSends.checking(K, 'transfer'), again.lostSends.checking(K, 'renew')]).toEqual([true, false])
+    const a = account(c, (n) => (n < 3 ? HAND : sent()))
+    again.goOnLooking(a.api, a.qc, [K], c)
+    // Its page is still there, and may have its answer any moment.
+    for (let i = 0; i < 20; i++) await turn()
+    expect([a.asked.length, again.lostSends.get(K)[0]!.state]).toEqual([0, 'sent'])
+    lose('first')
+    await until(() => store.size === 0)
+    expect([a.asked.length, a.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.length]).toEqual([3, 1])
   })
 
-  test('loaded again, and it never arrived: said as on the page that sent it', async () => {
+  test('with its prompt open: nothing left, so nobody is asked and nothing is said', async () => {
     const c = clock()
-    gone(c)
+    void approve(L, { c, a: account(c, () => HAND), sign: () => new Promise(() => undefined) })
     const again = await page()
-    const a = account(c, () => [])
-    again.lookForLost(a.api, a.qc, K, c)
-    await until(() => !!again.lostSends.get(K)[0]?.gone)
-    const l = again.lostSends.get(K)[0]!
-    expect(again.lostLine(l)).toBe('Your withdrawal was not sent. Your 50.00 USDC are still in your account.')
-    // A third page has the same.
-    expect((await page()).lostSends.get(K)).toEqual([l])
+    const a = account(c, () => NEVER)
+    again.goOnLooking(a.api, a.qc, [K], c)
+    for (let i = 0; i < 20; i++) await turn()
+    expect(store.size).toBe(1)
+    lose('first')
+    await until(() => store.size === 0)
+    expect(a.asked.length).toBe(0)
   })
 
-  test('two tabs: the second waits too, and what one finds both have', async () => {
+  test('a page that sleeps with its lock: asked about once it cannot be waiting any more', async () => {
     const c = clock()
-    const mine = op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })
-    const a = account(c, (n) => (n < 3 ? [] : [mine]))
-    const sending = L.sendKept<unknown>({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })
-    const second = await page()
-    expect(second.lostSends.checking(K, 'transfer') || store.size === 0).toBe(true)
-    expect(await sending).toEqual(mine)
-    expect(second.lostSends.get(K)).toEqual([])
+    void approve(L, { c, a: account(c, () => HAND), send: () => new Promise(() => undefined) })
+    await turn()
+    const t = c.now()
+    const again = await page()
+    const a = account(c, () => NEVER)
+    again.goOnLooking(a.api, a.qc, [K], c)
+    await until(() => again.lostSends.get(K)[0]?.state === 'never')
+    expect([a.asked.length, a.asked[0]! - t >= 3 * MIN, locked.size]).toEqual([1, true, 1])
+    // A third page has the same, and asks nobody.
+    const third = await page()
+    third.goOnLooking(a.api, a.qc, [K], c)
+    await turn()
+    expect([a.asked.length, third.lostLine(third.lostSends.get(K)[0]!)]).toEqual([1, 'Your withdrawal of 50.00 USDC was not sent.'])
   })
 
-  test('the page that is sending does not call it lost meanwhile, whatever another tab thinks of it', async () => {
-    const c = clock()
-    let answer: (v: unknown) => void = () => undefined
-    const sending = L.sendKept({ ...account(c, () => []), what: what(c), send: () => new Promise((r) => (answer = r)), clock: c })
-    const second = await page()
-    const a = account(c, () => new Promise(() => undefined))
-    c.to(c.now() + 6_000)
-    second.lookForLost(a.api, a.qc, K, c)
-    await until(() => second.lostSends.get(K)[0]?.lostAt !== undefined)
-    // No line says it here, and another of its kind waits all the same: its dialog may be closed by now.
-    expect([L.lostSends.get(K), L.lostSends.checking(K, 'transfer')]).toEqual([[], true])
-    answer('op')
-    await sending
-    expect([second.lostSends.get(K), L.lostSends.checking(K, 'transfer')]).toEqual([[], false])
-  })
-
-  test('where a withdrawal goes is not kept', async () => {
-    const c = clock()
-    void L.sendKept({ ...account(c, () => []), what: what(c), to: TO, send: () => new Promise(() => undefined), clock: c })
-    expect([...store.values()].join()).not.toMatch(/5a7e5a7e/i)
-  })
-
-  test('something else in its place is nothing', async () => {
-    const good = { id: 'p', accountKey: K, kind: 'transfer', at: Date.now(), preparedAt: Date.now() }
-    for (const bad of ['{', '{}', 'null', JSON.stringify([null]), JSON.stringify([{ ...good, kind: 'constructor' }]), JSON.stringify([{ ...good, amountUsdc: 'x' }]), JSON.stringify([{ ...good, at: Date.now() - 8 * 24 * 60 * MIN }])]) {
-      store.set('mamoru:lost-sends', bad)
-      expect([bad, (await page()).lostSends.get(K)]).toEqual([bad, []])
+  test('the one that waited comes back after an hour: what is stored settles it', async () => {
+    for (const state of ['never', 'unchecked'] as const) {
+      const c = clock()
+      let asleep: () => void = () => undefined
+      const a = account(c, () => (a.asked.length === 1 ? HAND : new Error('asked again')))
+      const waiting = caught(approve(L, { c: { ...c, wait: () => new Promise<void>((r) => (asleep = r)) }, a }))
+      await until(() => a.asked.length === 1)
+      await turn()
+      const other = await page()
+      other.goOnLooking(a.api, a.qc, [], c)
+      store.set(`mamoru:lost:${ID}`, JSON.stringify({ ...kept()[0]!, state, overAt: c.now() }))
+      c.to(c.now() + 60 * MIN)
+      asleep()
+      expect([await waiting instanceof L.SearchOver, a.asked.length]).toEqual([true, 1])
+      L.lostSends.drop(ID)
     }
-    store.set('mamoru:lost-sends', JSON.stringify([good]))
+  })
+
+  test('another tab has the answer first: this one still gets what it became, and reads the account again', async () => {
+    const c = clock()
+    const a = account(c, (n) => (n < 3 ? HAND : sent()))
+    const second = await page()
+    const answer = approve(L, { c, a })
+    await turn()
+    const b = account(c, () => HAND)
+    b.qc.setQueryData(queryKeys.ops(K), { ops: [] })
+    second.goOnLooking(b.api, b.qc, [K], c)
+    L.lostSends.drop(ID)
+    expect(await answer).toMatchObject({ opId: 'own-3-transfer' })
+    await until(() => b.qc.getQueryState(queryKeys.ops(K))!.isInvalidated)
+    expect([b.asked.length, store.size]).toEqual([0, 0])
+  })
+
+  test('closed by the owner while this page slept: it is not written back', async () => {
+    const c = clock()
+    const a = account(c, (n) => (n === 1 ? HAND : (store.clear(), NEVER)))
+    expect((await caught(approve(L, { c, a }))).message).toBe('Your withdrawal of 50.00 USDC was not sent.')
+    expect(store.size).toBe(0)
+  })
+
+  test('something else in its place is nothing, and it goes', async () => {
+    const good = { id: 'p', accountKey: K, kind: 'transfer', at: Date.now(), state: 'lost' }
+    const a = account(clock(), () => HAND)
+    for (const bad of ['', '{', '{}', 'null', '[]', JSON.stringify({ ...good, kind: 'constructor' }), JSON.stringify({ ...good, state: 'sending' }), JSON.stringify({ ...good, amountUsdc: 'x' }), JSON.stringify({ ...good, accountKey: 7 }), JSON.stringify({ ...good, id: 'q' }), JSON.stringify({ ...good, overAt: 'x' })]) {
+      store.set('mamoru:lost:p', bad)
+      const P = await page()
+      expect([bad, P.lostSends.get(K)]).toEqual([bad, []])
+      P.goOnLooking(a.api, a.qc, [K])
+      expect([bad, store.size]).toEqual([bad, 0])
+    }
+    store.set('mamoru:lost:p', JSON.stringify(good))
     expect((await page()).lostSends.get(K)).toHaveLength(1)
+  })
+
+  test('it is kept for seven days, also in a page that stays open', () => {
+    store.set('mamoru:lost:p', JSON.stringify({ id: 'p', accountKey: K, kind: 'transfer', at: Date.now(), state: 'lost' }))
+    expect(L.lostSends.checking(K, 'transfer')).toBe(true)
+    const day = 24 * 60 * MIN
+    setSystemTime(Date.now() + 7 * day - MIN)
+    expect(L.lostSends.get(K)).toHaveLength(1)
+    setSystemTime(Date.now() + 2 * MIN)
+    expect([L.lostSends.get(K), L.lostSends.checking(K, 'transfer')]).toEqual([[], false])
+    setSystemTime()
   })
 })
 
 describe('whose it is', () => {
-  test('signed out with a reading on its way: nothing is written back, and nothing more is read', async () => {
+  test('signed out with a question on its way: nothing is written back, and nobody is asked again', async () => {
     const c = clock()
-    let end: (v: OpView[]) => void = () => undefined
-    const a = account(c, () => new Promise<OpView[]>((r) => (end = r)))
-    const sending = L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })
-    await until(() => a.reads.length === 1)
+    let end: (v: unknown) => void = () => undefined
+    const a = account(c, () => new Promise((r) => (end = r)))
+    const waiting = caught(approve(L, { c, a }))
+    await until(() => a.asked.length === 1)
     L.lostSends.forget()
-    end([op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })])
-    await expect(sending).rejects.toMatchObject({ code: 'SEND_UNKNOWN' })
-    await new Promise((r) => setTimeout(r, 5))
-    expect([a.reads.length, a.qc.getQueryData(queryKeys.ops(K))]).toEqual([1, undefined])
+    end(sent())
+    expect(await waiting).toMatchObject({ code: 'SEND_UNKNOWN' })
+    for (let i = 0; i < 5; i++) await turn()
+    expect([a.asked.length, a.qc.getQueryData(queryKeys.ops(K)), locked.size]).toEqual([1, undefined, 0])
     // It may still be on its way: whoever signs in to this account again waits for it. How much it was is not kept.
-    expect(L.lostSends.checking(K, 'transfer')).toBe(true)
-    expect([...store.values()].join()).not.toContain('50000000')
-    const b = account(c, () => [])
+    expect([L.lostSends.checking(K, 'transfer'), kept()[0]!.amountUsdc]).toEqual([true, undefined])
+    const b = account(c, () => NEVER)
     L.goOnLooking(b.api, b.qc, [K], c)
-    await until(() => !!L.lostSends.get(K)[0]?.gone)
-    expect(L.lostLine(L.lostSends.get(K)[0]!)).toBe('Your withdrawal was not sent. Your money is still in your account.')
-    // One that is known not to have arrived holds nothing up, and goes with the next sign-out.
+    await until(() => L.lostSends.get(K)[0]?.state === 'never')
+    expect(L.lostLine(L.lostSends.get(K)[0]!)).toBe('Your withdrawal was not sent.')
+    // One that is over holds nothing up, and goes with the next sign-out.
     L.lostSends.forget()
     expect(store.size).toBe(0)
+  })
+
+  test('signed out while what it became is read: nothing of the account is left in the app', async () => {
+    for (const [kind, says, read] of [['transfer', sent(), 'ops'], ['bridge', { state: 'sent', prepareId: ID, move: { kind: 'bridge-out', state: 'deposited' } }, 'bridgeOutStatus']] as const) {
+      const c = clock()
+      const a = account(c, () => says)
+      let end: ((v: unknown) => void) | undefined
+      ;(a.api as unknown as Record<string, unknown>)[read] = () => new Promise((r) => (end = r))
+      const waiting = caught(approve(L, { c, a, more: { kind } }))
+      await until(() => !!end)
+      L.lostSends.forget()
+      a.qc.clear()
+      end!({ ops: [] })
+      expect(await waiting).toMatchObject({ code: 'SEND_UNKNOWN' })
+      expect([kind, a.qc.getQueryCache().getAll().filter((q) => q.state.data).length, L.lostSends.checking(K, kind)]).toEqual([kind, 0, true])
+      L.lostSends.drop(ID)
+    }
   })
 
   test('signed out before its answer was lost: kept as well, until it is known', async () => {
     const c = clock()
-    let lose: (e: unknown) => void = () => undefined
-    const a = account(c, () => [])
-    const sending = L.sendKept({ ...a, what: what(c), send: () => new Promise((_, r) => (lose = r)), clock: c })
+    let fail: (e: unknown) => void = () => undefined
+    const a = account(c, () => HAND)
+    const send = () => new Promise((_, r) => (fail = r))
+    const waiting = caught(approve(L, { c, a, send }))
+    await turn()
     L.lostSends.forget()
-    lose(lost())
-    await expect(sending).rejects.toMatchObject({ code: 'SEND_UNKNOWN' })
-    expect([a.reads.length, L.lostSends.get(K).map((l) => [l.amountUsdc, l.gone]), L.lostSends.checking(K, 'transfer')]).toEqual([0, [[undefined, undefined]], true])
-    const b = account(c, () => [op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })])
+    fail(lost())
+    expect(await waiting).toMatchObject({ code: 'SEND_UNKNOWN' })
+    expect([a.asked.length, L.lostSends.get(K).map((l) => [l.amountUsdc, l.state])]).toEqual([0, [[undefined, 'lost']]])
+    const b = account(c, () => sent())
     L.goOnLooking(b.api, b.qc, [K], c)
     await until(() => store.size === 0)
     // A refusal is an answer, whoever is signed in.
-    let refuse: (e: unknown) => void = () => undefined
-    const next = L.sendKept({ ...a, what: what(c), send: () => new Promise((_, r) => (refuse = r)), clock: c })
+    const next = caught(approve(L, { c, a, send }))
+    await turn()
     L.lostSends.forget()
-    refuse(no(409, 'INSUFFICIENT_FUNDS'))
-    await expect(next).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' })
+    fail(no(409, 'INSUFFICIENT_FUNDS'))
+    expect(await next).toMatchObject({ code: 'INSUFFICIENT_FUNDS' })
     expect(store.size).toBe(0)
   })
 
-  test('the session ended: the search ends with it, and what is looked for is kept for the next one', async () => {
+  test('signed out with the prompt open: what the passkey answers after it is not sent', async () => {
     const c = clock()
-    const a = account(c, (n) => (n < 3 ? [] : no(401, 'SIGNED_OUT')))
-    await expect(L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c })).rejects.toMatchObject({ code: 'SEND_UNKNOWN' })
-    await new Promise((r) => setTimeout(r, 5))
-    expect([a.reads.length, L.lostSends.checking(K, 'transfer')]).toEqual([3, true])
-    // The same person is back, and the account is read again: it goes on by itself, one search at a time.
-    let end: (v: OpView[]) => void = () => undefined
-    const b = account(c, () => new Promise<OpView[]>((r) => (end = r)))
+    let answer: (v: string) => void = () => undefined
+    let out = 0
+    const waiting = caught(approve(L, { c, a: account(c, () => HAND), sign: () => new Promise((r) => (answer = r)), send: async () => out++ }))
+    await turn()
+    L.lostSends.forget()
+    answer('late')
+    expect((await waiting).name).toBe('AbortError')
+    expect([out, store.size]).toEqual([0, 0])
+  })
+
+  test('the session ended: nobody is asked any more, and the next one goes on, one question at a time', async () => {
+    const c = clock()
+    const a = account(c, (n) => (n < 3 ? HAND : no(401, 'SIGNED_OUT')))
+    expect(await caught(approve(L, { c, a }))).toMatchObject({ code: 'SEND_UNKNOWN' })
+    for (let i = 0; i < 5; i++) await turn()
+    expect([a.asked.length, L.lostSends.checking(K, 'transfer')]).toEqual([3, true])
+    let end: (v: unknown) => void = () => undefined
+    const b = account(c, () => new Promise((r) => (end = r)))
     for (let i = 0; i < 3; i++) L.goOnLooking(b.api, b.qc, [K], c)
-    await until(() => b.reads.length === 1)
-    end([op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })])
+    await until(() => b.asked.length === 1)
+    end(sent())
     await until(() => store.size === 0)
-    expect(b.reads.length).toBe(1)
+    expect(b.asked.length).toBe(1)
   })
 
   test('another account is signed in, and then the first one again: it waits all the same, and the other sees nothing of it', async () => {
+    const c = clock()
     for (const inFlight of [false, true]) {
-      const c = clock()
-      let lose: (e: unknown) => void = () => undefined
-      const a = account(c, () => new Promise<OpView[]>(() => undefined))
-      const sending = L.sendKept({ ...a, what: what(c), send: () => new Promise((_, r) => (lose = r)), clock: c }).catch(() => undefined)
-      if (!inFlight) lose(lost())
-      await new Promise((r) => setTimeout(r, 1))
+      let fail: (e: unknown) => void = () => undefined
+      const waiting = caught(approve(L, { c, a: account(c, () => new Promise(() => undefined)), send: () => new Promise((_, r) => (fail = r)) }))
+      await turn()
+      if (!inFlight) fail(lost())
+      await turn()
       L.lostSends.forget()
-      const other = account(c, () => [])
+      const other = account(c, () => HAND)
       L.goOnLooking(other.api, other.qc, ['acct_b'], c)
-      expect([L.lostSends.get('acct_b'), L.lostSends.checking('acct_b', 'transfer'), other.reads.length]).toEqual([[], false, 0])
-      if (inFlight) lose(lost())
-      await sending
+      expect([L.lostSends.get('acct_b'), L.lostSends.checking('acct_b', 'transfer'), other.asked.length]).toEqual([[], false, 0])
+      if (inFlight) fail(lost()), await waiting
       L.lostSends.forget()
-      const back = account(c, () => [op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })])
       expect([inFlight, L.lostSends.checking(K, 'transfer')]).toEqual([inFlight, true])
+      const back = account(c, () => sent())
       L.goOnLooking(back.api, back.qc, [K], c)
       await until(() => store.size === 0)
     }
@@ -456,72 +554,77 @@ describe('whose it is', () => {
 
   test('two tabs with two accounts take nothing from each other but what is over, and how much it was', async () => {
     const c = clock()
-    for (const accountKey of ['acct_a', 'acct_b']) void L.sendKept({ ...account(c, () => []), what: what(c, { id: accountKey, accountKey }), send: () => new Promise(() => undefined), clock: c })
+    for (const [i, accountKey] of ['acct_a', 'acct_b'].entries()) void approve(L, { c, a: account(c, () => HAND), more: { id: idAt(i), accountKey }, send: () => new Promise(() => undefined) })
+    await turn()
     const [a, b] = [await page(), await page()]
-    a.lostSends.only(['acct_a'])
-    b.lostSends.only(['acct_b'])
-    for (const tab of [a, b]) expect([tab.lostSends.checking('acct_a', 'transfer'), tab.lostSends.checking('acct_b', 'transfer')]).toEqual([true, true])
-    expect([...store.values()].join()).not.toContain('50000000')
-    a.lostSends.only(['acct_a', 'acct_b'])
-    store.set('mamoru:lost-sends', JSON.stringify(a.lostSends.get('acct_a').map((l) => ({ ...l, gone: 'unsent', goneAt: c.now() }))))
-    b.lostSends.only(['acct_b'])
-    expect(store.size).toBe(0)
+    const q = account(c, () => HAND)
+    a.goOnLooking(q.api, q.qc, ['acct_a'], c)
+    b.goOnLooking(q.api, q.qc, ['acct_b'], c)
+    for (const t of [a, b]) expect([t.lostSends.checking('acct_a', 'transfer'), t.lostSends.checking('acct_b', 'transfer')]).toEqual([true, true])
+    expect(kept().map((l) => l.amountUsdc)).toEqual([undefined, undefined])
+    store.set(`mamoru:lost:${idAt(0)}`, JSON.stringify({ ...a.lostSends.get('acct_a')[0]!, state: 'never', overAt: c.now() }))
+    b.goOnLooking(q.api, q.qc, ['acct_b'], c)
+    expect(kept().map((l) => l.accountKey)).toEqual(['acct_b'])
   })
 })
 
-describe('a line that says it was not sent', () => {
-  const ended = async (kind: LostSend['kind']) => {
+describe('a line that says what came of it', () => {
+  const over = async (kind: LostSend['kind'], says: unknown = NEVER) => {
     const c = clock()
-    await L.sendKept({ ...account(c, () => [op('own-2-stop', 'exit')]), what: what(c, { kind, amountUsdc: undefined, after: 2 }), send: () => Promise.reject(lost()), clock: c }).catch(() => undefined)
+    await caught(approve(L, { c, a: account(c, () => says), more: { kind, amountUsdc: undefined } }))
     return L.lostSends.get(K)[0]!
   }
   test('goes when it is closed, and when another of its kind is approved', async () => {
-    const l = await ended('activate')
-    L.lostSends.drop(l.id)
+    L.lostSends.drop((await over('activate')).id)
     expect(L.lostSends.get(K)).toEqual([])
+    await over('activate')
     const c = clock()
-    await ended('activate')
-    await L.sendKept({ ...account(c, () => []), what: what(c, { id: 'p_next', kind: 'activate' }), send: async () => 'op', clock: c })
+    await approve(L, { c, a: account(c, () => HAND), more: { id: idAt(2), kind: 'activate' }, send: async () => 'op' })
     expect(L.lostSends.get(K)).toEqual([])
   })
   test('goes from Home after a day: what it says of the account was so then', async () => {
-    const l = { ...(await ended('exit')), goneAt: 0 }
+    const l = { ...(await over('exit')), overAt: 0 }
     const day = 24 * 60 * MIN
     expect([L.onHome(l, [], day - 1), L.onHome(l, [], day), L.onHome(l, [l.id], 1)]).toEqual([true, false, false])
-    // One that is looked for is said for as long as it is, and only once its answer is known to be lost.
-    expect([L.onHome({ ...l, gone: undefined, goneAt: undefined, lostAt: 0 }, [], 3 * day), L.onHome({ ...l, gone: undefined, lostAt: undefined }, [], 1)]).toEqual([true, false])
+    // One that is checked is said for as long as it is, and only once its answer is known to be lost. A move has its own notice.
+    const at = (state: LostSend['state'], kind: LostSend['kind'] = 'exit') => L.onHome({ ...l, kind, state, overAt: undefined }, [], 3 * day)
+    expect([at('lost'), at('sent'), at('asked'), at('lost', 'bridge')]).toEqual([true, false, false, false])
   })
-  test('goes when another start worked, from here or from another device', async () => {
-    const l = await ended('activate')
-    const at = new Date(l.goneAt! + 1_000).toISOString()
-    expect(L.overtaken([op('own-3-activate', 'activate', { prepareId: 'p_next', updatedAt: at })], l)).toBe(true)
-    for (const o of [op('own-2-activate', 'activate', { updatedAt: at }), op('own-3-activate', 'activate', { updatedAt: at, state: 'failed' }), op('own-3-renew', 'renew', { updatedAt: at })]) expect(L.overtaken([o], l)).toBe(false)
+  test('goes when another one worked after it, from here or from another device, or when it is in the history after all', async () => {
+    const l = await over('activate', no(502, 'APPROVAL_NOT_CHECKED'))
+    const is = (o: OpView) => L.overtaken([o], l)
+    expect([is(op('own-3-activate', 'activate', { prepareId: idAt(2) })), is(op('own-3-activate', 'activate', { state: 'failed' }))]).toEqual([true, true])
+    // One from before it that only now ended, one that failed, one of another kind, one of Mamoru's own, and one that does not say when.
+    for (const o of [op('own-2-activate', 'activate', { prepareId: idAt(0) }), op('own-3-activate', 'activate', { prepareId: idAt(2), state: 'failed' }), op('own-3-renew', 'renew', { prepareId: idAt(2) }), op('eng-3-activate', 'activate', { prepareId: idAt(2) }), op('own-3-activate', 'activate', { prepareId: 'f'.repeat(32) }), op('own-3-activate', 'activate', { prepareId: undefined })]) expect(is(o)).toBe(false)
+    expect(L.overtaken([op('own-3-activate', 'activate', { prepareId: idAt(2) })], { ...l, state: 'lost' })).toBe(false)
+    // A change of strategy is a renewal that says so.
+    for (const [kind, strategyMove, gone] of [['strategy', true, true], ['strategy', undefined, false], ['renew', true, false], ['renew', undefined, true]] as const) expect(L.overtaken([op('own-3-renew', 'renew', { prepareId: idAt(2), strategyMove })], { ...l, kind })).toBe(gone)
   })
 })
 
 test('the words: what is checked or what did not happen, and never how it works', () => {
-  const C = L.lostCopy
-  const kinds = Object.keys(C.checking) as (keyof typeof C.checking)[]
-  const said = [...Object.values(C.checking), ...kinds.flatMap((k) => [C.gone[k]('50000000'), C.unseen(k)]), C.gone.transfer(), C.checkingMove, C.goneMove, C.unseenMove, C.busy]
-  for (const s of said) expect(s).not.toMatch(/network|on-chain|chain|confirmation|operator|transaction|try again/i)
-  expect(L.lostLine({ kind: 'sibling' })).toBe('Mamoru is checking your last approval.')
-  expect(C.gone.transfer('50000000')).toBe('Your withdrawal was not sent. Your 50.00 USDC are still in your account.')
-  expect(C.gone.transfer()).toBe('Your withdrawal was not sent. Your money is still in your account.')
-  expect(C.meta({ at: new Date(2027, 0, 1, 14, 5).getTime(), amountUsdc: '50000000' })).toBe('50.00 USDC · 14:05')
-  expect(C.meta({ at: new Date(2027, 0, 1, 14, 5).getTime() })).toBe('14:05')
+  const kinds: LostSend['kind'][] = ['transfer', 'activate', 'exit', 'renew', 'strategy', 'sale', 'return', 'bridge', 'convert', 'sibling']
+  const all = (['asked', 'sent', 'lost', 'never', 'unchecked'] as const).flatMap((state) => kinds.map((kind) => [state, L.lostLine({ kind, state, amountUsdc: '50000000' })] as const))
+  for (const [state, s] of all) {
+    expect(s).not.toMatch(/network|chain|confirmation|operator|transaction|try again|nothing/i)
+    // Only the one that is known says it.
+    expect([state, /not sent|did not get/.test(s)]).toEqual([state, state === 'never'])
+  }
+  const of = (state: LostSend['state'], kind: LostSend['kind'], amountUsdc?: string) => L.lostLine({ state, kind, amountUsdc })
+  expect([of('lost', 'activate'), of('never', 'activate'), of('unchecked', 'activate')]).toEqual(['Mamoru is checking that it started.', 'Mamoru did not get your approval to start.', 'Mamoru could not check that it started. Look at History before you approve it again.'])
+  expect([of('sent', 'sibling'), of('never', 'sibling'), of('unchecked', 'sibling')]).toEqual(['Mamoru is checking your last approval.', 'It was not sent.', 'Mamoru could not check your last approval. Look at your account before you approve it again.'])
+  const at = new Date(2027, 0, 1, 14, 5).getTime()
+  expect([L.lostCopy.meta({ at, amountUsdc: '50000000' }), L.lostCopy.meta({ at })]).toEqual(['50.00 USDC · 14:05', '14:05'])
 })
 
 test('a browser that keeps nothing: the page that sent it still knows', async () => {
   const off = () => {
     throw new Error('denied')
   }
-  const was = globalThis.localStorage
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: off, setItem: off, removeItem: off } })
+  has({ getItem: off, setItem: off, removeItem: off, key: off, get length() { return off() } }, locks)
   const c = clock()
-  const a = account(c, () => [])
-  await L.sendKept({ ...a, what: what(c), send: () => Promise.reject(lost()), clock: c }).catch(() => undefined)
-  expect(L.lostSends.get(K)[0]).toMatchObject({ gone: 'unsent' })
+  await caught(approve(L, { c, a: account(c, () => NEVER) }))
+  expect(L.lostSends.get(K)).toMatchObject([{ state: 'never' }])
   L.lostSends.forget()
   expect(L.lostSends.get(K)).toEqual([])
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: was })
 })

@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono'
-import type { AccountContext, Address, MigrateV4Input, MonadSellInput, RemoteSpec, ReturnHomeInput, StopInput } from '@mamoru/domain'
+import { readApproval, type AccountContext, type Address, type MigrateV4Input, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type StopInput } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { GuardianError, guardianFollow, guardiansHeld, sameFollow, type GuardianFollow, type SafeKnown } from '@mamoru/account/guardian'
@@ -110,12 +110,8 @@ const sendUnknown = (c: Context) => apiError(c, 504, 'Mamoru is checking it. Loo
 
 /** The code of an answer of the operator. None: something in front of it answered (a tunnel, a proxy). */
 function codeOf(text: string): string | null {
-  try {
-    const v = JSON.parse(text) as { code?: unknown } | null
-    return typeof v?.code === 'string' ? v.code : null
-  } catch {
-    return null
-  }
+  const v = parsed(text) as { code?: unknown } | null
+  return typeof v?.code === 'string' ? v.code : null
 }
 
 /**
@@ -127,6 +123,29 @@ function codeOf(text: string): string | null {
 export function nothingSent(answer: { status: number; text: string }): boolean {
   const code = codeOf(answer.text)
   return ((answer.status >= 400 && answer.status < 500) || answer.status === 503) && code !== null && code !== 'OPERATOR_ERROR'
+}
+
+const parsed = (text: string): unknown => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+/** What came of an approval is answered from memory (approvals.ts of the operator): one that takes longer is asked again by the app. */
+const ASK_TIMEOUT_MS = 15_000
+/**
+ * otto/mamoru#680: what came of an approval whose answer was lost, as the operator of this account's chain says it, and only in one of
+ * its three forms. "never" releases the button, so nothing else may look like it: an operator from before the question, or any other
+ * answer, is "could not check". One that does not answer is asked again.
+ */
+const askedOf: ForwardGuard = async (c, _row, body) => {
+  const prepareId = (parsed(body) as { prepareId?: unknown } | null)?.prepareId
+  return async (answer) => {
+    if (!answer || answer.status >= 500 || answer.status === 429) return notAnswering(c)
+    const said = answer.status === 200 ? readApproval(parsed(answer.text), String(prepareId)) : null
+    return said ? c.json(said, 200, { 'cache-control': 'no-store' }) : apiError(c, 502, 'Mamoru could not check that approval.', 'APPROVAL_NOT_CHECKED')
+  }
 }
 
 const tooLarge = (c: Context) => apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
@@ -516,7 +535,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#680: a question, which no passkey approves. */ asks?: true; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -548,7 +567,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     if (then instanceof Response) return then
     // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
     // names. With the flag off neither says anything and this is one call, as before.
-    const approvals = method === 'POST' ? await approvalsOf(c, row, 'owner') : null
+    const approvals = method === 'POST' && !opts.asks ? await approvalsOf(c, row, 'owner') : null
     // Spec 014 RH-11: the Base fence first; the Monad operator is asked to prepare only behind it.
     if (method === 'POST' && row.chain_id !== BASE && c.req.path.endsWith('/return-home/prepare')) {
       const refused = await fenceFirst(c, row)
@@ -624,6 +643,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
   routes.get('/:accountKey/withdraw-assets', forward)
   routes.get('/:accountKey/bridge-out', forward)
   routes.get('/:accountKey/ethereum-sibling', forward)
+  routes.post('/:accountKey/approval', forwardWith({ asks: true, guard: askedOf, timeoutMs: () => ASK_TIMEOUT_MS }))
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
     routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
     routes.post(`/:accountKey/${action}`, forward)

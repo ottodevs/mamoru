@@ -27,7 +27,7 @@ import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
-import { isMove, lostCopy, lostLine, lostSends, overtaken, ownSeq, useLostLines, useLostSearch, useLostSends, useSaid, type LostSend } from '../lib/lost-answer.ts'
+import { isMove, isOver, lostCopy, lostLine, lostSends, overtaken, ownSeq, useLostLines, useLostSearch, useLostSends, useSaid, type LostSend } from '../lib/lost-answer.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
@@ -1492,7 +1492,7 @@ function CheckingPane({ accountKey, kind, onClose }: { accountKey: string; kind:
   const l = useLostSends(accountKey).find((x) => x.kind === kind)
   return (
     <div className="grid gap-4" data-testid="checking" role="status">
-      <p className="m-0 text-[1.05rem]">{lostLine({ kind })}</p>
+      <p className="m-0 text-[1.05rem]">{lostCopy.checking(kind)}</p>
       {l ? <p className="m-0 font-mono text-[0.8rem] text-stone">{maskText(lostCopy.meta(l))}</p> : null}
       <div className="sheet-acts flex justify-end">
         <button type="button" className="cta" onClick={onClose}>
@@ -2089,16 +2089,16 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
   )
 }
 
-/** otto/mamoru#680: what Home says of an approval whose answer was lost: that it is being looked for, or what came of looking. */
+/** otto/mamoru#680: what Home says of an approval whose answer was lost: that it is being checked, or what came of that. */
 export function LostNote({ l, onRetry, onClose }: { l: LostSend; onRetry: (kind: 'transfer' | 'exit') => void; onClose: () => void }) {
   const maskText = useMaskText()
   return (
-    <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-gone={l.gone}>
+    <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-over={isOver(l) ? l.state : undefined}>
       <span className="text-[0.85rem]">{maskText(lostLine(l))}</span>
-      {l.gone ? (
+      {isOver(l) ? (
         <span className="flex gap-2">
-          {/* The rest are asked for in the band above, which is back by now. */}
-          {l.kind === 'transfer' || l.kind === 'exit' ? (
+          {/* The rest are asked for in the band above, which is back by now. One that could not be checked is not offered again from here. */}
+          {l.state === 'never' && (l.kind === 'transfer' || l.kind === 'exit') ? (
             <button type="button" className="chipbtn" onClick={() => onRetry(l.kind as 'transfer' | 'exit')}>
               {homeCopy.retry}
             </button>
@@ -2138,10 +2138,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.
   // otto/mamoru#340: an arriving deposit is no op of the owner's: already in the balance, nothing to poll fast for.
   // otto/mamoru#680: an approval whose answer was lost may be one of them.
-  const lost = useLostSends(accountKey).filter((l) => !isMove(l.kind))
+  const lost = useLostSends(accountKey).filter((l) => !isMove(l.kind) && l.state !== 'asked')
   // One that is being sent is not among them: its dialog, mounted below, is the one that says how it ends.
-  const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !l.gone)
-  const inFlight = lost.some((l) => !l.gone) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
+  const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !isOver(l))
+  const inFlight = lost.some((l) => !isOver(l)) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
   // otto/mamoru#595: once Home has its first figures, Stats is read in the background so its tab opens painted.
   usePrefetchStats(funding.data !== undefined)
@@ -2444,7 +2444,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
   const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || !!f.approval.paused || !!f.approval.expired || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
   // otto/mamoru#680: not while one of its steps is looked for. Its screen, when it is open, says it itself.
-  const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !l.gone)
+  const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !isOver(l))
   // otto/mamoru#516: behind the /ops flag stopped_in_signature_band, a stopped account's restart is a signature in the band, not a frame note.
   const stoppedInBand = !!f && canRestart && sessionData?.stoppedInBand === true
   const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []

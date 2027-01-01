@@ -152,10 +152,10 @@ export function isPasskeyCancel(e: unknown): boolean {
 /**
  * Signs a prepared Safe transaction with a passkey of the account, one of `credentialIds` (askedFor); with none, any the
  * browser has for this site. The WebAuthn challenge is the raw bytes of safeTxHash. Every field returns as base64url.
- * When the prepare named who can approve, the answer names the credential that did (RC-02).
+ * When the prepare named who can approve, the answer names the credential that did (RC-02). `signal` closes the prompt.
  */
-export async function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
-  const { credentialId, ...a } = await assertPasskey(hexToBytes(tx.safeTxHash) as BufferSource, credentialIds, { timeout: 60_000 })
+export async function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[], signal?: AbortSignal): Promise<OwnerSignature> {
+  const { credentialId, ...a } = await assertPasskey(hexToBytes(tx.safeTxHash) as BufferSource, credentialIds, { timeout: 60_000, signal })
   return { prepareId: tx.prepareId, ...(tx.credentialIds?.length ? { credentialId } : {}), ...a }
 }
 

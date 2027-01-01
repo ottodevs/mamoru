@@ -1,9 +1,9 @@
 // otto/mamoru#617 (spec 019 ST-03): one approval of a strategy, from what the Worker asks to be signed to what the account
 // runs afterwards. No screen here: components/strategy-flow.tsx shows what comes back.
-import type { OwnerTxToSign, SignInRequest, StrategyChallenge, StrategyView } from '@mamoru/domain'
+import type { OpView, OwnerTxToSign, SignInRequest, StrategyChallenge, StrategyView } from '@mamoru/domain'
 import type { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
-import { answerLost, historyBefore, lostCopy, sendKept } from './lost-answer.ts'
+import { answerLost, approveOnce, lostCopy } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { promptProblemOf, type PasskeyProblem } from './passkey-problem.ts'
 import { askedFor, assertPasskey, base64urlDecode, hexToBytes, storedCredential } from './passkey-sign.ts'
@@ -14,9 +14,8 @@ type Move = OwnerTxToSign & { strategyMove: NonNullable<OwnerTxToSign['strategyM
 /**
  * What the passkey signs for `strategy`. `of` names what the owner reads before it: an approval begun over one never signs
  * another. `terms`: what the transaction does; `pauseEnds`: also that it ends a guardian's pause, which is said apart.
- * `gotAt`: when it got here.
  */
-export type Asked = { strategy: StrategyId; of: string; askedAt: number } & ({ challenge: StrategyChallenge } | { tx: Move; gotAt: number; terms: readonly string[]; pauseEnds: boolean })
+export type Asked = { strategy: StrategyId; of: string; askedAt: number } & ({ challenge: StrategyChallenge } | { tx: Move; terms: readonly string[]; pauseEnds: boolean })
 type Proof = Omit<SignInRequest, 'token'>
 
 /**
@@ -44,7 +43,7 @@ export async function askToSign(api: ApiClient, accountKey: string, strategy: St
   const terms = lines.filter((l) => l !== line)
   // One that does not say what it built, what it does, or what it ends, cannot be read before it is signed.
   if (!strategyMove || !terms.length || pauseEnds !== lines.includes(line)) throw new Error(copy.review.failed)
-  return { strategy, of: tx.safeTxHash, askedAt, gotAt: Date.now(), tx: { ...tx, strategyMove }, terms, pauseEnds }
+  return { strategy, of: tx.safeTxHash, askedAt, tx: { ...tx, strategyMove }, terms, pauseEnds }
 }
 
 export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortSignal): Promise<Proof> =>
@@ -61,42 +60,50 @@ export const taken = (v: StrategyView | null, strategy: StrategyId, before: numb
 /**
  * `sent`: a signature left the device. `message` null: nothing more to say (the owner closed the stage, or `prompt` tells
  * them). `unsure`: nobody could say what became of it, so nothing else is signed until that is read. `lost`: it was a
- * transaction, and is looked for in the history (lib/lost-answer.ts).
+ * transaction, and Mamoru is asked about it until it is known (lib/lost-answer.ts).
  */
 export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem } | { ok: false; sent: true; message: string; unsure?: true; lost?: true }
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what is shown is
- * what it answers, never what was signed. `before`: the newest choice until now. `sign` runs at once, inside the gesture;
- * `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
+ * what it answers, never what was signed. `before`: the newest choice until now. `sign` runs at once, inside the gesture, and its
+ * prompt closes with the signal it gets; `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
  */
-export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: () => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
+export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: (signal: AbortSignal) => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
   const { api, accountKey, asked } = d
   if (!stillGood(asked)) return { ok: false, sent: false, message: copy.review.expired }
-  let proof: Proof
-  const history = 'tx' in asked ? historyBefore(api, d.qc, accountKey) : null
-  try {
-    proof = await d.sign()
-  } catch (e) {
-    if (d.signal.aborted) return { ok: false, sent: false, message: null }
-    const prompt = promptProblemOf(e)
-    return prompt ? { ok: false, sent: false, message: null, prompt } : { ok: false, sent: false, message: errorText(e) }
+  let sent = false
+  const onSend = () => {
+    sent = true
+    d.onSend?.()
   }
-  // The stage was closed over the prompt: that is a no.
-  if (d.signal.aborted) return { ok: false, sent: false, message: null }
-  d.onSend?.()
   /** What the answer said when it was a no: a refusal, or a transaction that did not run. */
   let no: string | null = null
   let answered = true
   try {
     if ('tx' in asked) {
       const { prepareId, strategyMove } = asked.tx
-      const what = { id: prepareId, accountKey, kind: 'strategy' as const, preparedAt: asked.gotAt, ...(await history?.()) }
-      const op = await sendKept({ api, qc: d.qc, what, send: () => api.strategyMove(accountKey, { prepareId, ...proof, strategyMove }), waits: false })
+      const send = (proof: Proof) => api.strategyMove(accountKey, { prepareId, ...proof, strategyMove })
+      // A lost answer is told at once: the search goes on by itself, and the stage hears how it ends from what is kept.
+      const op = await new Promise<OpView>((done, lost) => {
+        const onLost = () => lost(new ApiRequestError(504, { error: lostCopy.checking('strategy'), code: 'SEND_UNKNOWN' }))
+        approveOnce({ api, qc: d.qc, what: { id: prepareId, accountKey, kind: 'strategy' }, sign: d.sign, send, signal: d.signal, onSend, onLost }).then(done, lost)
+      })
       if (op.state === 'failed') no = copy.review.failed
-    } else await api.strategyChoose(accountKey, { ...choiceOf(asked.strategy), token: asked.challenge.token, ...proof })
+    } else {
+      const proof = await d.sign(d.signal)
+      // The stage was closed over the prompt: that is a no.
+      if (d.signal.aborted) return { ok: false, sent: false, message: null }
+      onSend()
+      await api.strategyChoose(accountKey, { ...choiceOf(asked.strategy), token: asked.challenge.token, ...proof })
+    }
   } catch (e) {
-    if (answerLost(e) && 'tx' in asked) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking.strategy }
+    if (!sent) {
+      if (d.signal.aborted) return { ok: false, sent: false, message: null }
+      const prompt = promptProblemOf(e)
+      return prompt ? { ok: false, sent: false, message: null, prompt } : { ok: false, sent: false, message: errorText(e) }
+    }
+    if (answerLost(e) && 'tx' in asked) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') }
     if (saidNo(e)) no = e.message
     else answered = false
   }

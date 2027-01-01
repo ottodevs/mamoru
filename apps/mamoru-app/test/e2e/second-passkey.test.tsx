@@ -194,7 +194,7 @@ describe('the hint a prepare carries', () => {
       const of = (path: string) => passkeyHint(`/api/accounts/${path}`)['x-mamoru-passkey']
       const sent: string[] = []
       const real = globalThis.fetch
-      globalThis.fetch = (async (path: string) => (ownCall(path) ? (sent.push(path), Response.json({})) : notOurs(path))) as unknown as typeof fetch
+      globalThis.fetch = (async (path: string) => (ownCall(path) ? (sent.push(path), Response.json({ opId: 'own-1-transfer', kind: 'transfer', state: 'submitted', updatedAt: '' })) : notOurs(path))) as unknown as typeof fetch
       try {
         const sig = await signOwnerTx({ ...TX, credentialIds: [C2, C1] }, [C2, C1])
         expect(of('fee-acct/transfer/prepare')).toBe(C1)

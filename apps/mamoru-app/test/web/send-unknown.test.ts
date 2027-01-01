@@ -5,6 +5,9 @@ import { errorText } from '../../src/web/lib/owner-flow.ts'
 // otto/mamoru#680: what the browser can say of a signed action whose answer did not come, or came from somebody else.
 const SIG = { prepareId: 'p_5a7e', credentialId: 'c', authenticatorData: 'a', clientDataJSON: 'c', signature: 's' }
 const K = 'acct_5a7e'
+const OP = { opId: 'own-1-transfer', kind: 'transfer', state: 'submitted', updatedAt: '2027-01-01T10:00:00.000Z', prepareId: 'p_5a7e' }
+/** What each move answers: its own status, with the move in it. */
+const MOVES: Record<string, unknown> = { 'bridge-out': { enabled: true, route: { state: 'sending' } }, 'eth-convert': { enabled: true, route: null, convert: { state: 'sending' } }, 'ethereum-sibling': { state: 'sending', offered: false } }
 const SENDS: [string, (api: ApiClient) => Promise<unknown>][] = [
   ['activate', (a) => a.activate(K, SIG)],
   ['transfer', (a) => a.transfer(K, SIG)],
@@ -42,6 +45,8 @@ describe('a signed action', () => {
     ['the same, as it was going down', () => Response.json({ error: 'x', code: 'OPERATOR_ERROR' }, { status: 503 })],
     ['a failure while it was being sent', () => Response.json({ error: 'The move did not go through.', code: 'BRIDGE_FAILED' }, { status: 502 })],
     ['a page of a proxy that says 503', () => new Response('<html>', { status: 503 })],
+    ['a 200 with a page in it', () => new Response('<html>')],
+    ...[null, {}, { ok: true }, { error: 'x' }, { ...OP, prepareId: 'p_other' }, { ...OP, state: 'sent' }, { enabled: true, route: null }, { state: 'none', offered: true }].map((body): [string, () => Response] => [`a 200 that says ${JSON.stringify(body)}`, () => Response.json(body)]),
   ]
   for (const [what, reply] of unknown) {
     test(`${what}: unknown, and never sent again by itself`, async () => {
@@ -53,6 +58,21 @@ describe('a signed action', () => {
       }
     })
   }
+
+  test('its own operation, or its own move, is the answer', async () => {
+    for (const [action, send] of SENDS) {
+      const body = MOVES[action] ?? OP
+      answer(() => Response.json(body))
+      expect([action, await send(httpClient)]).toEqual([action, body] as never)
+      // What another one answers is not.
+      answer(() => Response.json(MOVES[action] ? OP : MOVES['bridge-out']))
+      expect([action, (await errorOf(send(httpClient))).code]).toEqual([action, 'SEND_UNKNOWN'])
+    }
+    // An operator from before they had names.
+    const { prepareId: _, ...unnamed } = OP
+    answer(() => Response.json(unnamed))
+    expect(await httpClient.transfer(K, SIG)).toEqual(unnamed as never)
+  })
 
   test('a refusal keeps its own words', async () => {
     for (const [status, body] of [[409, { error: 'no', code: 'INSUFFICIENT_FUNDS' }], [503, { error: 'no', code: 'OPERATOR_UNAVAILABLE' }], [404, { error: 'Account not found.' }]] as const) {
@@ -80,13 +100,13 @@ describe('a signed action', () => {
     online(false)
     answer(() => Promise.reject(new TypeError('Failed to fetch')))
     const e = await errorOf(httpClient.transfer(K, SIG))
-    expect([e.code, e.message, asked]).toEqual(['OFFLINE', 'You are offline. Nothing was sent.', ['/api/config']])
+    expect([e.code, e.message, asked]).toEqual(['OFFLINE', 'You are offline. Try again when you are back.', ['/api/config']])
     // A browser that is wrong about it still sends.
-    answer((path) => Response.json(path === '/api/config' ? {} : { opId: 'own-1-transfer' }))
+    answer((path) => Response.json(path === '/api/config' ? {} : OP))
     expect(await httpClient.transfer(K, SIG)).toMatchObject({ opId: 'own-1-transfer' })
     // Nor is an answer that is an error, or no JSON, a cut connection.
     for (const config of [() => Response.json({ error: 'x' }, { status: 500 }), () => new Response('<html>')]) {
-      answer((path) => (path === '/api/config' ? config() : Response.json({ opId: 'own-1-transfer' })))
+      answer((path) => (path === '/api/config' ? config() : Response.json(OP)))
       expect(await httpClient.transfer(K, SIG)).toMatchObject({ opId: 'own-1-transfer' })
     }
   })
@@ -95,4 +115,20 @@ describe('a signed action', () => {
 test('a prepare or a read that fails is not a lost send', async () => {
   answer(() => Promise.reject(new TypeError('Failed to fetch')))
   for (const p of [() => httpClient.stopPrepare(K), () => httpClient.ops(K)]) expect((await errorOf(p())).code).not.toBe('SEND_UNKNOWN')
+})
+
+test('what came of an approval is asked by its id, and the question does not hang', async () => {
+  const was = AbortSignal.timeout
+  let limit = 0
+  let sent: unknown
+  AbortSignal.timeout = (ms) => ((limit = ms), was(ms))
+  globalThis.fetch = (async (path: string, init: RequestInit) => ((sent = [path, init.method, init.body]), Response.json({ state: 'in-hand' }))) as unknown as typeof fetch
+  try {
+    expect(await httpClient.approval(K, 'p_5a7e')).toEqual({ state: 'in-hand' })
+  } finally {
+    AbortSignal.timeout = was
+  }
+  expect([sent, limit]).toEqual([[`/api/accounts/${K}/approval`, 'POST', '{"prepareId":"p_5a7e"}'], 20_000])
+  answer(() => Promise.reject(new TypeError('Failed to fetch')))
+  expect((await errorOf(httpClient.approval(K, 'p_5a7e'))).code).not.toBe('SEND_UNKNOWN')
 })

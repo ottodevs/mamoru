@@ -707,6 +707,7 @@ describe('every route that asks for or sends an owner approval takes any passkey
     '/strategy/challenge': 'what an owner passkey signs to choose a strategy: no operator is sent it (strategy-choice.test.ts)',
     '/strategy': 'that choice, checked by the Worker for any passkey of the account (strategy-choice.test.ts)',
     '/strategy/keep': 'the answer to a notice',
+    '/approval': 'the id of an approval, to ask what came of it: nothing is approved (approval-asked.test.ts)',
   }
   const owned = '/api/accounts/:accountKey'
 

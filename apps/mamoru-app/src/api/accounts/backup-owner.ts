@@ -356,7 +356,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
   /**
    * A signed POST of `/api/accounts/<key>/<what>` at the operator of the row's chain. `lost` answers a call that was
    * started and got no answer (a timeout, a dropped connection, a gateway that gave up): by then the request may have reached the operator, so
-   * only a call that never started says "Nothing was sent" for the caller. `approver`: the key of the passkey that
+   * only a call that never started says that Mamoru is not answering. `approver`: the key of the passkey that
    * approves, when it is not the creation one (approver.ts).
    */
   const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string, lost?: () => Promise<Response>, approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {

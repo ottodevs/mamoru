@@ -10,6 +10,7 @@ import { scoped } from './rpc-scope.ts'
 import type { SnapshotLoop } from './snapshot.ts'
 import type { BridgeOut } from './bridge-out.ts'
 import { Admission, authFraming, boundedText, DEFAULT_ADMISSION, type AdmissionLimits, type Bucket } from './admission.ts'
+import { approvalAsked, InHand } from './approvals.ts'
 import type { RpcMetrics } from './metrics.ts'
 import { HttpError, type Operator } from './operator.ts'
 import { EXPOSURE_PATH, parseExposurePath } from './exposure.ts'
@@ -69,7 +70,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/close\/prepare|guardian\/close|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|recovery-safe|recovery-stage|recovery-alone|recovery-decide|recovery-stands|guardian-recovery\/targets|guardian-recovery\/start|guardian-recovery\/alone|guardian-recovery\/alone\/start|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|approval|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/close\/prepare|guardian\/close|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|recovery-safe|recovery-stage|recovery-alone|recovery-decide|recovery-stands|guardian-recovery\/targets|guardian-recovery\/start|guardian-recovery\/alone|guardian-recovery\/alone\/start|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -167,6 +168,7 @@ const STOP_BODY_MS = 2_000
 export function startServer(op: Operator, opts: { secret: string; hostname: string; port: number; rpcMetrics: RpcMetrics; /** otto/mamoru#418 */ quota?: QuotaBook | null; /** otto/mamoru#419 */ rpcCache?: () => Record<string, ReadCacheStats | null>; /** otto/mamoru#500 */ chainTail?: () => unknown; gitSha: string; bootedAt: number; snapshot?: SnapshotLoop | null; /** Ethereum → Base moves (#133); routes answer 404 without it. */ bridgeOut?: BridgeOut | null; admission?: Partial<AdmissionLimits>; /** Tests only: the legacy cutoff (default LEGACY_HMAC_UNTIL). */ legacyHmacUntil?: number; /** otto/mamoru#449: Bun's idle timeout in seconds (default 120; 0 none). */ idleTimeoutSec?: number; /** otto/mamoru#523: a shadow operator: GET only. */ shadow?: boolean }): Server<undefined> {
   const legacyUntil = opts.legacyHmacUntil ?? LEGACY_HMAC_UNTIL
   const admission = new Admission({ ...DEFAULT_ADMISSION, ...opts.admission })
+  const hands = new InHand()
   return Bun.serve({
     hostname: opts.hostname,
     port: opts.port,
@@ -300,7 +302,9 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
     // Its slots are taken only once the signature is verified (Sol review #5): unauthenticated slow bodies cannot fill
     // them. Its body is read first, without a slot, under a tighter size and deadline.
     const bucket: Bucket = m[2]!.startsWith('stop') ? 'stop' : 'other'
-    if (bucket === 'stop') return account(req, url, path, m, bucket)
+    // otto/mamoru#680: a question about an approval is as small, and needs no slot at all: it is answered from memory, and a busy
+    // operator must still say what it is busy with.
+    if (bucket === 'stop' || m[2] === 'approval') return account(req, url, path, m, bucket)
     if (!admission.enter(bucket)) return json(503, { error: 'the operator is busy, try again in a moment', code: 'OPERATOR_BUSY' })
     try {
       return await account(req, url, path, m, bucket)
@@ -311,7 +315,9 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
 
   async function account(req: Request, url: URL, path: string, m: RegExpExecArray, bucket: Bucket): Promise<Response> {
     const stop = bucket === 'stop'
-    const body = req.method === 'POST' ? await boundedText(req, stop ? STOP_BODY_BYTES : admission.limits.maxBodyBytes, stop ? STOP_BODY_MS : admission.limits.bodyTimeoutMs) : ''
+    const asks = m[2] === 'approval'
+    const small = stop || asks
+    const body = req.method === 'POST' ? await boundedText(req, small ? STOP_BODY_BYTES : admission.limits.maxBodyBytes, small ? STOP_BODY_MS : admission.limits.bodyTimeoutMs) : ''
     if (body === null) return json(413, { error: 'request body too large', code: 'BODY_TOO_LARGE' })
     const header = req.headers.get('x-mamoru-account') ?? ''
     const sig = req.headers.get('x-mamoru-sig') ?? ''
@@ -344,6 +350,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
     // from the path, which the signature covers.
     const who = ctx.address.toLowerCase()
     if (route.endsWith('/prepare') && !admission.allowPrepare(who, Date.now(), bucket)) return json(429, { error: 'too many prepares for this account, wait a minute', code: 'PREPARE_RATE_LIMIT' })
+    if (asks) return admission.allowApproval(who) ? dispatch(route, ctx, url, body) : json(429, { error: 'too many questions for this account, wait a minute', code: 'APPROVAL_RATE_LIMIT' })
     if (stop && !admission.enter(bucket)) return json(503, { error: 'the operator is busy, try again in a moment', code: 'OPERATOR_BUSY' })
     if (!admission.enterAccount(who, bucket)) {
       if (stop) admission.leave(bucket)
@@ -370,8 +377,15 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         throw new HttpError(400, 'BAD_REQUEST', 'body is not JSON')
       }
     }
+    // otto/mamoru#680: a submit, with its approval in hand from before it is looked up (approvals.ts).
+    const taken = <T>(run: (b: any) => Promise<T>): Promise<T> => {
+      const b = parse()
+      return hands.during(ctx.accountKey, b?.prepareId, () => run(b))
+    }
     try {
       switch (route) {
+        case 'POST approval':
+          return json(200, approvalAsked(ctx, parse()?.prepareId, op, opts.bridgeOut ?? null, hands))
         case 'GET funding':
           return json(200, await op.funding(ctx, url.searchParams.get('fresh') === '1'))
         case 'GET withdraw-assets':
@@ -382,24 +396,24 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST activate/prepare':
           return json(200, await op.prepareActivate(ctx))
         case 'POST activate':
-          return json(200, await op.submit(ctx, 'activate', parse()))
+          return json(200, await taken((b) => op.submit(ctx, 'activate', b)))
         case 'POST transfer/prepare':
           return json(200, await op.prepareTransfer(ctx, parse()))
         case 'POST transfer':
-          return json(200, await op.submit(ctx, 'transfer', parse()))
+          return json(200, await taken((b) => op.submit(ctx, 'transfer', b)))
         case 'POST stop/prepare':
           return json(200, await op.prepareStop(ctx, { revokeOnly: parse()?.revokeOnly === true }))
         case 'POST stop':
-          return json(200, await op.submit(ctx, 'stop', parse()))
+          return json(200, await taken((b) => op.submit(ctx, 'stop', b)))
         case 'POST renew/prepare':
           return json(200, await op.prepareRenew(ctx))
         case 'POST renew':
-          return json(200, await op.submit(ctx, 'renew', parse()))
+          return json(200, await taken((b) => op.submit(ctx, 'renew', b)))
         // otto/mamoru#618 (spec 020 HB-03): the owner chose `70 / 30`; the Worker asks who may and stores the choice.
         case 'POST strategy-move/prepare':
           return json(200, await op.prepareStrategyMove(ctx, parse()))
         case 'POST strategy-move':
-          return json(200, await op.submitStrategyMove(ctx, parse()))
+          return json(200, await taken((b) => op.submitStrategyMove(ctx, b)))
         // otto/mamoru#293: the move to MamoruActionPolicyV4, one step at a time (0 Base, 1 the design-C Safe on Monad).
         case 'POST migrate-v4/prepare':
           return json(200, await op.prepareMigrateV4(ctx, parse()))
@@ -411,7 +425,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST return-home/prepare':
           return json(200, await op.prepareReturnHome(ctx, parse()))
         case 'POST return-home':
-          return json(200, await op.submit(ctx, 'stop', parse()))
+          return json(200, await taken((b) => op.submit(ctx, 'stop', b)))
         // Spec 014 (Monad): where this Safe stands on its way out, asked by the Base operator for its "What's new" view.
         case 'POST return-home/status':
           return json(200, await op.returnHomeStatus(ctx, parse()))
@@ -419,7 +433,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST monad-sell/prepare':
           return json(200, await op.prepareMonadSell(ctx))
         case 'POST monad-sell':
-          return json(200, await op.submitMonadSell(ctx, parse()))
+          return json(200, await taken((b) => op.submitMonadSell(ctx, b)))
         // Spec 014 RH-11 (Base): the account's fence, asked by the Worker before the Monad operator prepares the return home.
         case 'POST return-home/fence':
           return json(200, await op.returnHomeFence(ctx))
@@ -438,18 +452,18 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST bridge-out/prepare':
           return json(200, await bridge().prepare(ctx))
         case 'POST bridge-out':
-          return json(200, await bridge().submit(ctx, parse()))
+          return json(200, await taken((b) => bridge().submit(ctx, b)))
         case 'GET bridge-out':
           return json(200, await bridge().status(ctx))
         case 'POST eth-convert/prepare':
           return json(200, await bridge().prepareConvert(ctx))
         case 'POST eth-convert':
-          return json(200, await bridge().submitConvert(ctx, parse()))
+          return json(200, await taken((b) => bridge().submitConvert(ctx, b)))
         // otto/mamoru#309 (b): the account's own Safe on Ethereum gets its V4 sibling session (one owner Safe tx there).
         case 'POST ethereum-sibling/prepare':
           return json(200, await bridge().prepareSibling(ctx))
         case 'POST ethereum-sibling':
-          return json(200, await bridge().submitSibling(ctx, parse()))
+          return json(200, await taken((b) => bridge().submitSibling(ctx, b)))
         case 'GET ethereum-sibling':
           return json(200, bridge().siblingView(ctx.accountKey, ctx))
         // otto/mamoru#251: the Base operator asks the operator of the account's own Safe on this chain for its session
