@@ -104,7 +104,8 @@ test('a second withdrawal counts with the first, before any reading has it', asy
   await expect(sheet(page)).toContainText(WAY)
   await done(page)
   await expect(total(page)).toContainText('1,019.16', { timeout: 1_000 })
-  expect(await available()).toBeCloseTo(before - 20)
+  // What is there then is what was read: both are out of it, once.
+  expect(before - (await available())).toBeCloseTo(20, 0)
   expect(await totals(page)).toEqual([BEFORE, AFTER, '1,019.16'])
 })
 

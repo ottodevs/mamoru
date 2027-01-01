@@ -690,12 +690,20 @@ function fromOthers(): void {
     liveState.ops.push(op)
     if (op.state === 'confirmed' || op.state === 'failed') continue
     setTimeout(() => {
-      const f = liveState.funding
-      Object.assign(op, { state: 'confirmed', block: (f.block += 3), txHash: `0x${'e'.repeat(64)}`, updatedAt: new Date().toISOString() })
-      const left = BigInt(f.usdc) - BigInt(op.kind === 'transfer' ? (op.amountUsdc ?? 0) : 0)
-      f.usdc = String(left > 0n ? left : 0n)
-    }, Math.max(0, Date.parse(op.updatedAt) + 5_000 - Date.now()))
+      Object.assign(op, { state: 'confirmed', block: (liveState.funding.block += 3), txHash: `0x${'e'.repeat(64)}`, updatedAt: new Date().toISOString() })
+      if (op.kind === 'transfer') spend(BigInt(op.amountUsdc ?? 0))
+    },Math.max(0, Date.parse(op.updatedAt) + 5_000 - Date.now()))
   }
+}
+/** A withdrawal is out of the demo's money: of the USDC that sits idle, and the rest of the vault. */
+function spend(amount: bigint): void {
+  const f = liveState.funding
+  const idle = BigInt(f.usdc)
+  const cut = (v: string, by: bigint) => String(BigInt(v) > by ? BigInt(v) - by : 0n)
+  const rest = amount > idle ? amount - idle : 0n
+  f.usdc = cut(f.usdc, amount)
+  if (f.idle) f.idle = f.idle.map((t) => (t.token === 'USDC' && !t.held ? { ...t, amount: cut(t.amount, amount), valueUsdc: cut(t.valueUsdc, amount) } : t))
+  f.positions = f.positions.map((p) => (p.vault ? { ...p, amountUsdc: cut(p.amountUsdc, rest), valueUsdc: cut(p.valueUsdc ?? p.amountUsdc, rest), amounts: p.amounts?.map((a) => ({ ...a, amount: cut(a.amount, rest), valueUsdc: cut(a.valueUsdc ?? '0', rest) })), vault: { ...p.vault, withdrawableUsdc: cut(p.vault.withdrawableUsdc ?? '0', rest) } } : p))
 }
 function fixtureOp(kind: OpView['kind'], after: () => void, fails = 0): OpView {
   liveState.n += 1
@@ -943,8 +951,8 @@ export const fixtureClient: ApiClient = {
         tieredTransfer() ??
         fixtureOp('transfer', () => {
           const f = liveState.funding
-          const left = BigInt(f.usdc) - liveState.transferUsdc
-          Object.assign(f, { deployed: true }, f.active ? { usdc: String(left > 0n ? left : 0n) } : capState(String(left > 0n ? left : 0n)))
+          spend(liveState.transferUsdc)
+          Object.assign(f, { deployed: true }, f.active ? {} : capState(f.usdc))
         }),
     ),
   stopPrepare: () => delay(fixtureTx(['Revoke every engine grant', 'Close every position', 'Swap cbBTC to USDC. USDC stays in the Safe'])),

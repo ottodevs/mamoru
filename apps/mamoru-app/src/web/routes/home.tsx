@@ -1678,7 +1678,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
               ))}
             </div>
           ) : (
-            <p className="m-0 text-[0.85rem] text-stone">{guess ? homeCopy.maxBack :`$${usd((s.maxWithdraw / 10_000n) * 10_000n)} available`}</p>
+            <p className="m-0 text-[0.85rem] text-stone">{guess ? homeCopy.maxBack : `$${usd((s.maxWithdraw / 10_000n) * 10_000n)} available`}</p>
           )}
           {kept?.ago ? <p className="m-0 font-mono text-[0.8rem] text-stone">{kept.ago}</p> : null}
           {path ? (
