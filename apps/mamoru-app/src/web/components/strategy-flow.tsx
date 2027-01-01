@@ -138,8 +138,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     if (pending?.state === 'refused') return pendingApproval.set(accountKey, null)
     if (lost && isOver(lost)) {
       lostSends.close(lost.id)
-      // What was asked for before it was looked for is not the answer to this one.
-      return check.isError ? void check.refetch() : undefined
+      // What was prepared before it ended did not ask about it.
+      return void qc.resetQueries({ queryKey: checkKey })
     }
     if (lost) {
       // It is asked about all the time: now as well.
@@ -172,7 +172,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
     if (!done.ok && !done.sent && done.prompt) report({ problem: done.prompt, step: 'sign' })
     // What was signed is spent, or too old: the next approval signs a new one. The other strategy's was over the account before it.
     if (done.sent) qc.removeQueries({ queryKey: ['strategy-check', accountKey], type: 'inactive' })
-    if (done.sent || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
+    if (done.sent || (!done.ok && done.spent) || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
     if (done.sent) {
       for (const queryKey of [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]) void qc.invalidateQueries({ queryKey })
       pendingApproval.set(accountKey, done.ok ? { state: 'done', strategy: s } : done.unsure && !done.lost ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message, at: Date.now() } : null)

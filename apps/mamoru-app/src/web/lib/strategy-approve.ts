@@ -58,11 +58,11 @@ const saidNo = (e: unknown): e is ApiRequestError => e instanceof ApiRequestErro
 export const taken = (v: StrategyView | null, strategy: StrategyId, before: number): boolean => !!v?.choice && v.choice.id > before && idOf(v.choice) === strategy
 
 /**
- * `sent`: a signature left the device. `message` null: nothing more to say (the owner closed the stage, or `prompt` tells
+ * `sent`: a signature left the device. `spent`: it did not, and another one is prepared. `message` null: nothing more to say (the owner closed the stage, or `prompt` tells
  * them). `unsure`: nobody could say what became of it, so nothing else is signed until that is read. `lost`: it was a
  * transaction, and Mamoru is asked about it until it is known (lib/lost-answer.ts).
  */
-export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem } | { ok: false; sent: true; message: string; unsure?: true; lost?: true }
+export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem; spent?: true } | { ok: false; sent: true; message: string; unsure?: true; lost?: true }
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what is shown is
@@ -107,7 +107,9 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
     if (!sent) {
       if (d.signal.aborted) return { ok: false, sent: false, message: null }
       const prompt = promptProblemOf(e)
-      return prompt ? { ok: false, sent: false, message: null, prompt } : { ok: false, sent: false, message: errorText(e) }
+      if (prompt) return { ok: false, sent: false, message: null, prompt }
+      const no = e instanceof SearchOver ? e.refusal : undefined
+      return { ok: false, sent: false, message: errorText(no ?? e), ...(no ? { spent: true } : {}) }
     }
     if ('tx' in asked) {
       // The session ended before anybody knew, or the stage was closed and Home says it.

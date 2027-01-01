@@ -49,6 +49,21 @@ afterEach(() => {
   for (const l of lostSends.get('k')) lostSends.drop(l.id)
 })
 
+test('a transaction prepared before an earlier one ended with nobody able to say: nothing leaves, and another is prepared', async () => {
+  const at = Date.now()
+  const l = { id: '5a7e', accountKey: 'k', kind: 'strategy', at, state: 'unchecked', overAt: at }
+  const was = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const store = new Map([['mamoru:lost:5a7e', JSON.stringify(l)]])
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k), key: (i: number) => [...store.keys()][i] ?? null, get length() { return store.size } } })
+  try {
+    const { result, sent } = await world(transaction(), yes, NONE, { sign: () => Promise.reject(new Error('asked')) })
+    expect([result, sent, store.size]).toEqual([{ ok: false, sent: false, message: 'Mamoru could not check your new strategy. Look at History before you approve it again.', spent: true }, [], 1])
+  } finally {
+    if (was) Object.defineProperty(globalThis, 'localStorage', was)
+    else delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
 describe('an assertion', () => {
   test('is sent with the choice and its token, and is done once the Worker has it', async () => {
     const { result, sent, reads } = await world(assertion(), yes, seen(1, 'vault'))

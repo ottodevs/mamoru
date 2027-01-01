@@ -362,7 +362,7 @@ test('every screen takes why from the refusal itself, and says nothing of its ow
       expect([f, part.includes('e.refusal')]).toEqual([f, true])
     }
   }
-  expect(places.sort()).toEqual(['components/one-approval.tsx', 'components/other-chain-notice.tsx', 'components/other-chain-notice.tsx', 'lib/leave-monad.ts', 'lib/one-approval.ts', 'lib/owner-flow.ts'])
+  expect(places.sort()).toEqual(['components/one-approval.tsx', 'components/other-chain-notice.tsx', 'components/other-chain-notice.tsx', 'lib/leave-monad.ts', 'lib/one-approval.ts', 'lib/owner-flow.ts', 'lib/strategy-approve.ts'])
 })
 
 describe('its answer is lost', () => {
@@ -609,9 +609,64 @@ describe('the next one of its kind, after one that could not be checked', () => 
       const a = account(clock(), () => says)
       expect([await L.beforeNext(a.api, a.qc, K, 'transfer'), a.asked.length, kept().map((l) => l.state)]).toEqual([null, 1, left_ ? ['unchecked'] : []])
     }
-    // Once the next one is approved, that one is what is asked about.
-    const a = account(clock(), () => HAND)
-    expect(await approve(L, { c: clock(), a, more: { id: idAt(2) }, sign: async () => expect(kept().map((l) => l.id)).toEqual([idAt(2)]), send: async () => 'op' })).toBe('op')
+  })
+
+  test('it stays until the next one leaves, which takes its place; a prompt that is closed leaves it', async () => {
+    keep()
+    const a = account(clock(), () => null)
+    const closed = new DOMException('closed', 'NotAllowedError')
+    const ids = () => kept().map((l) => [l.id, l.state])
+    const next = { c: clock(), a, more: { id: idAt(2) } }
+    let out = 0
+    for (let i = 1; i <= 2; i++) {
+      expect([await L.beforeNext(a.api, a.qc, K, 'transfer'), a.asked.length]).toEqual([null, i])
+      expect(await caught(approve(L, { ...next, sign: () => Promise.reject(closed), send: async () => out++ }))).toBe(closed)
+      expect([ids(), out]).toEqual([[[ID, 'unchecked']], 0])
+    }
+    const sign = async () => expect(ids()).toEqual([[ID, 'unchecked'], [idAt(2), 'asked']])
+    expect(await approve(L, { ...next, sign, send: async () => (expect(ids()).toEqual([[idAt(2), 'sent']]), 'op') })).toBe('op')
+    expect(store.size).toBe(0)
+  })
+
+  test('it ended after the next one was prepared, and nobody asked about it: nothing leaves, and the one after that asks', async () => {
+    const line = 'Mamoru could not check your withdrawal. Look at History before you approve it again.'
+    const a = account(clock(), () => null)
+    let [asked, out] = [0, 0]
+    const next = (sign: () => unknown = () => undefined) => caught(approve(L, { c: clock(), a, more: { id: idAt(2) }, sign: async () => (asked++, await sign()), send: async () => (out++, 'op') }))
+    const isLine = (e: unknown) => expect([e instanceof L.SearchOver, (e as InstanceType<Lib['SearchOver']>).refusal?.message, kept().map((l) => l.id), out]).toEqual([true, line, [ID], 0])
+    // With the prompt open, in another tab.
+    isLine(await next(() => keep()))
+    // Before it: nobody is asked for a passkey for it.
+    isLine(await next())
+    expect(asked).toBe(1)
+    // It was asked about, and then somebody else looked for it again, and it ended the same.
+    expect(await L.beforeNext(a.api, a.qc, K, 'transfer')).toBeNull()
+    keep({ overAt: Date.now() - 1 })
+    isLine(await next())
+    expect([await L.beforeNext(a.api, a.qc, K, 'transfer'), await next(), out]).toEqual([null, { answered: 'op' }, 1] as never)
+    // A clock that was ahead keeps nobody from their money. Nor does one of another kind or account.
+    keep({ overAt: Date.now() + 60 * MIN })
+    await L.beforeNext(a.api, a.qc, K, 'transfer')
+    keep({ id: idAt(3), kind: 'renew' })
+    keep({ id: idAt(4), accountKey: 'acct_b' })
+    expect([await next(), out]).toEqual([{ answered: 'op' }, 2] as never)
+  })
+
+  test('its day is over, so nobody asks about it any more: found in hand, the search runs for it', async () => {
+    keep({ at: Date.now() - 26 * 60 * MIN, overAt: Date.now() - 25 * 60 * MIN })
+    let says: unknown = null
+    const a = account(clock(), () => says)
+    L.goOnLooking(a.api, a.qc, [K], clock())
+    for (let i = 0; i < 20; i++) await turn()
+    expect(a.asked.length).toBe(0)
+    says = HAND
+    expect(await L.beforeNext(a.api, a.qc, K, 'transfer')).toBe('Mamoru is checking your withdrawal.')
+    await until(() => a.asked.length === 2)
+    says = sent()
+    await turn()
+    L.askNow()
+    await until(() => !L.lostSends.checking(K, 'transfer'))
+    expect(store.size).toBe(0)
   })
 
   test('nobody is asked about another thing, another account, or one that is known', async () => {
@@ -909,7 +964,7 @@ describe('the page is lost on the way', () => {
       const l = await read({ at })
       expect([at, l.amountUsdc, l.at >= now - 3 * MIN && l.at <= Date.now() - 3 * MIN]).toEqual([at, '50000000', true])
     }
-    for (const overAt of ['x', null, -1, now + 60 * MIN]) expect([overAt, Math.abs((await read({ state: 'never', overAt })).overAt! - now) < MIN]).toEqual([overAt, true])
+    for (const overAt of ['x', null, -1, now + 60 * MIN]) expect([overAt, await read({ state: 'never', overAt })]).toEqual([overAt, { ...good, state: 'never' }] as never)
     // A clock that was ahead does not make it wait.
     const c = clock()
     const a = account(c, () => NEVER)

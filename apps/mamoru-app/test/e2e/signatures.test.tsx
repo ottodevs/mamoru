@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { signatureCopy } from '../../src/web/lib/signature.ts'
-import { ActivateScope, Review } from '../../src/web/routes/home.tsx'
+import { ActivateScope, LostNote, Review } from '../../src/web/routes/home.tsx'
 import { WithdrawReview } from '../../src/web/components/withdraw-review.tsx'
 import { CreateAccount } from '../../src/web/routes/onboarding.tsx'
 import { count, render } from './render.ts'
@@ -98,4 +98,12 @@ describe('before each passkey signature', () => {
     const lines = [signatureCopy.create, signatureCopy.activate].flatMap((c) => Object.values(c).flat())
     for (const l of [...lines, signatureCopy.withdraw('USDC'), signatureCopy.stop, signatureCopy.move]) expect(String(l)).not.toContain('!')
   })
+})
+
+// otto/mamoru#680: what Home offers of an approval whose answer was lost.
+test('only one that never was sent is offered again; what nobody could say can only be closed, and what is looked for waits', () => {
+  const buttons = (state: 'never' | 'unchecked' | 'lost', kind: 'transfer' | 'exit' | 'renew' = 'transfer') =>
+    [...render(<LostNote l={{ id: '5a7e', accountKey: 'acct_5a7e', kind, at: Date.now(), state }} onRetry={() => undefined} onClose={() => undefined} />).html.matchAll(/<button[^>]*>([^<]*)</g)].map((m) => m[1])
+  expect([buttons('never'), buttons('never', 'exit'), buttons('never', 'renew')]).toEqual([['Approve again', 'Close'], ['Approve again', 'Close'], ['Close']])
+  for (const kind of ['transfer', 'exit', 'renew'] as const) expect([buttons('unchecked', kind), buttons('lost', kind)]).toEqual([['Close'], []])
 })

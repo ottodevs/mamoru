@@ -104,8 +104,8 @@ export const lostLine = (l: Pick<LostSend, 'kind' | 'state' | 'amountUsdc' | 'wh
 /** The answers that have no word of their own about the approval. */
 const SAYS_NOTHING: readonly unknown[] = [undefined, 'SEND_UNKNOWN', 'OPERATOR_ERROR', 'OPERATOR_UNAVAILABLE']
 /**
- * The operator was asked, and there is nothing to wait for: what is said of it is what is kept. `refusal`: it never was sent, its answer had
- * said why, and the screen that asked is still open. It is that screen's to say, and nothing of it is kept.
+ * This approval is spent, and there is nothing to wait for: what is said of it is what is kept. `refusal`: it never was sent, and why is the
+ * screen's to say, which is still open. Nothing of it is kept.
  */
 export class SearchOver extends Error {
   readonly refusal?: ApiRequestError
@@ -152,7 +152,7 @@ function parse(key: string, raw: string, now: number): LostSend | null {
     const { amountUsdc, overAt, why, ...l } = JSON.parse(raw) as LostSend
     if (KEY + l.id !== key || typeof l.accountKey !== 'string' || !l.accountKey || !STATES.includes(l.state) || !(isMove(l.kind) || Object.hasOwn(ROW, l.kind))) return null
     const was = (t: unknown): t is number => Number.isFinite(t) && (t as number) >= 0 && (t as number) <= now + MINUTE
-    return { ...l, at: was(l.at) ? l.at : now - SENT_MS, ...(typeof amountUsdc === 'string' && /^\d{1,40}$/.test(amountUsdc) ? { amountUsdc } : {}), ...(typeof why === 'string' && why && why.length < 400 ? { why } : {}), ...(overAt === undefined ? {} : { overAt: was(overAt) ? overAt : now }) }
+    return { ...l, at: was(l.at) ? l.at : now - SENT_MS, ...(typeof amountUsdc === 'string' && /^\d{1,40}$/.test(amountUsdc) ? { amountUsdc } : {}), ...(typeof why === 'string' && why && why.length < 400 ? { why } : {}), ...(was(overAt) ? { overAt } : {}) }
   } catch {
     return null
   }
@@ -440,6 +440,14 @@ async function askLater(api: ApiClient, qc: QueryClient, id: string, clock: Cloc
     if (typeof said === 'object') return lostSends.drop(id)
   }
 }
+/** Those that this page asked about before it prepared the next one, and nobody could say: each time that they ended so. */
+const askedOf = new Set<string>()
+const endOf = (l: LostSend): string => `${l.id} ${l.overAt}`
+/** One of this kind ended so since this one was prepared, and was not asked about: this one is spent, and the next one asks. */
+function askFirst(what: Pick<LostSend, 'accountKey' | 'kind'>): void {
+  const l = kept().all.filter(alike(what)).find((x) => x.state === 'unchecked' && !askedOf.has(endOf(x)))
+  if (l) throw new SearchOver(lostLine(l), new ApiRequestError(409, { error: lostLine(l), code: 'ASK_FIRST' }))
+}
 /**
  * Before another one of its kind is prepared: one that could not be checked is asked about once, as whoever can prepare can answer too. What is
  * said of it is told in place of preparing: that it was sent, or that it is being checked. Null: it never was sent, or still nobody can say,
@@ -453,6 +461,8 @@ export async function beforeNext(api: ApiClient, qc: QueryClient, accountKey: st
     if (said === 'in-hand') {
       change(l.id, { state: 'lost', overAt: undefined, closed: undefined })
       askNow()
+      // Nobody asks about one whose day is over.
+      goOnLooking(api, qc, [accountKey])
       return lostCopy.checking(kind)
     }
     if (typeof said === 'object') {
@@ -460,6 +470,7 @@ export async function beforeNext(api: ApiClient, qc: QueryClient, accountKey: st
       if ((said.found as Partial<OpView>).state === 'failed') return opLine(said.found as OpView)
       return said.found === 'failed' && isMove(kind) ? lostCopy.failed[kind] : lostCopy.sent(kind, l.amountUsdc)
     }
+    if (said !== 'never' && said !== 'out') askedOf.add(endOf(l))
   }
   return null
 }
@@ -530,6 +541,7 @@ export async function approveOnce<S, T>(d: {
   const { id, accountKey, kind } = d.what
   const other = lostSends.open(accountKey, kind)
   if (other) throw new Error(lostLine(other))
+  askFirst(d.what)
   const mine = begin()
   const who = (): string | undefined => d.qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey
   const signedIn = who()
@@ -561,7 +573,7 @@ export async function approveOnce<S, T>(d: {
     if (ok === 'lock') remove((l) => l.id !== id && l.state === 'asked' && alike(d.what)(l))
     else if (!ok) shut(new Error(lostCopy.elsewhere))
   })
-  remove((l) => isOver(l) && alike(d.what)(l))
+  lostSends.dropNever(accountKey, kind)
   here.add(id)
   put({ ...d.what, at: clock.now(), state: 'asked' })
   let keep = false
@@ -574,10 +586,13 @@ export async function approveOnce<S, T>(d: {
     const others = kept().all.filter((l) => l.id !== id && !isOver(l) && alike(d.what)(l))
     const rival = others.find((l) => l.state !== 'asked')
     if (rival) throw new Error(lostLine(rival))
+    askFirst(d.what)
     if ((others.length && held !== 'lock') || mine !== epoch || who() !== signedIn || byId(id)?.state !== 'asked') throw shutError()
     // The lock is here: what another tab has asked for since does not get it, and sends nothing.
     for (const l of others) lostSends.drop(l.id)
     gone = true
+    // It takes the place of the one that nobody could say of. A prompt that is closed leaves that one.
+    remove((l) => isOver(l) && alike(d.what)(l))
     const l: LostSend = { ...d.what, at: clock.now(), state: 'sent' }
     put(l)
     d.onSend?.()
