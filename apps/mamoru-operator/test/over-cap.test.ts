@@ -39,6 +39,12 @@ const armedTries = async (acc: AccountState, n: number, ms = 10_000) => {
   while ((acc.armed?.tries ?? 0) < n && Date.now() < end) await Bun.sleep(1)
 }
 
+/** otto/mamoru#674: what a test started ends with it: an operator left on goes on asking, and logging, in the middle of the next ones. */
+const started: Operator[] = []
+afterEach(() => {
+  for (const op of started.splice(0)) op.shutdown()
+})
+
 /** A chain with one counterfactual Safe holding `usdc`: no code until the relayer sends the factory call. */
 function world(usdc: bigint, policyId: keyof typeof POLICIES = 'conservador-live-v2', extra: Partial<OperatorConfig> = {}) {
   const sent: { to: string; data?: Hex; value?: bigint }[] = []
@@ -193,6 +199,7 @@ function world(usdc: bigint, policyId: keyof typeof POLICIES = 'conservador-live
   // otto/mamoru#445: this world's heights were written at Base's old 2 s blocks; it keeps that pace.
   const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES[policyId]!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...extra } satisfies OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
+  started.push(op)
   ;(op as unknown as { retryMs: number }).retryMs = 0
   const w = { op, chain, sent, simulated, called, knobs, factory, state }
   // The chain model by default: grants enabled and revoked by the owner txs the relayer sent (see track).
@@ -2647,6 +2654,21 @@ describe('renewing the approval of a running account', () => {
       }
   }, 120_000)
 
+  test('otto/mamoru#674: a receipt that no provider serves is asked for three times, as far apart as the operator waits for the chain', async () => {
+    const { w } = await running()
+    let asked = 0
+    const o = w.op as unknown as { receiptOf(h: Hex): Promise<unknown>; client: { getTransactionReceipt(): Promise<never> } }
+    o.client.getTransactionReceipt = async () => {
+      asked++
+      throw new Error('no receipt')
+    }
+    const from = performance.now()
+    expect(await o.receiptOf(`0x${'ab'.repeat(32)}`)).toBeNull()
+    expect(asked).toBe(3)
+    // This world's operator waits for nothing. Fixed waits of 1.5 s outlived the test that did not wait for them.
+    expect(performance.now() - from).toBeLessThan(1_000)
+  })
+
   test('otto/mamoru#140: reconciliation retries on its own, with backoff, while an owner op is unresolved, and stops once it resolves', async () => {
     const { w, acc } = await running()
     const stx = `0x${'5a'.repeat(32)}` as Hex
@@ -3189,8 +3211,7 @@ describe('renewing the approval of a running account', () => {
     for (const id of stored.revokes ?? []) w.knobs.enabled.delete(id.toLowerCase())
     for (const g of stored.ownerGrants ?? []) w.knobs.enabled.add(g.permissionId.toLowerCase())
     w.knobs.logs.push({ stx: stored.safeTxHash!, hash: `0x${'ab'.repeat(32)}`, block: 80n })
-    // otto/mamoru#197: no receipt exists; the real receiptOf sleeps 1.5 s x 3 on the fake's throw, which took 4.6 of the 5 s timeout. The log is the proof here.
-    ;(w.op as unknown as { receiptOf(h: Hex): Promise<unknown> }).receiptOf = async () => null
+    // No receipt exists: the log is the proof here.
     await w.op.reconcileOwner(acc)
     expect(stored).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', txHash: `0x${'ab'.repeat(32)}` })
     expect(acc.grants.map((g) => g.permissionId)).toEqual(expect.arrayContaining((stored.ownerGrants ?? []).map((g) => g.permissionId)))
