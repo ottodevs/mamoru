@@ -8,20 +8,25 @@
 //   --from <addr>    address to price and check the balance of in a dry run without the key
 //
 // Idempotent: a factory with Base's code is not redeployed; foreign code at the address aborts. The key is read from the
-// environment only and never printed. After it lands: pin it in packages/registry/monad.json (bun run registry:pin, as
-// for any entry) and drop it from MISSING_ON_MONAD in registry.test.ts.
-import { createPublicClient, createWalletClient, defineChain, http, type Hex, type PublicClient } from 'viem'
+// environment only and never printed. After 0.2.0 lands: pin it in packages/registry/monad.json (bun run registry:pin, as
+// for any entry) and drop it from MISSING_ON_MONAD in registry.test.ts. 0.2.1 never enters the registry.
+import { createPublicClient, createWalletClient, defineChain, http, keccak256, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { MONAD_CHAIN_ID, formatMon, gasLimitFor, monadscan } from './mainnet-policies.ts'
 import { FACTORY_VERSIONS, factorySpec, observeFactory, planFactory, readSingleton } from './webauthn-factory.ts'
 
 const KEY_ENV = 'MAMORU_MONAD_DEPLOYER_KEY'
+const BASE_CHAIN_ID = 8453
 const EXPECTED_DEPLOYER = '0x40eDADDd19dCE5478BEAbF9b0cA12202Fb90d0F3' as Address
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name)
-  return i >= 0 ? process.argv[i + 1] : undefined
+  if (i < 0) return undefined
+  const value = process.argv[i + 1]
+  // A flag without its value must never fall back to the default: with --execute that would send something else.
+  if (!value || value.startsWith('--')) fail(`${name} needs a value`)
+  return value
 }
 
 const execute = process.argv.includes('--execute')
@@ -68,7 +73,11 @@ async function main(): Promise<void> {
 
   const spec = factorySpec(version)
   if (((await client.getCode({ address: spec.deployer })) ?? '0x') === '0x') fail(`CREATE2 deployer ${spec.deployer} has no code`)
-  if (((await base.getCode({ address: spec.address })) ?? '0x') === '0x') fail(`no code on Base at ${spec.address}`)
+  const baseChainId = await base.getChainId()
+  if (baseChainId !== BASE_CHAIN_ID) fail(`--base-rpc is chain id ${baseChainId}, expected ${BASE_CHAIN_ID} (Base)`)
+  const baseCode = (await base.getCode({ address: spec.address })) ?? '0x'
+  if (baseCode === '0x') fail(`no code on Base at ${spec.address}`)
+  if (keccak256(baseCode) !== spec.codeHash) fail(`Base has code of hash ${keccak256(baseCode)} at ${spec.address}, pinned ${spec.codeHash}`)
 
   const plan = planFactory(spec, await observeFactory(client, spec))
   console.log(`\n${spec.name}`)
