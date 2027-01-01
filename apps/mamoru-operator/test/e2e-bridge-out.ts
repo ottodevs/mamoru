@@ -18,6 +18,7 @@ import { anvilBinary, assertNoKeyInArgv, sanitizedEnv } from '../../../packages/
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { Lab } from '../../../packages/scenarios/fixtures/lab.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { acrossQuotes } from './across-quotes.ts'
 import { BridgeOut, L1_USDC, ACROSS_SPOKE_POOL, type Fetch } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 import { Relayer } from '../src/relayer.ts'
@@ -84,7 +85,7 @@ try {
   }
 
   let statusAnswer = { status: 'pending' } as { status: string; fillTx?: string }
-  const fetcher: Fetch = (url, init) => (url.includes('/deposit/status') ? Promise.resolve(Response.json(statusAnswer)) : fetch(url, init))
+  const fetcher: Fetch = acrossQuotes((url, init) => (url.includes('/deposit/status') ? Promise.resolve(Response.json(statusAnswer)) : fetch(url, init)))
   const relayer = new Relayer(DEV_KEY, l1, anvilUrl, 1)
   const on = () => true
   /** otto/mamoru#613: the home's owners, which BridgeOut asks for while the Safe on Ethereum is not deployed: the creation ones here. */

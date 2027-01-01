@@ -223,7 +223,8 @@ export function usdcInto(receipt: { logs: Log[] }, safe: Address): bigint {
 export const MIN_USDC = 1_000_000n
 /** Fees above this share of the amount are refused (0.5%). Across charged 1.3 bps for 150 USDC on 18 Oct. */
 export const MAX_FEE_BPS = 50n
-/** An exclusive relayer may hold the fill for at most this long (Across quoted ~3.5 min on 18 Oct). */
+/** An exclusive relayer may hold the fill for at most this long (Across quoted ~3.5 min on 18 Oct). A quote that asks for more is not refused:
+ *  the deposit is built with no exclusive relayer and no exclusivity (otto/mamoru#684, `checkQuote`). */
 export const MAX_EXCLUSIVITY_SEC = 600
 /** Fill deadlines further out than this are refused: a stuck deposit would wait that long for its refund. */
 export const MAX_FILL_DEADLINE_SEC = 24 * 3600
@@ -536,15 +537,15 @@ export function checkQuote(q: AcrossQuote, amount: bigint, nowSec: number): Depo
   if (Math.abs(quoteTimestamp - nowSec) > 600) throw bad('stale')
   if (fillDeadline < nowSec + 1800) throw bad('fill deadline too close')
   if (fillDeadline > nowSec + MAX_FILL_DEADLINE_SEC) throw bad('fill deadline too far')
-  // Only the named relayer may fill during exclusivity: a relayer that does nothing would force expiry and a refund.
-  // The SpokePool reads a small value as an offset from the deposit's block and a large one as a timestamp.
-  if (relayer === zeroAddress) {
-    if (exclusivityDeadline !== 0) throw bad('exclusivity without a relayer')
-  } else {
-    const until = exclusivityDeadline > 1_000_000_000 ? exclusivityDeadline : nowSec + exclusivityDeadline
-    if (until > nowSec + MAX_EXCLUSIVITY_SEC || until >= fillDeadline) throw bad('exclusivity too long')
-  }
-  return { amount, outputAmount: out, exclusiveRelayer: relayer, quoteTimestamp, fillDeadline, exclusivityDeadline, fillSec: Number(q.estimatedFillTimeSec) || 0 }
+  // Exclusivity (otto/mamoru#684). Only the named relayer may fill during it: a relayer that does nothing would force expiry and a refund. A quote
+  // whose exclusivity is the only thing wrong does not stop the move: the deposit is built with no exclusive relayer and exclusivityParameter 0,
+  // which depositV3 takes (it emits 0 and anyone may fill at once; a non-zero parameter with no relayer is what it reverts on, InvalidExclusiveRelayer).
+  // What is kept is an exclusivity that is a timestamp ahead of now, inside MAX_EXCLUSIVITY_SEC of now (so always before the fill deadline, which is at least 30 minutes away). The SpokePool reads
+  // a parameter up to a year of seconds (MAX_EXCLUSIVITY_PERIOD_SECONDS, 31,536,000) as an offset from the deposit's block, so such a value is always
+  // behind `nowSec` here and is dropped: its event would carry the block's time plus the offset, not what was signed. A timestamp that is past binds
+  // nobody (`_fillIsExclusive` is `deadline >= now`). Everything else above is checked as before.
+  const keeps = relayer !== zeroAddress && exclusivityDeadline > nowSec && exclusivityDeadline <= nowSec + MAX_EXCLUSIVITY_SEC
+  return { amount, outputAmount: out, exclusiveRelayer: keeps ? relayer : zeroAddress, quoteTimestamp, fillDeadline, exclusivityDeadline: keeps ? exclusivityDeadline : 0, fillSec: Number(q.estimatedFillTimeSec) || 0 }
 }
 
 /** approve exactly the amount, then depositV3. depositV3 pulls the whole allowance, so none is left behind. */

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, BridgeOut, bridgeOutRelayerNeed, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
+import { ACROSS_SPOKE_POOL, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -40,14 +40,72 @@ describe('bridge-out quote check (#133)', () => {
     expect(refused(good({ outputAmount: String(AMOUNT + 1n), totalRelayFee: { total: '-1' } }))).toContain('out of range')
   })
 
-  test('an exclusive relayer may hold the fill for minutes, not until the deadline', () => {
-    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0'
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 208 }))).toBe('accepted')
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: 120 }))).toBe('accepted')
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 }))).toContain('exclusivity too long')
-    expect(refused(good({ exclusiveRelayer: relayer, exclusivityDeadline: 3600 }))).toContain('exclusivity too long')
-    expect(refused(good({ exclusivityDeadline: 60 }))).toContain('exclusivity without a relayer')
+  test('an exclusive relayer may hold the fill for minutes; anything else in the exclusivity is dropped, not refused (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0' as const
+    const none = { exclusiveRelayer: '0x0000000000000000000000000000000000000000', exclusivityDeadline: 0 } as const
+    const built = (over: Partial<AcrossQuote>) => {
+      const d = checkQuote(good(over), AMOUNT, NOW)
+      return { exclusiveRelayer: d.exclusiveRelayer, exclusivityDeadline: d.exclusivityDeadline }
+    }
+    // kept: a timestamp a few minutes away, before the fill deadline
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 208 })).toEqual({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 208 })
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + MAX_EXCLUSIVITY_SEC })).toEqual({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + MAX_EXCLUSIVITY_SEC })
+    // dropped, the deposit goes out with no relayer and no exclusivity: a long timestamp, a long offset, an offset at all (the event would not match it),
+    // as long as the fill deadline, later than it, and a value with no relayer (depositV3 reverts on that)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + MAX_EXCLUSIVITY_SEC + 1 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 3600 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 120 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 31_536_000 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 - 1, fillDeadline: String(NOW + 4 * 3600) })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 1800 + 5, fillDeadline: String(NOW + 1800 + 5) })).toEqual(none) // as long as the fill deadline
+    expect(built({ exclusivityDeadline: 60 })).toEqual(none)
+    expect(built({ exclusivityDeadline: NOW + 100 })).toEqual(none)
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 0 })).toEqual(none)
+    // a timestamp that is already past (what the contract reads as one: above a year of seconds) binds nobody: dropped
+    expect(built({ exclusiveRelayer: relayer, exclusivityDeadline: 500_000_000 })).toEqual(none)
     expect(refused(good({ fillDeadline: String(NOW + 3 * 86_400) }))).toContain('fill deadline too far')
+  })
+
+  test('a quote whose exclusivity is long still meets every other limit (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0' as const
+    const long = { exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 }
+    expect(refused(good({ ...long }))).toBe('accepted')
+    expect(refused(good({ ...long, totalRelayFee: { total: '1' } }))).toContain('fee does not match')
+    const over = (AMOUNT * (MAX_FEE_BPS + 1n)) / 10_000n
+    expect(refused(good({ ...long, outputAmount: String(AMOUNT - over), totalRelayFee: { total: String(over) } }))).toContain('fee too high')
+    expect(refused(good({ ...long, outputAmount: String(AMOUNT + 1n), totalRelayFee: { total: '-1' } }))).toContain('out of range')
+    expect(refused(good({ ...long, timestamp: String(NOW - 3600) }))).toContain('stale')
+    expect(refused(good({ ...long, fillDeadline: String(NOW + 60) }))).toContain('fill deadline too close')
+    expect(refused(good({ ...long, fillDeadline: String(NOW + 3 * 86_400) }))).toContain('fill deadline too far')
+    expect(refused(good({ ...long, spokePoolAddress: '0x000000000000000000000000000000000000dEaD' }))).toContain('unexpected contract')
+    expect(refused(good({ ...long, isAmountTooLow: true }))).toStartWith('BRIDGE_AMOUNT_TOO_LOW')
+    expect(refused(good({ ...long, exclusivityDeadline: Number.NaN }))).toContain('malformed')
+  })
+
+  test('the deposit with no relayer and no exclusivity is what the SpokePool gets, and its event comes back as signed (#684)', () => {
+    const relayer = '0xFD03AbCAdaF3F930fA4E37Eb2f6ea3A44a41b7F0' as const
+    const d = checkQuote(good({ exclusiveRelayer: relayer, exclusivityDeadline: NOW + 4 * 3600 }), AMOUNT, NOW)
+    const safe = '0x5a7e00000000000000000000000000000000003C' as const
+    const call = bridgeCalls(safe, d)[1]!
+    const { args } = decodeFunctionData({ abi: spokePoolAbi, data: call.data }) as unknown as { args: readonly unknown[] }
+    expect(args[7]).toBe('0x0000000000000000000000000000000000000000') // exclusiveRelayer
+    expect(args[10]).toBe(0) // exclusivityParameter
+    const word = (a: string) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}` as const
+    const ev = spokePoolAbi.find((x) => x.type === 'event' && x.name === 'FundsDeposited') as unknown as { inputs: { name: string; type: string; indexed?: boolean }[] }
+    const event = (relayerWord: string) => {
+      const values: Record<string, unknown> = { inputToken: word(L1_USDC), outputToken: word(BASE_USDC), inputAmount: d.amount, outputAmount: d.outputAmount, quoteTimestamp: d.quoteTimestamp, fillDeadline: d.fillDeadline, exclusivityDeadline: 0, depositor: word(safe), recipient: word(safe), exclusiveRelayer: relayerWord, message: '0x' }
+      const plain = ev.inputs.filter((i) => !i.indexed)
+      return {
+        address: ACROSS_SPOKE_POOL,
+        topics: encodeEventTopics({ abi: spokePoolAbi, eventName: 'FundsDeposited', args: { destinationChainId: 8453n, depositId: 7n, depositor: word(safe) } }),
+        data: encodeAbiParameters(plain as never, plain.map((i) => values[i.name]) as never),
+      }
+    }
+    expect(depositIdFrom({ logs: [event(word('0x0000000000000000000000000000000000000000')) as never] }, safe, d)).toBe('7')
+    // the same event with the relayer the quote named is not the deposit that was signed
+    expect(depositIdFrom({ logs: [event(word(relayer)) as never] }, safe, d)).toBeNull()
   })
 
   test('refuses a stale quote, a close fill deadline, malformed fields, and an amount Across calls too low', () => {
