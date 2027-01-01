@@ -45,8 +45,8 @@ test.beforeEach(async ({ page, context }) => {
     const req = route.request()
     const url = new URL(req.url())
     const body = req.postDataBuffer()
-    // The two nodes of Base that the browser asks itself.
-    const node = ['mainnet.base.org', 'base-rpc.publicnode.com'].indexOf(url.host) + 1
+    // The three nodes of Base that the browser asks itself.
+    const node = ['mainnet.base.org', 'base-rpc.publicnode.com', 'gateway.tenderly.co'].indexOf(url.host) + 1
     if (node) {
       const said = await fetch(`${base}/__node/${node}`, { method: 'POST', body: new Uint8Array(body!) })
       return route.fulfill({ status: said.status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: await said.text() })
@@ -216,15 +216,15 @@ test('an account with a Safe elsewhere, or with a recovery that waits: said, and
   expect((await state()).requests).toBe(0)
 })
 
-test('Base itself says that another request comes next, or one of its nodes does not answer: nothing is signed, and the passkey is kept', async ({ page }) => {
+test('Base itself says that another request comes next, or no two of its nodes say the same: nothing is signed, and the passkey is kept; one that is down stops nobody', async ({ page }) => {
   await toStart(page, first.named, first.file)
-  for (const [node, text] of [[1, 'so the request was not signed'], [null, 'The account could not be read, so nothing was sent.']] as const) {
-    await tell({ node })
+  for (const [nodes, text] of [[[1, 1, 0], 'so the request was not signed'], [[0, 1, null], 'The account could not be read, so nothing was sent.']] as const) {
+    await tell({ nodes })
     await page.getByTestId('recover-start').click()
     await expect(problem(page)).toContainText(text, { timeout: 30_000 })
     expect((await state()).requests).toBe(0)
   }
-  await tell({ node: 0 })
+  await tell({ nodes: [null, 0, 0] })
   await page.getByTestId('recover-start').click()
   await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
 })

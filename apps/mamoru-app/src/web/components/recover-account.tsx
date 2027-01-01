@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
-import { accountOf, accountOfKit, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, mayHoldMoney, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, mayHoldMoney, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
 import { knownOwners } from '../lib/recovery-owners.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
@@ -688,7 +688,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
 
 function Network({ t, ended, onRecover }: { t: RecoveryTarget; ended: boolean; onRecover: (() => void) | undefined }) {
   const says = networkSays(t, ended)
-  const state = says?.state ?? (t.state === 'waiting' && t.executeAfter ? copy.until(whenText(t.executeAfter)) : copy.net[t.state])
+  const state = says?.state ?? (t.state === 'waiting' && dated(t) ? copy.until(whenText(t.executeAfter!)) : copy.net[t.state])
   return (
     <li data-tone={t.state === 'done' ? 'in' : says?.risk || t.state === 'taken' ? 'no' : undefined} data-testid={`recover-net-${t.chainId}`}>
       <b>{t.network}</b>

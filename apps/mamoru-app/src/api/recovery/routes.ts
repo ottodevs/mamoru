@@ -255,9 +255,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
   /** Told once the challenge is used: the same request again is never answered with this. */
   const unreadable = (c: Context<AppEnv>) => apiError(c, 503, 'The account could not be read just now, and nothing was sent. Start again in a minute.', 'CHAIN_UNREADABLE')
   // The owners that one Safe alone would get are not those of the home now. Before the operator has the request, signed or not.
-  const ownersDiffer = (c: Context<AppEnv>, row: AccountRow) => {
+  const ownersDiffer = (c: Context<AppEnv>, row: AccountRow, than: string) => {
     // For half an hour after a change of them it is nothing; for longer, the operator or a provider is behind or wrong.
-    console.warn(`guardian-recovery alone: ${row.account_key.slice(0, 8)}: the operator names other owners than its home has now`)
+    console.warn(`guardian-recovery alone for ${row.account_key}: its home has other owners now than ${than}`)
     return apiError(c, 503, 'Mamoru named other signers than your account has now, so nothing was sent. If they were changed just now, try again in half an hour.', 'RECOVERY_OWNERS_DIFFER')
   }
   const notKnown = (c: Context<AppEnv>) => apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
@@ -573,7 +573,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const own = asked.chainId === MONAD ? await designCRow(db, row) : row
     if (!own || !isAddressEqual(getAddress(own.address), asked.safe)) {
       // By what was asked alone, before the operator said anything: nobody is called for it.
-      console.log(`guardian-recovery alone: ${row.account_key.slice(0, 8)}: no Safe of the account on chain ${asked.chainId} was asked for`)
+      console.log(`guardian-recovery alone for ${row.account_key}: what was asked for on chain ${asked.chainId} is no Safe of it`)
       return notThat()
     }
     const now = await homeNow(c, row)
@@ -583,7 +583,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const alone = aloneRecoveryOf(parsed(r.text), asked)
     if (!alone) return refused('not that Safe and the owners of its home')
     // The operator reads them in a final block and this Worker now: after a change they differ until that block is final.
-    if (!sameOwnerSet(alone, now.home)) return ownersDiffer(c, row)
+    if (!sameOwnerSet(alone, now.home)) return ownersDiffer(c, row, 'the operator names')
     const why = await notAsListed(c, [alone.target], guardian)
     if (why === 'unread') return unreadable(c)
     if (why) return refused(why)
@@ -627,7 +627,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const home = await homeNow(c, row)
     if (!home) return unreadable(c)
     // Changed since they were named, whatever the operator makes of it.
-    if (!sameOwnerSet(alone, home.home)) return ownersDiffer(c, row)
+    if (!sameOwnerSet(alone, home.home)) return ownersDiffer(c, row, 'the file signed for')
     const r = await operatorPost(c, row, 'guardian-recovery/alone/start', JSON.stringify({ ...alone, guardian, proof, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain, signature: body.signature, passkeys: home.passkeys }))
     if (r instanceof Response) return unknown(c)
     if (r.status !== 200) return refusedBy(r, RECOVERY_ALONE_REFUSALS) ? pass(r) : unknown(c)

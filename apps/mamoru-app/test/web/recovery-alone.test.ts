@@ -35,7 +35,7 @@ describe('one Safe recovered alone, browser (#613)', () => {
     let yes = true
     const asked: OwnerSet[] = []
     const read: unknown[] = []
-    let says: boolean | Error = true
+    let says: 'same' | 'behind' | 'other' | Error = 'same'
     const go = (over: Partial<Parameters<typeof recoverOneSafe>[0]> = {}) =>
       recoverOneSafe({
         account: SAFE,
@@ -56,9 +56,9 @@ describe('one Safe recovered alone, browser (#613)', () => {
           if (home instanceof Error) throw home
           return home
         },
-        chain: async (safes, guardian) => {
+        chain: async (named, guardian) => {
           steps.push('networks')
-          read.push([safes, guardian])
+          read.push([named, guardian])
           if (says instanceof Error) throw says
           return says
         },
@@ -100,12 +100,12 @@ describe('one Safe recovered alone, browser (#613)', () => {
     }
     // otto/mamoru#642: the network of that Safe says something else of it than Mamoru, or nobody knows. Nothing of it is signed.
     home = { owners: [NEW, K2], threshold: 1 }
-    expect(read.at(-1)).toEqual([[alone.target], f.address])
-    for (const [other, want] of [[false, 'BUILD_MISMATCH'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
+    expect(read.at(-1)).toEqual([{ targets: [alone.target] }, f.address])
+    for (const [other, want] of [['other', 'BUILD_MISMATCH'], ['behind', 'RECOVERY_NETWORK_BEHIND'], [new Error('down'), 'CHAIN_UNREADABLE']] as const) {
       says = other
       expect(await again()).toEqual([want, 'networks'])
     }
-    says = true
+    says = 'same'
     // Base is not read, or there are too many of them: the file is not opened, and Mamoru is asked nothing.
     for (const [e, want] of [[new Error('down'), 'CHAIN_UNREADABLE'], [Object.assign(new Error('11 owners'), { code: 'RECOVERY_TOO_MANY_OWNERS' }), 'RECOVERY_TOO_MANY_OWNERS']] as const) {
       home = e
@@ -136,22 +136,24 @@ describe('one Safe recovered alone, browser (#613)', () => {
     expect(await again({ password: 'not that one, no' })).toEqual(['wrong-password', 'challenge'])
   })
 
-  test('the home is read from two nodes that say the same, each in one block that is final; what is not the owners of a Safe is no answer', async () => {
+  test('the home is as two nodes say that say the same, each in one block that is final; what is not the owners of a Safe is no answer', async () => {
     const asked: unknown[] = []
     const client = (owners: Address[], threshold: bigint, number: bigint | null = 77n) =>
       ({ getBlock: async (o: unknown) => (asked.push(o), { number }), readContract: async (o: { functionName: string; address: Address; blockNumber: bigint }) => (asked.push([o.functionName, o.address, o.blockNumber]), o.functionName === 'getOwners' ? owners : threshold) }) as unknown as PublicClient
     const two = (a: PublicClient, b = a) => homeOwners(SAFE, [a, b])
     // Each in its own block, and in the order that it gives them.
-    expect(await two(client([NEW, K2], 2n), client([K2, NEW], 2n, 76n))).toEqual({ owners: [NEW, K2], threshold: 2 })
+    expect(await two(client([NEW, K2], 2n), client([K2, NEW], 2n, 76n)).catch(String)).toEqual({ owners: [NEW, K2], threshold: 2 })
     expect(asked.map((a) => JSON.stringify(a, (_, v: unknown) => (typeof v === 'bigint' ? Number(v) : v))).sort()).toEqual([[{ blockTag: 'finalized' }, { blockTag: 'finalized' }], ['getOwners', 'getThreshold'].flatMap((f) => [76, 77].map((n) => [f, SAFE, n]))].flat().map((a) => JSON.stringify(a)).sort())
-    await expect(two(client([NEW], 2n))).rejects.toThrow('not the owners')
-    await expect(two(client([], 0n))).rejects.toThrow('not the owners')
-    await expect(two(client([NEW], 1n, null))).rejects.toThrow('no final block')
-    // One of them alone is not enough, whichever it is: it says others, or does not answer, or is the only one.
+    const none = 'no two nodes of a network say the same'
+    for (const bad of [client([NEW], 2n), client([], 0n), client([NEW], 1n, null)]) await expect(two(bad)).rejects.toThrow(none)
+    // One of them alone is not enough, whichever it is: it says others, or does not answer, or is the only one. With a third one, two are.
     const down = { getBlock: () => Promise.reject(new Error('down')) } as unknown as PublicClient
     const good = client([NEW, K2], 1n)
-    for (const [bad, why] of [[client([NEW], 1n), 'the same owners'], [client([NEW, K2], 2n), 'the same owners'], [client([NEW, at('ee')], 1n), 'the same owners'], [down, 'down']] as const) for (const pair of [[good, bad], [bad, good]] as const) await expect(two(...pair)).rejects.toThrow(why)
-    await expect(homeOwners(SAFE, [good])).rejects.toThrow('the same owners')
+    for (const bad of [client([NEW], 1n), client([NEW, K2], 2n), client([NEW, at('ee')], 1n), down]) {
+      for (const pair of [[good, bad], [bad, good]] as const) await expect(two(...pair)).rejects.toThrow(none)
+      for (const three of [[bad, good, good], [good, bad, good], [good, good, bad]]) expect(await homeOwners(SAFE, three)).toEqual({ owners: [NEW, K2], threshold: 1 })
+    }
+    for (const few of [[good], []]) await expect(homeOwners(SAFE, few)).rejects.toThrow(none)
     // More than one Safe alone is given: said as that when both say it, however they say it.
     const of = (n: number) => client(Array.from({ length: n }, (_, i) => at((i + 16).toString(16))), 1n)
     expect(await two(of(10)).then((s) => s.owners.length, String)).toBe(10)
@@ -188,7 +190,7 @@ describe('the client of the screens', () => {
       if (url.startsWith('https://')) {
         nodes.add(new URL(url).hostname)
         // And Ethereum, of the Safe that is recovered there.
-        const there = nodeSays(body, { module: LONG, guardian, nonce: 2n })
+        const there = nodeSays(body, { chainId: 1, module: LONG, guardian, nonce: 2n })
         if (there) return there
         const word = (n: bigint) => n.toString(16).padStart(64, '0')
         const owners = [NEW, K2].map((o) => word(BigInt(o))).join('')
@@ -201,7 +203,7 @@ describe('the client of the screens', () => {
     }) as unknown as typeof fetch
     const one = () => recoveryClient.one({ account: SAFE, target: { chainId: 1, safe: SAFE }, file, password: PASSWORD, owners: async (set) => set.owners.length === 2 })
     expect(await one()).toEqual({ attempt: first.attempt, progress } as never)
-    expect([paths, savedAttempt(), nodes.size]).toEqual([['challenge', 'alone', 'alone/start'], first, 4])
+    expect([paths, savedAttempt(), nodes.size]).toEqual([['challenge', 'alone', 'alone/start'], first, 5])
     paths.length = 0
     last = () => new Response('', { status: 502 })
     const lost = await one().catch((e: unknown) => e)

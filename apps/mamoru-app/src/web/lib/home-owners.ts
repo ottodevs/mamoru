@@ -3,16 +3,15 @@
 import { parseAbi } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { MOST_OWNERS, ownerSetOf, sameOwnerSet, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
-import { nodesOf, type Node } from './recovery-nodes.ts'
+import { nodesOf, twoSay, type Node } from './recovery-nodes.ts'
 
 const safeAbi = parseAbi(['function getOwners() view returns (address[])', 'function getThreshold() view returns (uint256)'])
 
-/** As every one of the nodes says. Throws when one of them does not answer or says others, or that is no Safe; with its own code when all of them say that they are too many. */
+/** As two of the nodes say. Throws when no two of them say the same, or that is no Safe; with its own code when they say that they are too many. */
 export async function homeOwners(account: Address, of: readonly Node[] = nodesOf(8453)): Promise<OwnerSet> {
-  const [first, ...rest] = await Promise.all(of.map((node) => ownersAt(account, node)))
-  if (rest.length && [first, ...rest].every((set) => set === 'many')) throw Object.assign(new Error('more owners than one Safe alone is given'), { code: 'RECOVERY_TOO_MANY_OWNERS' })
-  if (!first || first === 'many' || !rest.length || !rest.every((set) => set !== 'many' && sameOwnerSet(set, first))) throw new Error('the nodes of Base do not say the same owners')
-  return first
+  const set = await twoSay(of, (node) => ownersAt(account, node), (a, b) => (a === 'many' || b === 'many' ? a === b : sameOwnerSet(a, b)))
+  if (set === 'many') throw Object.assign(new Error('more owners than one Safe alone is given'), { code: 'RECOVERY_TOO_MANY_OWNERS' })
+  return set
 }
 
 /** In the block that this node has as final. */

@@ -608,8 +608,8 @@ export class GuardianRecoveryRelay {
   /**
    * RC-22: what this Safe is to a recovery by `guardian`. A target holds the file, alone or beside the team's Safe, waits for nothing
    * and can have a new passkey as its owner; it carries what its request is signed for. One that does not hold the file, or where no new
-   * passkey can sign, is left out. So is one that has another guardian beside it, which Mamoru did not add: refused, it would hold back the
-   * home's recovery for good. `home`: nothing starts without it, so nobody asks if it has money when it would be left out.
+   * passkey can sign, is left out. So is one that the file alone does not recover, for another guardian that Mamoru did not add, for two that have to
+   * ask, or for two modules: refused, it would hold back the home's recovery for good. `home`: nothing starts without it, so nobody asks if it has money when it would be left out.
    */
   async standing(safe: Address, guardian: Address, home = false): Promise<SafeForRecovery> {
     const at = { chainId: this.deps.chainId as SafeChainId, safe }
@@ -621,7 +621,12 @@ export class GuardianRecoveryRelay {
       if (!factory) return await out('no-passkey-signer')
       // Two of them on is nothing Mamoru did, and the file can be a guardian on either.
       const others = async (): Promise<SafeForRecovery> => (home ? { kind: 'refused', ...at, why: 'guardians' } : await out('other-guardians'))
-      if (r.recoveryModulesOn.length > 1) return await others()
+      if (r.recoveryModulesOn.length > 1) {
+        const each = await Promise.all(r.recoveryModulesOn.map((m) => this.read(safe, undefined, m)))
+        const unread = each.find((x) => x.kind !== 'safe')
+        if (unread) throw new Error(unread.kind === 'unread' ? unread.error : 'the Safe reads as not deployed')
+        return await (each.some((x) => x.kind === 'safe' && x.guardians.some((g) => isAddressEqual(g, guardian))) ? others() : out('no-file'))
+      }
       if (!r.moduleEnabled || !r.guardians.some((g) => isAddressEqual(g, guardian))) return await out('no-file')
       // Before what waits there: the other guardian can ask for one after another, and the home would wait for each of them.
       if (!home && !this.recovers(r, guardian)) return await others()

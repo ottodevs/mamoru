@@ -217,7 +217,7 @@ const BUSY = 'this account is being updated or a recovery already waits, try aga
 const netOf = (chainId: number) => SAFE_NETWORKS[chainId as SafeChainId] ?? `chain ${chainId}`
 /** Why nothing can start on a Safe that holds the file, in the code and the words of a refusal. */
 const cannotStart = (why: 'waits' | 'guardians', net: string): [code: string, message: string] =>
-  why === 'waits' ? ['RECOVERY_PENDING', `a recovery is already waiting on ${net}`] : ['RECOVERY_OTHER_GUARDIANS', `your account on ${net} has another recovery method beside this file: nothing was sent`]
+  why === 'waits' ? ['RECOVERY_PENDING', `a recovery is already waiting on ${net}`] : ['RECOVERY_OTHER_GUARDIANS', `this file alone does not recover your account on ${net}: nothing was sent`]
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 const isOver = (on: { chainId: number }[]) => `its request on ${on.map((t) => netOf(t.chainId)).join(', ')} is over`
 

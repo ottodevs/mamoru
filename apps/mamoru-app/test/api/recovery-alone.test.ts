@@ -210,7 +210,7 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     const notes = spyOn(console, 'log').mockImplementation(() => {})
     try {
       expect([...(await ask(monad)), w.seen.length - before]).toEqual([502, 'BUILD_MISMATCH', false, 0, 0])
-      expect(notes.mock.calls).toEqual([[`guardian-recovery alone: ${w.acc.accountKey.slice(0, 8)}: no Safe of the account on chain 143 was asked for`]])
+      expect(notes.mock.calls).toEqual([[`guardian-recovery alone for ${w.acc.accountKey}: what was asked for on chain 143 is no Safe of it`]])
     } finally {
       notes.mockRestore()
     }
@@ -237,7 +237,7 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     }
     // In any order.
     expect(await told(() => ask({ ...alone, owners: [K2, owner] }))).toEqual([[200, undefined, true], []])
-    const others = [`guardian-recovery alone: ${w.acc.accountKey.slice(0, 8)}: the operator names other owners than its home has now`]
+    const others = [`guardian-recovery alone for ${w.acc.accountKey}: its home has other owners now than the operator names`]
     for (const other of [{ owners: [owner] }, { owners: [owner, NOBODY] }, { threshold: 2 }]) expect(await told(() => ask({ ...alone, ...other }))).toEqual([[503, 'RECOVERY_OWNERS_DIFFER', false], others])
     // The home changed since the final block that the operator read, and then that one has it too.
     w.chain.needs = 2
@@ -333,7 +333,7 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       gone(w, c.nonce)
       return r
     }
-    const refused = [[503, 'RECOVERY_OWNERS_DIFFER', 0], [`guardian-recovery alone: ${w.acc.accountKey.slice(0, 8)}: the operator names other owners than its home has now`]]
+    const refused = [[503, 'RECOVERY_OWNERS_DIFFER', 0], [`guardian-recovery alone for ${w.acc.accountKey}: its home has other owners now than the file signed for`]]
     expect(await told(() => start(() => (w.chain.needs = 2)))).toEqual(refused as never)
     w.chain.needs = 1
     expect(await told(() => start(() => (w.chain.owners = [owner])))).toEqual(refused as never)

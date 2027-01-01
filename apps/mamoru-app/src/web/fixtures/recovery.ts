@@ -14,10 +14,10 @@ export type RecoveryCase = (typeof RECOVERY_CASES)[number]
 export const FIXTURE_PASSKEY = { credentialId: 'Zml4dHVyZS1uZXctcGFzc2tleQ', x: '0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296', y: '0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5' } as const
 const DAY = 86_400_000
 const DAYS = 14
-/** One with another guardian and nothing that Mamoru reads, and one that is empty. */
+/** One with nothing that Mamoru reads, and one with money. */
 const LEFT_OUT: LeftOutSafe[] = [
   { chainId: 1, network: 'Ethereum', safe: FIXTURE_ADDRESS as Address, reason: 'other-guardians', hasMoney: false },
-  { chainId: 143, network: 'Monad', safe: FIXTURE_ADDRESS as Address, reason: 'no-passkey-signer', hasMoney: false },
+  { chainId: 143, network: 'Monad', safe: FIXTURE_ADDRESS as Address, reason: 'no-passkey-signer', hasMoney: true },
 ]
 const failed = (code: string, message = code) => Object.assign(new Error(message), { code })
 

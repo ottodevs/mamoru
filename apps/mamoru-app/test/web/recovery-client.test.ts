@@ -74,8 +74,11 @@ beforeEach(() => {
     },
   })
   globalThis.fetch = (async (path: string, init: RequestInit) => {
-    // Base, asked by the browser itself: it says what Mamoru says.
-    if (!ownCall(path)) return nodeSays(JSON.parse(String(init?.body ?? '{}')), { module: RECOVERY_MODULE, guardian, nonce: 0n }) ?? notOurs(path)
+    // The networks, asked by the browser itself: Base says what Mamoru says, and no other one has the file.
+    if (!ownCall(path)) {
+      const chainId = /base/.test(path) ? 8453 : /monad/.test(path) ? 143 : 1
+      return nodeSays(JSON.parse(String(init?.body ?? '{}')), { chainId, module: RECOVERY_MODULE, guardian: chainId === 8453 ? guardian : owner, nonce: 0n }) ?? notOurs(path)
+    }
     const body = JSON.parse(String(init.body)) as Record<string, unknown>
     calls.push({ path, body })
     asked = true

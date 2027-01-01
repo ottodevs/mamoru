@@ -17,7 +17,9 @@ import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } fro
 import { base64urlDecode, isPasskeyCancel } from './passkey-sign.ts'
 import { base64url } from './passkey.ts'
 import { mayHoldMoney, type LeftOutSafe, type RecoveryStart } from './recovery-flow.ts'
-import type { asNamed, SignedFor } from './recovery-nodes.ts'
+import type { asNamed, Named } from './recovery-nodes.ts'
+
+const BASE = 8453
 
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 
@@ -115,12 +117,12 @@ function signDigest(key: Uint8Array, digest: Hex): Hex {
 }
 
 /**
- * The prepared request is exactly the one asked for: this account, one of the challenge's chains, this file, this
+ * The prepared request is exactly the one asked for: this account on Base, which the page speaks of, this file, this
  * passkey's owner, on a module whose wait is the one the signed text said, and a hash this browser computes itself. Throws when
  * it is not; the request is not signed then. The module it is signed for.
  */
 export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian: Address, newOwner: Address): Address {
-  const registry = c.chainIds.includes(t.chainId) ? registryFor(t.chainId) : null
+  const registry = t.chainId === BASE && c.chainIds.includes(BASE) ? registryFor(BASE) : null
   const module = registry && preparedModule(t.module, registry)
   const ok =
     !!module &&
@@ -137,18 +139,20 @@ export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian:
 
 /**
  * otto/mamoru#642 (spec 018 RC-20): each network says itself, by two nodes, that the file is a guardian of that Safe now and which request
- * comes next, before the file signs one. By Mamoru's word alone it could sign one for later, good when this recovery is long over.
+ * comes next, before the file signs one. By Mamoru's word alone it could sign one for later, good when this recovery is long over. And that a Safe
+ * that stays behind is not one that the file recovers.
  */
-async function onChain(safes: readonly SignedFor[], guardian: Address, read: StartOptions['chain']): Promise<void> {
-  const same = await (read ?? (async (...a) => (await import('./recovery-nodes.ts')).asNamed(...a)))(safes, guardian).catch(() => {
+async function onChain(named: Named, guardian: Address, read: StartOptions['chain']): Promise<void> {
+  const is = await (read ?? (async (...a) => (await import('./recovery-nodes.ts')).asNamed(...a)))(named, guardian).catch(() => {
     throw new RecoveryRequestError('CHAIN_UNREADABLE', 'The account could not be read from its networks. The request was not signed.')
   })
-  if (!same) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru prepared something other than what the networks say of this account. The request was not signed.')
+  if (is === 'behind') throw new RecoveryRequestError('RECOVERY_NETWORK_BEHIND', 'A network does not show yet what Mamoru saw of this account. The request was not signed.')
+  if (is !== 'same') throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru prepared something other than what the networks say of this account. The request was not signed.')
 }
 
 export const askChallenge = async (account: Address, send: Post = post): Promise<RecoveryChallenge> => (await send('/api/recovery/challenge', { account })) as RecoveryChallenge
 
-type StartOptions = { challenge?: RecoveryChallenge; preparing?: () => void; sending?: (attempt: string) => void; account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: typeof assertNewPasskey; /** What the networks say of the Safes that the file is about to sign for. */ chain?: (...a: [safes: readonly SignedFor[], guardian: Address]) => ReturnType<typeof asNamed> } & Progress
+type StartOptions = { challenge?: RecoveryChallenge; preparing?: () => void; sending?: (attempt: string) => void; account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: typeof assertNewPasskey; /** What the networks say of what Mamoru named. */ chain?: (...a: [named: Named, guardian: Address]) => ReturnType<typeof asNamed> } & Progress
 
 /** What every start begins with: whose file it is, and a challenge of this site for this account. */
 async function opening(opts: Pick<StartOptions, 'post' | 'file' | 'challenge' | 'account' | 'host'>): Promise<{ send: Post; guardian: Address; c: RecoveryChallenge }> {
@@ -184,7 +188,7 @@ export async function startRecoveryWithFile(opts: StartOptions): Promise<Recover
       opts.preparing?.()
       const t = (await send('/api/recovery/prepare', { account: c.account, nonce: c.nonce, guardian, newPasskey: { ...opts.newPasskey, assertion }, proof })) as RecoveryToSign
       const module = checkPrepared(t, c, guardian, newOwner)
-      await onChain([{ chainId: t.chainId as SafeChainId, safe: c.account, module, recoveryNonce: t.recoveryNonce }], guardian, opts.chain)
+      await onChain({ targets: [{ chainId: BASE, safe: c.account, module, recoveryNonce: t.recoveryNonce }] }, guardian, opts.chain)
       return { chainId: t.chainId, prepareId: t.prepareId, signature: signDigest(key, t.recoveryHash) }
     },
     opts,
@@ -212,11 +216,11 @@ export async function startEveryRecovery(opts: StartOptions & { leaveOut: (safes
       opts.preparing?.()
       const list = recoveryTargetsOf(await send('/api/recovery/targets', { account: c.account, nonce: c.nonce, guardian, proof: sign(fileProofMessage(said)) }), c.account)
       if (!list) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru listed something other than the Safes of this account. The request was not signed.')
-      await onChain(list.targets, guardian, opts.chain)
+      await onChain(list, guardian, opts.chain)
       if (list.leftOut.some(mayHoldMoney)) {
         if (!(await opts.leaveOut(list.leftOut.map((s) => ({ ...s, network: SAFE_NETWORKS[s.chainId] }))))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
         // That question has no time limit, and the networks go on meanwhile.
-        await onChain(list.targets, guardian, opts.chain)
+        await onChain(list, guardian, opts.chain)
       }
       return {
         proof: sign(everyRecoveryMessage({ ...said, newOwner, ...list })),
@@ -278,7 +282,7 @@ export async function recoverOneSafe(opts: AloneOptions): Promise<RecoveryStart>
       if (!alone) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru answered about something other than this account. The request was not signed.')
       // Changed a few minutes ago, or not the home's at all: either way they are not what the chain says.
       if (!sameOwnerSet(alone, home)) throw new RecoveryRequestError('RECOVERY_OWNERS_DIFFER', 'Mamoru named other owners than your account has. The request was not signed.')
-      await onChain([alone.target], guardian, opts.chain)
+      await onChain({ targets: [alone.target] }, guardian, opts.chain)
       return { proof: sign(aloneRecoveryMessage({ ...alone, ...said })), signature: signDigest(key, aloneRequestHash(alone)) }
     },
     opts,

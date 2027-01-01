@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress } from 'viem'
 import { FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { progressFixture, RECOVERY_CASES } from '../../src/web/fixtures/recovery.ts'
-import { accountOf, accountOfKit, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
+import { accountOf, accountOfKit, dated, dayOf, dayText, endOf, forgetAttempt, isEnd, isRecoveryFile, isSpent, keepEnd, keepPasskey, keptPasskey, listOf, mayArrive, networkSays, recoveryCopy, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, stillOut, strokeOf } from '../../src/web/lib/recovery-flow.ts'
 
 // otto/mamoru#497: what the recovery screens decide with no key, no prompt and no request.
 
@@ -60,7 +60,7 @@ describe('what went wrong', () => {
     expect(recoveryProblem(coded('PASSKEY_CANCELLED'), false).text).toContain('No passkey was made')
   })
   test('the message of an error is never shown: it may carry what it was given', () => {
-    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS']) {
+    for (const code of ['BUILD_MISMATCH', 'PASSKEY_FAILED', 'PASSKEY_UNSUPPORTED', 'RECOVERY_STALE', 'RECOVERY_PENDING', 'RECOVERY_TARGET_REFUSED', 'RECOVERY_OTHER_GUARDIANS', 'RECOVERY_NETWORK_BEHIND']) {
       const { text } = recoveryProblem(coded(code, 'hunter2'), false)
       expect(text).not.toContain('hunter2')
       expect(text).not.toBe('The recovery could not be started. Try again.')
@@ -193,7 +193,7 @@ describe('the wait', () => {
     }
     expect(says('waiting', false)).toBeNull()
     expect(says('waiting', true)).toEqual(['Still waiting', `Mamoru will not finish it, but from ${dayText(t!.executeAfter!)} anyone can, until a signer cancels it here too.`, true])
-    expect(networkSays({ ...t!, state: 'waiting', executeAfter: null }, true)!.text).toBe('Mamoru will not finish it, but anyone can, until a signer cancels it here too.')
+    expect(networkSays({ ...t!, state: 'waiting', executeAfter: null }, true)!.text).toBe('Mamoru will not finish it, but after its waiting period anyone can, until a signer cancels it here too.')
     expect(says('open', true)).toEqual([undefined, recoveryCopy.openText, false])
     for (const ended of [true, false]) {
       expect(says('waiting', ended, true)).toEqual(['Cancelled', recoveryCopy.confirmingText, false])
@@ -206,6 +206,8 @@ describe('the wait', () => {
     expect([networkSays(held, false), networkSays({ ...held, confirming: true }, false)?.state, networkSays(held, true)?.state]).toEqual([{ state: 'On hold', text: recoveryCopy.heldText(t!.network), risk: true }, 'Cancelled', 'Still waiting'])
     // One that a signer closed, of a recovery that goes on: the same as of one that is over.
     const closed = { ...t!, held: 'closed' } as const
+    // 0 is no date, and not the first of January.
+    for (const executeAfter of ['0', null]) expect([dated({ executeAfter }), networkSays({ ...closed, executeAfter }, false)?.text]).toEqual([false, recoveryCopy.stillWaitingText(null)])
     expect([networkSays(closed, false), networkSays({ ...closed, confirming: true }, false)?.state]).toEqual([{ state: 'Still waiting', text: recoveryCopy.stillWaitingText(dayText(t!.executeAfter!)), risk: true }, 'Cancelled'])
     // What it says is for who cancelled, and it is not over yet: the page goes on asking.
     expect(isEnd({ ...progressFixture('ended', NOW), targets: [{ ...t!, confirming: true }] })).toBe(false)

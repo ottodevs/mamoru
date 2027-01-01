@@ -1,13 +1,13 @@
 // otto/mamoru#613 (spec 018 T1, RC-01, RC-03 to RC-06, RC-26): any passkey the Safe has as an owner approves, and no other. The operator
 // over a fake chain (owner-world.ts); the same paths on real contracts are in approving-signer-fork.test.ts.
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, keccak256, numberToHex, toHex, type Hex } from 'viem'
+import { decodeFunctionData, numberToHex, toHex, type Hex } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { browserOwnerSignature } from '@mamoru/account/live'
-import { approvingSigner, decodeContractSignature, passkeyOwner, SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, SIGNER_PROXY_CREATION_CODE, SIGNER_SINGLETON } from '@mamoru/account/passkey-owner'
+import { approvingSigner, decodeContractSignature, passkeyOwner, SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
 import { allFlagsOff } from '@mamoru/policy'
-import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
+import { factoryCode } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import type { ApproverCheck } from '../src/approver.ts'
 import { EXECUTION_SUCCESS_TOPIC } from '../src/backup-owner.ts'
@@ -32,16 +32,6 @@ const flag = (accounts: string[] | null | undefined, second = false): Partial<Op
   opsScopedFlags: () => (accounts === undefined ? {} : { approve_any_passkey: accounts }),
 })
 const ON = flag(['k'])
-
-/** The factory's runtime code, cut from its creation code with its one immutable (the singleton) in place. */
-function factoryCode(): Hex {
-  const proxy = SIGNER_PROXY_CREATION_CODE.slice(2).toLowerCase()
-  const init = factorySpec().input.slice(2 + 64).toLowerCase().replaceAll(proxy, 'P')
-  const full = init.replaceAll(`7f${'0'.repeat(64)}`, `7f${'0'.repeat(24)}${SIGNER_SINGLETON.slice(2).toLowerCase()}`).replaceAll('P', proxy)
-  const code = `0x${full.slice(270, full.length - 4556)}` as Hex
-  if (keccak256(code) !== SIGNER_FACTORY_CODEHASH) throw new Error('not the factory runtime code')
-  return code
-}
 
 /** A deployed Safe with 5 USDC owned by `owners`, whose proxies have code. */
 function safeOf(owners: Address[], cfg = ON) {

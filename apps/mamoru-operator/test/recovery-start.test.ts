@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { pad, type PublicClient } from 'viem'
+import { isAddressEqual, pad, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
@@ -104,7 +104,7 @@ describe('which Safes a recovery is about (RC-22)', () => {
         const w = world()
         Object.assign(w[net].n, two)
         if (net === 'base') {
-          expect(await list(w).catch((e: HttpError) => [e.status, e.code, e.message])).toEqual([409, 'RECOVERY_OTHER_GUARDIANS', 'your account on Base has another recovery method beside this file: nothing was sent'])
+          expect(await list(w).catch((e: HttpError) => [e.status, e.code, e.message])).toEqual([409, 'RECOVERY_OTHER_GUARDIANS', 'this file alone does not recover your account on Base: nothing was sent'])
           continue
         }
         const said = JSON.parse(JSON.stringify(await listed(w))) as RecoveryTargets
@@ -173,12 +173,25 @@ describe('which Safes a recovery is about (RC-22)', () => {
       await pass(w)
       expect([net, w.slots()]).toEqual([net, net === 'eth' ? ['waiting', undefined, 'waiting'] : ['waiting', 'waiting', undefined]])
     }
-    // Two recovery modules on is nothing Mamoru did either, whichever holds the file.
-    const two = world()
-    two.eth.n.modules = [RECOVERY_MODULE, LONG]
-    expect((await listed(two)).leftOut as unknown[]).toEqual([{ chainId: 1, safe: HOME, reason: 'other-guardians', hasMoney: false }])
-    two.base.n.modules = [RECOVERY_MODULE, LONG]
-    expect(await code(list(two))).toBe('409 RECOVERY_OTHER_GUARDIANS')
+    // Two recovery modules on is nothing Mamoru did either, whichever holds the file. With the file on none of them it is not there.
+    for (const holds of [RECOVERY_MODULE, LONG, null]) {
+      const two = world()
+      const has = (net: Net) => {
+        const real = net.client.readContract.bind(net.client)
+        spyOn(net.client, 'readContract').mockImplementation((async (a: { address: Address; functionName: string }) => (a.functionName === 'getGuardians' ? (holds && isAddressEqual(a.address, holds) ? [FILE] : [other.address]) : real(a as never))) as never)
+        net.n.modules = [RECOVERY_MODULE, LONG]
+      }
+      has(two.eth)
+      expect([holds, (await listed(two)).leftOut as unknown[]]).toEqual([holds, [{ chainId: 1, safe: HOME, reason: holds ? 'other-guardians' : 'no-file', hasMoney: false }]])
+      has(two.base)
+      expect([holds, await code(list(two))]).toEqual([holds, holds ? '409 RECOVERY_OTHER_GUARDIANS' : '409 RECOVERY_NOT_GUARDIAN'])
+    }
+    // One of the two that is not read: nobody knows.
+    const blind = world()
+    blind.eth.n.modules = [RECOVERY_MODULE, LONG]
+    const real = blind.eth.client.readContract.bind(blind.eth.client)
+    spyOn(blind.eth.client, 'readContract').mockImplementation((async (a: { address: Address; functionName: string }) => (a.functionName === 'getGuardians' && isAddressEqual(a.address, LONG) ? Promise.reject(new Error('ECONNRESET')) : real(a as never))) as never)
+    expect(await code(list(blind))).toBe('503 RECOVERY_READ_UNAVAILABLE')
   })
 
   test('with the switch or the flag off, or for a Safe that is not a home, it is not offered', async () => {

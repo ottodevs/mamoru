@@ -23,7 +23,7 @@ import { addressOrNull, RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
  */
 export const RECOVERS_EVERY_SAFE = false
 
-/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians, with another one that Mamoru did not add, so it is not recovered by the file alone. */
+/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians and does not recover it alone, for another one that Mamoru did not add, for two that have to ask, or for two modules that are on. */
 export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians'
 /** A Safe the file recovers, with what its request is signed for: the module it has on, its wait and its nonce now. */
 export type RecoveryTarget = { chainId: SafeChainId; safe: Address; module: Address; waitSeconds: number; recoveryNonce: string }

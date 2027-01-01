@@ -25,8 +25,8 @@ const PASSWORD = 'a long password for the file'
 const file = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 const other = await createRecoveryFile(PASSWORD, { n: 2 ** 12 })
 
-/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare, and `then` what changes with it. `node`: the next nonce of the module, as the two public nodes say that the browser asks itself; null, the second one does not answer. `lose`: the answer to the request is lost, and the request too with 'all'. */
-const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false, then: null as object | null, node: 0 as number | null }
+/** What the spec changes and reads. `replaced`: the operator keeps a later recovery of the account, and none of this one. `refuse`: its code at the prepare, and `then` what changes with it. `nodes`: the next nonce of the module, as each of the three public nodes says that the browser asks itself; null, that one does not answer. `lose`: the answer to the request is lost, and the request too with 'all'. */
+const at = { refuse: null as string | null, lose: false as boolean | 'all', stands: null as Partial<RecoveryRecord> | null, cancelled: false, replaced: false, then: null as object | null, nodes: [0, 0, 0] as (number | null)[] }
 let record: RecoveryRecord | null = null
 let requests = 0
 const bodies: string[] = []
@@ -97,7 +97,7 @@ const server = Bun.serve({
         const change = (await req.json()) as { reset?: true; bound?: true } & Partial<typeof at>
         const { reset, bound, ...rest } = change
         if (reset) {
-          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false, then: null, node: 0 })
+          Object.assign(at, { refuse: null, lose: false, stands: null, cancelled: false, replaced: false, then: null, nodes: [0, 0, 0] })
           record = null
           requests = 0
           bodies.length = 0
@@ -110,7 +110,8 @@ const server = Bun.serve({
       return Response.json({ named, unnamed, password: PASSWORD, file: file.keystore, other: other.keystore, record, requests, bodies })
     }
     if (url.pathname.startsWith('/__node/')) {
-      const says = at.node === null && url.pathname.endsWith('/2') ? null : nodeSays(await req.json(), { module: RECOVERY_MODULE, guardian: file.address, nonce: BigInt(at.node ?? 0) })
+      const nonce = at.nodes[Number(url.pathname.at(-1)) - 1]
+      const says = typeof nonce !== 'number' ? null : nodeSays(await req.json(), { chainId: 8453, module: RECOVERY_MODULE, guardian: file.address, nonce: BigInt(nonce) })
       return says ?? new Response('down', { status: 503 })
     }
     if (url.pathname.startsWith('/api/')) {
