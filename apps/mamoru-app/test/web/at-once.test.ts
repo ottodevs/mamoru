@@ -177,9 +177,9 @@ describe('the earnings, read minutes apart', () => {
   test('one that left while they were being read is told by the account itself', () => {
     expect(less(v({ asOf: iso(T + 3_000) }), [op({ block: 103 })]).valueUsd).toBe(153.5)
   })
-  test('nothing left: nothing changes', () => {
+  test('one of well before them is in them, also if the account has less than they say', () => {
     const view = v()
-    expect(less(view, [op({ updatedAt: iso(T - 86_400_000) })], USDC(203))).toBe(view)
+    for (const now of [203, 150]) expect(less(view, [op({ block: 90, updatedAt: iso(T - 86_400_000) })], USDC(now))).toBe(view)
   })
 })
 

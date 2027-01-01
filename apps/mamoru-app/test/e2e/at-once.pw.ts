@@ -153,13 +153,12 @@ test('another tab keeps it once it was answered, whatever it reads of the histor
     await expect(total(p)).toContainText(AFTER)
     await expect(notes(p)).toHaveText('On its way10.00 USDC')
   }
-  // Answered, and read or not.
+  // Answered, and read or not. The one that can read the history does so without being asked.
   await expect(button(page)).toBeEnabled({ timeout: 5_000 })
+  await expect(notes(other)).toHaveCount(0, { timeout: 15_000 })
   await tab(other, 'History').click()
-  const row = other.locator('.hist-row').first()
-  await expect(row).toContainText('Withdrew 10.00 USDC', { timeout: 15_000 })
+  await expect(other.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC')
   await expect(other.locator('.hist-row').filter({ hasText: '10.00 USDC' })).toHaveCount(1)
-  await expect(notes(other)).toHaveCount(0)
   for (const p of [other, deaf]) expect(await totals(p)).toEqual([BEFORE, AFTER])
   await expect(notes(deaf)).toHaveText('On its way10.00 USDC')
 })
@@ -174,6 +173,18 @@ test('with no history read yet, its answer changes nothing either', async ({ pag
   await expect(notes(page)).toHaveText('On its way10.00 USDC')
   await tab(page, 'History').click()
   await expect(page.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC', { timeout: 25_000 })
+  expect(await totals(page)).toEqual([BEFORE, AFTER])
+})
+
+test('a history that could not be read after the answer is read again until it has it', async ({ page }) => {
+  await open(page, `${V7}&down=ops:6`)
+  await expect(total(page)).toContainText(BEFORE)
+  await withdraw(page)
+  await done(page)
+  await expect(notes(page)).toHaveText('On its way10.00 USDC')
+  await expect(notes(page)).toHaveCount(0, { timeout: 25_000 })
+  await tab(page, 'History').click()
+  await expect(page.locator('.hist-row').filter({ hasText: 'Withdrew 10.00 USDC' })).toHaveCount(1)
   expect(await totals(page)).toEqual([BEFORE, AFTER])
 })
 
