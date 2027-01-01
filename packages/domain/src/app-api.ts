@@ -861,6 +861,14 @@ export type MoneyChain = {
   idle: { token: string; amount: string; decimals: number; valueUsdc: string; why?: MoneyWhy; held?: true }[]
   positions: (FundingView['positions'][number] & { chainId: number })[]
   gas: { symbol: 'ETH' | 'MON'; amount: string; reserveTarget?: string }
+  /**
+   * otto/mamoru#659: what the engine of that chain said at its last review, for the idle money of that chain: its waits, the fees
+   * under the sweep minimum and the vault minimum, as the home engine's own `engine` carries them, and when it said it
+   * (`asOf`). The home operator takes it from the answer of the peer it already holds (no call, no read) and leaves it out
+   * when the peer's review is more than a minute overdue, has not run, or the peer runs older code: the page then says only
+   * that the money is not placed yet. Display only: nothing decides on it.
+   */
+  engine?: { waiting?: NonNullable<NonNullable<FundingView['engine']>['waiting']>; savingsWait?: { pendingUsdc: string; floorUsdc: string }; vaultMinUsdc?: string; asOf: string }
   /** The Safe holds more position NFTs than were read and no ids to read them by: positions may be missing, the map is not `complete`. */
   partial?: boolean
   totalUsdc: string

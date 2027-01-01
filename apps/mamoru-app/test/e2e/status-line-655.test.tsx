@@ -5,7 +5,7 @@ import { statusLineAccount } from '../../src/web/fixtures/money.ts'
 import { clockTime, dateAndClock } from '../../src/web/lib/time.ts'
 import { engineStatus, idleFacts, IdleNote } from '../../src/web/routes/home.tsx'
 import { split } from '../../src/web/lib/money.ts'
-import { CASES } from './status-line-655.cases.ts'
+import { asMonad, CASES } from './status-line-655.cases.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#655: one shape for every account, `{state} {amount} USDC waits {why}. Next check at {HH:MM}.`
@@ -44,6 +44,26 @@ describe('the Portfolio status line, every case', () => {
     const b = engineStatus(statusLineAccount('b'))!.line
     expect(a.replace(/0\.26/, 'X').replace(/12:53/, 'T')).toBe(b.replace(/0\.66/, 'X').replace(/12:23/, 'T'))
   })
+})
+
+describe('every chain has the same accounting: the rows of Base, run with the money on Monad', () => {
+  const eligible = CASES.flatMap((c) => {
+    const f = asMonad(c)
+    return f ? [{ c, f }] : []
+  })
+  test('a good part of the table qualifies', () => {
+    expect(eligible.length).toBeGreaterThan(30)
+  })
+  for (const { c, f } of eligible) {
+    test(c.name, () => {
+      expect(engineStatus(f, c.rejoin ?? null)?.line ?? null).toBe(c.after)
+      if (c.note || c.notNote) {
+        const text = render(<IdleNote s={split(f, null)} facts={idleFacts(f)} />).text
+        for (const n of c.note ?? []) expect(text).toContain(n)
+        for (const n of c.notNote ?? []) expect(text).not.toContain(n)
+      }
+    })
+  }
 })
 
 describe('what no longer fits on the line stays under Positions', () => {

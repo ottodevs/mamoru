@@ -43,7 +43,32 @@ const twoNetworks = (placed: bigint, base: bigint, other: bigint, engine: Partia
   return { ...f, money: { ...f.money!, totalUsdc: (placed + base + other).toString(), chains: [{ ...chain, idle: idleOf(base) }, { ...chain, chainId: 143, positions: [], idle: idleOf(other), totalUsdc: other.toString() }] } }
 }
 
+/** `twoNetworks`, with the engine view the other network's operator gave (the home operator leaves it out when it is stale). */
+const withPeer = (f: FundingView, peer: { waiting?: Engine['waiting']; savingsWait?: Engine['savingsWait']; vaultMinUsdc?: string } | null): FundingView => ({
+  ...f,
+  money: { ...f.money!, chains: f.money!.chains.map((c) => (c.chainId === 143 && peer ? { ...c, engine: { ...peer, asOf: new Date(2026, 11, 30, 12, 40).toISOString() } } : c)) },
+})
+
 export type StatusCase = { name: string; f: FundingView; rejoin?: string; after: string | null; /** Substrings the idle note under Positions must have (and the first, never the others). */ note?: string[]; notNote?: string[] }
+
+/**
+ * The same account with all of its idle USDC on Monad and everything its engine said given by Monad's operator, Base's
+ * engine saying only when it looks again: the line and the note must read as they do with that money on Base. Null for what is
+ * Base's alone: a held token, a range move, the limit, a position out of range, an unread network, or no money map.
+ */
+export const asMonad = (c: StatusCase): FundingView | null => {
+  const f = c.f
+  const e = f.engine
+  const base = f.money?.chains[0]
+  if (!e || !base || base.chainId !== 8453 || f.money!.chains.length !== 1 || c.rejoin || f.exposure || e.placing) return null
+  if ((e.waiting ?? []).some((w) => w.hold) || f.positions.some((p) => !p.inRange) || f.idle?.some((t) => t.token !== 'USDC' || t.held) || f.cbbtc !== '0') return null
+  const idle = base.idle
+  const peer = { ...(e.waiting ? { waiting: e.waiting } : {}), ...(e.savingsWait ? { savingsWait: e.savingsWait } : {}), ...(e.vaultMinUsdc ? { vaultMinUsdc: e.vaultMinUsdc } : {}), asOf: new Date(2026, 11, 30, 12, 40).toISOString() }
+  const idleSum = idle.reduce((a, t) => a + BigInt(t.amount), 0n)
+  const monad = { ...base, chainId: 143, positions: [], idle, totalUsdc: idleSum.toString(), engine: peer }
+  const mine = { ...base, idle: [], totalUsdc: (BigInt(base.totalUsdc) - idleSum).toString() }
+  return { ...f, engine: { placing: false, nextReviewAt: e.nextReviewAt, ...(e.reviewedAt ? { reviewedAt: e.reviewedAt } : {}) }, money: { ...f.money!, chains: [mine, monad] } }
+}
 
 export const CASES: StatusCase[] = [
   { name: 'A: 0.26 idle of 4.37 (6%), under the 1.00 minimum the operator sends', f: a(), after: 'Your money is working. 0.26 USDC waits to reach the 1.00 minimum. Next check at 12:53.', note: ['Idle 0.26 USDC waits to reach the 1.00 USDC minimum.'] },
@@ -117,6 +142,30 @@ export const CASES: StatusCase[] = [
   { name: 'a renewal of 40.00 and 0.05 held now: the sentence stays, without the amount', f: account(95n * U, 50_000n, { waiting: [wait('DECIDE_WAIT_RENEWAL', 40n * U)] }), after: 'Mamoru waits for your approval. Next check at 12:53.' },
   { name: 'a wait of 12.00 on Base, 2.00 left there after a withdrawal, 1.00 on another network: Base\'s money limits it', f: twoNetworks(80n * U, 2n * U, 1n * U, { waiting: [wait('DECIDE_WAIT_GAS', 12n * U)] }), after: 'Your money is working. 2.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
   { name: 'a renewal of 12.00 on Base, 2.00 left there, 1.00 on another network: Base\'s money limits it', f: twoNetworks(80n * U, 2n * U, 1n * U, { waiting: [wait('DECIDE_WAIT_RENEWAL', 12n * U)] }), after: '2.00 USDC waits for your approval. Next check at 12:53.' },
+  // otto/mamoru#659: the other network's idle money, by what its own operator said.
+  { name: 'Monad: 5.00 idle there, its operator says gas; Base has 2.00 under no reason', f: withPeer(twoNetworks(80n * U, 2n * U, 5n * U, {}), { waiting: [wait('DECIDE_WAIT_GAS', 5n * U, 'pool:WMON/USDC/3000')] }), after: '5.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'Monad: the same 5.00 with 2.00 on Base, its view left out (stale, or an older peer): all 7.00 not placed yet', f: withPeer(twoNetworks(80n * U, 2n * U, 5n * U, {}), null), after: '7.00 USDC is not placed yet. Next check at 12:53.' },
+  { name: 'Monad: a wait of 12.00 said, 3.00 held there now: never more than it holds', f: withPeer(twoNetworks(80n * U, 0n, 3n * U, {}), { waiting: [wait('DECIDE_WAIT_DEPTH', 12n * U, 'pool:USDC/WMON/3000')] }), after: "Your money is working. 3.00 USDC waits because USDC/WMON can't take more right now. Next check at 12:53." },
+  { name: 'Monad: 0.40 idle under its 1.00 vault minimum, under Positions too', f: withPeer(twoNetworks(80n * U, 0n, 400_000n, {}), { vaultMinUsdc: U.toString() }), after: 'Your money is working. 0.40 USDC waits to reach the 1.00 minimum. Next check at 12:53.', note: ['Idle 0.40 USDC waits to reach the 1.00 USDC minimum.'] },
+  { name: 'Monad: 0.66 of collected fees under its sweep minimum, named under Positions', f: withPeer(twoNetworks(80n * U, 0n, 660_000n, {}), { savingsWait: { pendingUsdc: '660000', floorUsdc: U.toString() } }), after: 'Your money is working. 0.66 USDC waits to reach the 1.00 minimum. Next check at 12:53.', note: ['0.66 USDC of collected fees waits to reach 1.00 USDC, then goes to savings.'] },
+  { name: 'both networks: Base waits 3.00 for gas, Monad 5.00 for depth: the larger is the line', f: withPeer(twoNetworks(80n * U, 3n * U, 5n * U, { waiting: [wait('DECIDE_WAIT_GAS', 3n * U)] }), { waiting: [wait('DECIDE_WAIT_DEPTH', 5n * U, 'pool:USDC/WMON/3000')] }), after: "5.00 USDC waits because USDC/WMON can't take more right now. Next check at 12:53." },
+  // otto/mamoru#659, review: one accounting for every chain.
+  { name: 'Monad: a renewal of 5.00 there, nothing idle on Base: the owner\'s sentence, once', f: withPeer(twoNetworks(95n * U, 0n, 5n * U, {}), { waiting: [wait('DECIDE_WAIT_RENEWAL', 5n * U, 'pool:USDC/WMON/3000')] }), after: '5.00 USDC waits for your approval. Next check at 12:53.' },
+  { name: 'the same wait on both networks is one: gas 5.00 on Base and 4.00 on Monad beat depth 6.00 on Base', f: withPeer(twoNetworks(80n * U, 11n * U, 4n * U, { waiting: [wait('DECIDE_WAIT_GAS', 5n * U), wait('DECIDE_WAIT_DEPTH', 6n * U)] }), { waiting: [wait('DECIDE_WAIT_GAS', 4n * U)] }), after: '9.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'Monad: fees come before its waits, as on Base: 3.00 held, a gas wait of 3.00 and 0.66 of fees', f: withPeer(twoNetworks(80n * U, 0n, 3n * U, {}), { waiting: [wait('DECIDE_WAIT_GAS', 3n * U, 'pool:WMON/USDC/3000')], savingsWait: { pendingUsdc: '660000', floorUsdc: U.toString() } }), after: 'Your money is working. 2.34 USDC waits until moving it is worth the gas. Next check at 12:53.', note: ['0.66 USDC of collected fees waits to reach 1.00 USDC, then goes to savings.'] },
+  { name: 'two pools waiting, one on each network: one sentence for both', f: withPeer(twoNetworks(60n * U, 40n * U, 10n * U, { waiting: [wait('DECIDE_WAIT_DEPTH', 40n * U)] }), { waiting: [wait('DECIDE_ENTRY_PAUSED_FALL', 10n * U, 'pool:USDC/WMON/3000')] }), after: "50.00 USDC waits in 2 pools because some can't take more right now, and some are falling fast. Next check at 12:53." },
+  { name: 'both networks under their minimum (0.40 on Base, 0.50 on Monad): each line names its network', f: withPeer(twoNetworks(80n * U, 400_000n, 500_000n, { ...vm }), { vaultMinUsdc: U.toString() }), after: 'Your money is working. 0.50 USDC waits to reach the 1.00 minimum. Next check at 12:53.', note: ['Idle 0.40 USDC on Base waits to reach the 1.00 USDC minimum.', 'Idle 0.50 USDC on Monad waits to reach the 1.00 USDC minimum.'] },
+  // otto/mamoru#659, round 2: a Base-only account reads as it did.
+  { name: 'waits taken by reason in the order the reasons appear: gas 5.00, depth 6.00, gas 4.00 with 10.00 idle', f: account(80n * U, 10n * U, { waiting: [wait('DECIDE_WAIT_GAS', 5n * U), wait('DECIDE_WAIT_DEPTH', 6n * U), { ...wait('DECIDE_WAIT_GAS', 4n * U), bucket: 'c' }] }), after: '9.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'gas 4.00, depth 8.00, gas 3.00 with 10.00 idle: gas 7.00 wins over depth 3.00', f: account(80n * U, 10n * U, { waiting: [wait('DECIDE_WAIT_GAS', 4n * U), wait('DECIDE_WAIT_DEPTH', 8n * U), { ...wait('DECIDE_WAIT_GAS', 3n * U), bucket: 'c' }] }), after: '7.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'a tie of gas and rejoin (5.00 each): the wait is named, as before', f: account(80n * U, 10n * U, { waiting: [wait('DECIDE_WAIT_GAS', 5n * U)] }), rejoin: 'pool:USDC/USDT/100', after: '5.00 USDC waits until moving it is worth the gas. Next check at 12:53.' },
+  { name: 'a pool that got no money is not counted in "in N pools": 5.00 idle, depth waits of 5.00 and 3.00', f: account(80n * U, 5n * U, { waiting: [wait('DECIDE_WAIT_DEPTH', 5n * U), wait('DECIDE_WAIT_DEPTH', 3n * U, 'pool:USDC/cbBTC/500')] }), after: "5.00 USDC waits because USDC/USDT can't take more right now. Next check at 12:53." },
+  { name: 'Monad: 5.00 there, all of it over the limit, and 0.66 of fees: the limit only, the fees are not named twice', f: { ...withPeer(twoNetworks(80n * U, 0n, 5n * U, {}), { savingsWait: { pendingUsdc: '660000', floorUsdc: U.toString() } }), ...over(5n * U, 90n * U) }, after: '5.00 USDC above your 90 USDC limit stays idle.', note: ['5.00 USDC above your 90 USDC limit stays idle.'], notNote: ['collected fees'] },
+  { name: 'Monad: its operator cannot be read: no reason of Monad, on the line or in the note', f: { ...withPeer(twoNetworks(80n * U, 0n, 400_000n, {}), { vaultMinUsdc: U.toString() }), ...over(0n, 90n * U, { peerUnavailable: true }) }, after: "No new moves for now: can't read your balance on the other network. Retrying shortly.", notNote: ['reach the 1.00'] },
+  // otto/mamoru#659, round 3.
+  { name: 'Monad: 0.66 there, all of it over the limit, 0.66 of fees and a 1.00 minimum: the limit only, nothing twice', f: { ...withPeer(twoNetworks(80n * U, 0n, 660_000n, {}), { savingsWait: { pendingUsdc: '660000', floorUsdc: U.toString() }, vaultMinUsdc: U.toString() }), ...over(660_000n, 90n * U) }, after: '0.66 USDC above your 90 USDC limit stays idle.', note: ['0.66 USDC above your 90 USDC limit stays idle.'], notNote: ['collected fees', 'reach the 1.00'] },
+  { name: 'pools in one list: depth 5.00 and 3.00 and a fall of 4.00 that gets nothing (8.00 idle): "2 pools" and a reason that is theirs', f: account(80n * U, 8n * U, { waiting: [wait('DECIDE_WAIT_DEPTH', 5n * U), wait('DECIDE_WAIT_DEPTH', 3n * U, 'pool:USDC/cbBTC/500'), wait('DECIDE_ENTRY_PAUSED_FALL', 4n * U, 'pool:WETH/USDC/3000')] }), after: "8.00 USDC waits in 2 pools because they can't take more right now. Next check at 12:53." },
+  { name: 'Monad: fees with a zero minimum take nothing', f: withPeer(twoNetworks(80n * U, 0n, 5n * U, {}), { savingsWait: { pendingUsdc: '660000', floorUsdc: '0' } }), after: '5.00 USDC is not placed yet. Next check at 12:53.', notNote: ['collected fees'] },
   { name: 'cbBTC outside a position in a view with no idle list', f: { ...account(80n * U, 0n), idle: undefined, cbbtc: '1000' }, after: null },
   { name: 'no next check, only the last one', f: account(95n * U, 5n * U, { nextReviewAt: null, reviewedAt: new Date(2026, 11, 30, 12, 5).toISOString() }), after: 'Your money is working. 5.00 USDC is not placed yet. Checked at 12:05.' },
 ]
