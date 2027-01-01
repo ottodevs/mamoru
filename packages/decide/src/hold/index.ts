@@ -86,6 +86,7 @@ type Rest = { wait: ReasonCode } | {
 /** The account beside the held token, or the code of what could not be read: missing is unknown, never zero (HB-09). */
 function restOf(obs: Observation, policy: PolicyVersion, hold: HoldRule): Rest {
   if (obs.vaultsUnread?.length || policy.buckets.some((b) => (b.vaults ?? []).some((v) => !obs.vaults?.some((x) => x.name === v)))) return { wait: 'DECIDE_WAIT_VAULT_LIQUIDITY' }
+  if (obs.harvestUnread) return { wait: 'DECIDE_WAIT_HARVEST_READ' }
   const savings = policy.savingsAsset
   if (obs.balances[savings] === undefined || obs.balances[hold.token] === undefined) return { wait: 'DECIDE_NO_CAPITAL' }
   // Harvested volatile is on its way to the savings books (spec 012): neither the account's here nor in the way.

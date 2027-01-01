@@ -78,9 +78,10 @@ import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage }
 import { scoped } from './rpc-scope.ts'
 import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
-import { clampHarvested, harvestedOf } from './harvested.ts'
+import { bookOps, clampHarvested } from './harvested.ts'
+import { BOOKS_BACK_SECONDS, HarvestReads } from './harvest-reads.ts'
 import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
-import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
+import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsCuts, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RecoverySlot, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
@@ -1326,7 +1327,7 @@ type Prepared = {
   extend?: boolean
   base?: Hex[]
   /** transfer: what the history line shows. */
-  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; holdOut?: HoldOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Partial<ReturnType<typeof tierMeta>>
+  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; holdOut?: HoldOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Pick<StoredOp, 'savingsOut' | 'savingsUnsplit'> & Partial<ReturnType<typeof tierMeta>>
   /**
    * transfer (otto/mamoru#155): the price divergence warning this prepare returned, and each diverging swap with the
    * minimum its calldata carries. Submit runs only with this quoteId accepted and no live quote under a minimum.
@@ -1783,6 +1784,7 @@ export class Operator {
   private readonly ownerSetHeld = new Set<string>()
   /** otto/mamoru#212: the peer operators' read each running engine reviews with (taken right before the review). */
   private readonly enginePeers = new Map<string, PeerRead>()
+  private readonly harvestReads: HarvestReads
 
   constructor(
     readonly cfg: OperatorConfig,
@@ -1793,6 +1795,7 @@ export class Operator {
     // otto/mamoru#445: a block-time override that is not a positive integer stops the boot, not the first settlement.
     if (cfg.blockTimeMs !== undefined) void this.blockMs
     this.v3 = uniswapV3(cfg.registry)
+    this.harvestReads = new HarvestReads(client, cfg.registry, ENGINE_NONCE_LANE, () => store.save(), () => Number(this.toBlocks(BOOKS_BACK_SECONDS)))
     this.tailWatch = cfg.fundingTail
       ? new FundingTailWatch(cfg.fundingTail, cfg.chainId, safeBalanceContracts(cfg.registry), (key) => this.accountMoved(key))
       : null
@@ -6850,16 +6853,27 @@ export class Operator {
     return policy.savingsAsset === SAVINGS_ASSET && policy.buckets.some((b) => (b.vaults?.length ?? 0) > 0)
   }
 
-  /** otto/mamoru#413: the savings books for a review (Observation.savings), storing any cut a balance below them takes. */
-  private savingsForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Observation['savings'] | undefined {
-    if (!this.savingsBooked(acc)) return undefined
-    const read = { block: Number(block), usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }
-    const r = clampSavings(acc.ops, this.cfg.registry, read, acc.savingsCuts)
-    if (JSON.stringify(r.cuts) !== JSON.stringify(acc.savingsCuts ?? { epoch: r.cuts.epoch, cuts: [] })) {
-      acc.savingsCuts = r.cuts
-      this.store.save()
-    }
-    return savingsObs(r.books)
+  /**
+   * An account's books for a review: the harvested volatile (otto/mamoru#107, Observation.harvested) and, where it keeps them,
+   * the savings (#413, Observation.savings). What the balances just read take off either is stored, in one write. Null: not
+   * known. `unread` (otto/mamoru#626): what some harvest brought is not.
+   */
+  private async booksForReview(acc: AccountState, balances: Observation['balances'], vaults: Observation['vaults'], block: bigint): Promise<{ unread: boolean; harvested: Observation['harvested'] | null; savings?: Observation['savings'] | null }> {
+    const [at, booked] = [Number(block), this.savingsBooked(acc)]
+    const { unread, made } = await this.harvestReads.read(acc, at, (rows) => {
+      // A cut from before otto/mamoru#626 has no block: nothing harvested up to now is sold after it.
+      const before = Object.keys(acc.harvestedCut ?? {}).map((token) => ({ token, block: at, held: '0' }))
+      const { harvested, cuts } = clampHarvested(rows, this.cfg.registry, { block: at, balances }, [...(acc.harvestedCuts ?? []), ...before])
+      const savings = booked ? clampSavings(rows, this.cfg.registry, { block: at, usdc: balances[SAVINGS_ASSET], vaults: (vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })) }, acc.savingsCuts) : undefined
+      const kept = (h?: unknown[], s?: SavingsCuts) => JSON.stringify([h ?? [], s?.cuts.length ? s : []])
+      if (before.length || kept(cuts, savings?.cuts ?? acc.savingsCuts) !== kept(acc.harvestedCuts, acc.savingsCuts)) {
+        Object.assign(acc, { harvestedCuts: cuts }, savings && { savingsCuts: savings.cuts })
+        delete acc.harvestedCut
+        this.store.save()
+      }
+      return { harvested, ...(savings ? { savings: savingsObs(savings.books) } : {}) }
+    })
+    return { unread, ...(made ?? { harvested: null, ...(booked ? { savings: null } : {}) }) }
   }
 
   /** otto/mamoru#618: the id of the newest choice of this account's owner, 0 without one. */
@@ -7149,17 +7163,27 @@ export class Operator {
   savingsFigure(accountKey: string, read: { usdc: bigint | undefined; vaults: VaultRead[] }, block: number): AccountSavings | undefined {
     const acc = this.store.state.accounts[accountKey]
     if (!acc || !this.savingsBooked(acc)) return undefined
-    const books = savingsOf(acc.ops, this.cfg.registry, { atBlock: block, rates: read.vaults, cuts: acc.savingsCuts })
+    const books = savingsOf(bookOps(acc.ops, block), this.cfg.registry, { atBlock: block, rates: read.vaults, cuts: acc.savingsCuts })
     return savingsView(clipBooks(books, read.usdc, read.vaults), read.vaults)
   }
 
-  /** otto/mamoru#413 (SAV-R5): the savings-first split of a withdrawal of `amount` leaving the Safe, at the read `r`. */
-  private savingsOutFor(acc: AccountState, r: Pick<SafeRead, 'block' | 'vaults' | 'usdc'>, amount: bigint): SavingsOut | undefined {
-    if (!this.savingsBooked(acc)) return undefined
+  /**
+   * otto/mamoru#413 (SAV-R5): the savings-first split of a withdrawal of `amount` leaving the Safe, at the read `r`. Books that
+   * cannot be made hold no owner's money (otto/mamoru#626): the row keeps what it takes to split it once they can.
+   */
+  private savingsOutFor(acc: AccountState, r: Pick<SafeRead, 'block' | 'vaults' | 'usdc'>, amount: bigint): Pick<StoredOp, 'savingsOut' | 'savingsUnsplit'> {
+    if (!this.savingsBooked(acc)) return {}
     const vaults = (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets }))
-    // Within what this read holds (review of #395): a split never assigns more pending than the idle USDC there is.
-    const books = clipBooks(savingsOf(acc.ops, this.cfg.registry, { atBlock: Number(r.block), rates: vaults, cuts: acc.savingsCuts }), r.usdc, vaults)
-    return savingsOutOf(books, amount, vaults)
+    try {
+      if (acc.booksUnmade) throw new Error('nor could the last review')
+      // Within what this read holds (review of #395): a split never assigns more pending than the idle USDC there is.
+      const books = clipBooks(savingsOf(bookOps(acc.ops, Number(r.block)), this.cfg.registry, { atBlock: Number(r.block), rates: vaults, cuts: acc.savingsCuts }), r.usdc, vaults)
+      const savingsOut = savingsOutOf(books, amount, vaults)
+      return savingsOut ? { savingsOut } : {}
+    } catch (e) {
+      logErr(`[owner ${acc.accountKey}] what a withdrawal takes from the savings is not known until their books can be made:`, thrownSummary(e))
+      return { savingsUnsplit: { amount: `${amount}`, usdc: `${r.usdc}`, vaults: vaults.map((v) => ({ name: v.name, shares: `${v.shares}`, assets: `${v.assets}` })) } }
+    }
   }
 
   policyOf(acc: AccountState): PolicyVersion {
@@ -9620,7 +9644,7 @@ export class Operator {
     // otto/mamoru#413 (spec 012 SAV-R5): what this withdrawal takes from the savings books, savings first (pending, then
     // savings shares at this read's vault rate). Where the Safe pays from is unchanged; only the shares' tag moves. Stored
     // on the op and applied when it confirms (savings.ts), never above what the books hold then.
-    const savingsOut = this.savingsOutFor(acc, r, pay + fee)
+    const savings = this.savingsOutFor(acc, r, pay + fee)
     const out = asset === 'USDC' ? undefined : await this.receiveQuote(asset, pay, r.block, slip)
     const deadline = (await this.client.getBlock()).timestamp + 1800n
     const calls = [
@@ -9658,7 +9682,7 @@ export class Operator {
     // otto/mamoru#155: a swap under its pool's TWAP is never refused. The plan (and the minimums the owner signs) stay
     // what they are without it; prepare adds the warning, and submit runs only with it accepted.
     const div = await this.divergenceOf(acc, r, slip, swaps, out ? { ...out, amountIn: pay } : undefined)
-    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { ...(held ? { held: held.seen } : {}), meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(holdOut ? { holdOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
+    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { ...(held ? { held: held.seen } : {}), meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...savings, ...(holdOut ? { holdOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
     return {
       ...(div ? { divergence: div.warning } : {}),
       ...(fee > 0n ? { fee: { feeUsdc: fee.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),
@@ -14966,19 +14990,9 @@ export class Operator {
         cap: (observedBlock) => this.engineCap(acc, observedBlock),
         // otto/mamoru#210: v7's USDC/USDT is wound down only for an account in the `stables_lp_exit` scope (opt-in).
         exitOptIn: () => this.inScope(acc, 'stables_lp_exit'),
-        // otto/mamoru#107 (spec 012 HT5): harvested volatile not sold yet, from the stored ops at every review.
-        // The clamp to the balance is stored (acc.harvestedCut), so a dip lowers it for good (coordinator, #318).
-        harvested: (balances, block) => {
-          const r = clampHarvested(harvestedOf(acc.ops, this.cfg.registry, Number(block)), balances, acc.harvestedCut)
-          if (JSON.stringify(r.cut) !== JSON.stringify(acc.harvestedCut ?? {})) {
-            acc.harvestedCut = r.cut
-            this.store.save()
-          }
-          return r.harvested
-        },
-        // otto/mamoru#413 (spec 012 savings-layer.md): the savings books from the stored ops at every review, within what
-        // the Safe holds; a balance below them is stored as a cut (acc.savingsCuts), so it is never re-tagged later.
-        savings: (balances, vaults, block) => this.savingsForReview(acc, balances, vaults, block),
+        // otto/mamoru#107 (spec 012 HT5), #413 (savings-layer.md): both books, from the stored ops at every review. A balance
+        // below them is stored (acc.harvestedCuts, acc.savingsCuts), so a dip lowers them for good (coordinator, #318).
+        books: (balances, vaults, block) => this.booksForReview(acc, balances, vaults, block),
         // otto/mamoru#618 (spec 020): what is left to buy of the token the policy holds, from the account's book.
         hold: (obs) => this.holdForReview(acc, obs),
         ...this.remoteOf(acc),
@@ -15474,6 +15488,7 @@ export class Operator {
     this.runners.delete(key)
     this.reviewHeldSince.delete(key)
     this.enginePeers.delete(key)
+    this.harvestReads.forget(key)
     // otto/mamoru#8: a stopped (or about-to-restart, startLoop calls this first) account must not keep counting
     // towards gasReserveLowCount, nor hand its stale pre-stop balance to a restarted loop's first /metrics read.
     this.gasReserve.evict(key)
@@ -15777,7 +15792,7 @@ export function collapseFailed(ops: StoredOp[]): OpView[] {
   const out: OpView[] = []
   ops.forEach((o, i) => {
     const k = keyOf(o)
-    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonceKey: _enk, prepareBlock: _epb, nonces: _ens, nonceSpent: _ns, pastAt: _pa, stranded: _sr, ...view } = o
+    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonceKey: _enk, prepareBlock: _epb, nonces: _ens, nonceSpent: _ns, pastAt: _pa, stranded: _sr, harvestUnread: _hu, savingsUnsplit: _su, ...view } = o
     if (!k) return void out.push(view)
     if (newest.get(k) !== i) return
     const n = counts.get(k)!

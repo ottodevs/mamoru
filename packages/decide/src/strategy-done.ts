@@ -30,7 +30,7 @@ export function holdMoveDone(obs: Observation, policy: PolicyVersion): boolean {
 
 /** Nothing the engine would still move but `held`, which stays. */
 function nothingLeft(obs: Observation, policy: PolicyVersion, held?: string): boolean {
-  if (obs.vaultsUnread?.length || (obs.cap && elsewhereOf(obs) === null) || obs.deposits.some((d) => !d.safe)) return false
+  if (obs.vaultsUnread?.length || obs.harvestUnread || (obs.cap && elsewhereOf(obs) === null) || obs.deposits.some((d) => !d.safe)) return false
   const savings = policy.savingsAsset
   const worthAnOp = (value: bigint) => value * 10_000n > opCostInSavings(obs, savings) * BigInt(policy.harvest.costFactorBps)
 

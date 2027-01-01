@@ -21,7 +21,8 @@ import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
 import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
-import type { SavingsCuts, SavingsOut } from './savings.ts'
+import type { HarvestedCut } from './harvested.ts'
+import type { SavingsCuts, SavingsOut, SavingsUnsplit } from './savings.ts'
 import type { Stranded } from './stranded.ts'
 import type { AnnounceRecord } from './readiness.ts'
 
@@ -97,11 +98,12 @@ export type StoredOp = OpView & {
   /**
    * otto/mamoru#413 (spec 012 savings-layer.md), engine ops stored by the savings code: `savingsIn` on a harvest or a
    * harvest sale (its USDC is savings), `savings` on a savings deposit (its shares are tagged savings). Owner withdrawal:
-   * `savingsOut`, what it takes from the savings books when it confirms (computed at prepare). savings.ts reads them.
+   * `savingsOut`, what it takes from the savings books when it confirms (computed at prepare), or `savingsUnsplit`. savings.ts reads them.
    */
   savingsIn?: true
   savings?: true
   savingsOut?: SavingsOut
+  savingsUnsplit?: SavingsUnsplit
   /**
    * otto/mamoru#618 (spec 020, hold-book.ts): `hold` on an engine op of the held layer (OpView). `holdOut` on a withdrawal: what it takes from what was left to buy. `holdFrom` on the approval of a policy with
    * `hold`: the account's operation counters before it was sent. `nonce`: an engine op's place on its nonce lane (the low
@@ -123,6 +125,8 @@ export type StoredOp = OpView & {
   pastAt?: number
   /** spec 012 (#305 review): how many times its receipt was not found, and since when (ms); cleared once read (yield-receipts.ts gaveUp). */
   factsMisses?: { txHash: string; count: number; first: number }
+  /** otto/mamoru#626: since when (ms) the reviews place nothing for what this harvest brought is not known; `told` once alerted (harvest-reads.ts). */
+  harvestUnread?: { since: number; told?: true }
   /**
    * otto/mamoru#163: an owner activation or renewal, every signed copy of its execTransaction (relayer tx hash and
    * nonce), kept before it left; `reverted` once its receipt says so. A revert leaves the Safe nonce unspent and the
@@ -222,13 +226,17 @@ export type AccountState = RecoverySlot & {
   /** otto/mamoru#618 (spec 020 HB-19): since when what is left to buy or to sell of the held token waits, under which choice, and why now. */
   holdWait?: { row: number; since: string; code: string; told?: true }
   /**
-   * otto/mamoru#107 (spec 012 HRV-R1): per token, how much of the harvested-unsold derived from the ops a balance below
-   * it has already taken off (`cut`), for the accumulation that started at `since`. Stored, so a dip (the owner moving
-   * tokens out outside Mamoru) lowers the counter for good and principal sent back later is never sold (harvested.ts).
+   * otto/mamoru#107 (spec 012 HRV-R1): what the Safe held of a token, at a block, where the harvested-unsold derived from the
+   * ops was more. Stored, so a dip (the owner moving tokens out outside Mamoru) lowers the counter for good and principal
+   * sent back later is never sold (harvested.ts). `harvestedCut`: as it was kept before otto/mamoru#626, read once.
    */
+  harvestedCuts?: HarvestedCut[]
   harvestedCut?: Record<string, { since: number; cut: string }>
-  /** otto/mamoru#413: what reads with a balance below the savings books took off, per epoch (savings.ts clampSavings). */
+  /** otto/mamoru#413: what reads with a balance below the savings books took off (savings.ts clampSavings). */
   savingsCuts?: SavingsCuts
+  /** otto/mamoru#626 (harvest-reads.ts): the first block both books can be made at, since a cut or a cap was dropped, and since when (ms) none could be, `told` when it was last an alert. */
+  booksFloor?: number
+  booksUnmade?: { since: number; told?: number }
   /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
   holdBook?: HoldBook
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */

@@ -286,3 +286,31 @@ describe('the change is finished (HB-19)', () => {
     for (const [i, x] of left.entries()) expect([i, holdMoveDone({ ...end, ...x }, V9)]).toEqual([i, false])
   })
 })
+
+describe('a harvest nobody read yet, under `70 / 30` (otto/mamoru#626)', () => {
+  const unread = { harvestUnread: true as const }
+  test('what the change buys is not fixed on it, and its book is not judged by it', () => {
+    const o = obs({ balances: bal(3_000n), vaults: vaults(7_000n) })
+    expect(holdOpeningOf(o, V9)).toEqual({ due: 3_000n * USDC })
+    expect(holdOpeningOf({ ...o, ...unread }, V9)).toEqual({ wait: 'DECIDE_WAIT_HARVEST_READ' })
+    expect(holdBacking({ ...o, ...unread }, V9)).toBeNull()
+  })
+  test('nothing is bought nor redeemed for it, and it says so; then it goes', () => {
+    for (const o of [obs({ balances: bal(3_000n), vaults: vaults(7_000n), ...book(3_000n * USDC) }), obs({ balances: bal(100n), vaults: vaults(9_900n), ...book(3_000n * USDC) })]) {
+      expect(decide(o, V9).proposal).not.toBeNull()
+      const d = decide({ ...o, ...unread }, V9)
+      expect(d.proposal).toBeNull()
+      expect(d.holdWait).toMatchObject({ code: 'DECIDE_WAIT_HARVEST_READ', amount: 3_000n * USDC })
+    }
+  })
+  test('the held token is still sold under `vault`: its fees are held too', () => {
+    const o = obs({ balances: bal(0n, btc(1_000n)), vaults: vaults(7_000n), hold: { left: LEFT } })
+    expect(decide({ ...o, ...unread }, VAULT).proposal).toEqual(decide(o, VAULT).proposal)
+    expect(decide(o, VAULT).proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'cbBTC' })
+  })
+  test('no change of strategy is finished on it', () => {
+    const o = obs({ balances: bal(0n, btc(3_000n)), vaults: vaults(7_000n) })
+    expect(holdMoveDone(o, V9)).toBe(true)
+    expect(holdMoveDone({ ...o, ...unread }, V9)).toBe(false)
+  })
+})

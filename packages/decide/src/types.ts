@@ -87,6 +87,13 @@ export type Observation = {
    */
   harvested?: Partial<Record<RegistryName, { amount: bigint; since: number }>>
   /**
+   * otto/mamoru#626 (spec 012 HRV-R1, SAV-R1): a harvest or its sale landed and what it brought is not known yet, so
+   * `harvested` and `savings.pending` are the least there is: unknown, never nothing. No entry, vault deposit of the
+   * buckets, bridge or buy of the held token goes, and no idle sale but the one of a bucket being cut or left. Absent: all
+   * of it is known, and the observation hashes as before.
+   */
+  harvestUnread?: true
+  /**
    * otto/mamoru#413 (spec 012 SAV-R1, R3): the account's savings books. `pending`: harvested USDC (raw) in the Safe not
    * yet deposited as savings; `shares`: the vault shares tagged savings, per vault. Both are already in `balances` and
    * `vaults`: allocation, the drain band and every entry see the account without them (`bucketObs`); only the savings
@@ -94,6 +101,12 @@ export type Observation = {
    * (Monad, a policy with no vault bucket), and the observation hashes as before.
    */
   savings?: { pending: bigint; shares: Partial<Record<RegistryName, bigint>> }
+  /**
+   * otto/mamoru#626: the account keeps savings books and they could not be made (`harvestUnread` is set with it): how much of
+   * its vaults is savings is not known, so none of them is redeemed for its bucket's weight. Absent: `savings` says what
+   * there is, and the observation hashes as before.
+   */
+  savingsUnknown?: true
   /**
    * otto/mamoru#618 (spec 020): the held layer of a policy with `hold`. `left`: what the signed limits of its pool still
    * let through, in raw savings units, as the contract counts them and less the operator's margin. `due`: USDC left to

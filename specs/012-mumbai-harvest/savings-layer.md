@@ -7,7 +7,8 @@ free bucket money. Related: #433 (fee on vault growth), #380 (Portfolio shows sa
 
 - **SAV-R1. Harvested USDC is savings.** The USDC side of a harvest's collected fees, plus the USDC a harvest sale
   (HRV-R1) returned, is `pending` savings. Pending savings are not free money: no entry, swap, bridge or HRV-R3 sweep
-  spends them. They wait in the Safe until a **savings deposit** puts them into the Stable bucket's vault.
+  spends them. They wait in the Safe until a **savings deposit** puts them into the Stable bucket's vault. While a
+  harvest or its sale is not read, no free USDC is placed either (HRV-R1, #626).
 - **SAV-R2. Savings deposit.** A `vault_deposit` with `savings: true` of `min(pending, maxDeposit, vaultRoom)`, only
   when that is at least the vault floor (`max(vaultMinDeposit, entry floor)`, the same as allocate's), the V4 room
   reserve holds after it (HRV-R7, `reinvestFits`) and the V4 vault ratio leaves room. Less waits and adds up with the
@@ -39,9 +40,16 @@ Derived at every review from the account's stored ops (as `harvested.ts` does), 
   `-= ` assets of each savings deposit;
 - `shares[vault] += ` the deposit's minted shares, `basis += ` its assets; a deposit whose receipt is not read yet is
   counted at the vault rate of the review (so the drain band never sees it as bucket money);
-- a confirmed withdrawal subtracts its stored `savingsOut`; a confirmed Stop resets the books (new epoch);
-- clamps: `pending ≤ USDC held`, `shares ≤ shares held`; what a clamp takes is stored per epoch (like
-  `harvestedCut`) so a later deposit never re-tags as savings. A clamp lowers basis pro rata.
+- a confirmed withdrawal subtracts its stored `savingsOut`; a confirmed Stop resets the books. One prepared while the books
+  could not be made stores what the split needs instead (`savingsUnsplit`), and the books make it once they can be. While a
+  harvest of before it is unread that split can still change, and the savings are unknown;
+- clamps: `pending ≤ USDC held`, `shares ≤ shares held`; what was held is stored at its block (like `harvestedCuts`) so a
+  later deposit never re-tags as savings: of one block, the lowest. While a harvest or its sale is unread it is stored whether
+  it dips or not, unless one stored before says as much, and it goes only once a Stop has emptied the books after it
+  (otto/mamoru#626). A clamp lowers basis pro rata;
+- books that cannot be made are unknown, not empty (`Observation.savingsUnknown`, otto/mamoru#626): a vault is not
+  redeemed for the weight of its bucket until they can be, for part of it may be savings. So are those of a review of a block
+  that what was held is not kept for any more (`booksFloor`), and of an account with the balances of thousands of reviews kept.
 
 Savings + bucket is always the account: the books are a partition of balances already counted, never an addition.
 

@@ -286,3 +286,49 @@ describe('Lab harvest modes (22 Nov): sweep floor by size and the 50x sale trigg
     expect(harvestSaleOf({ ...aged, harvested: { WETH: { amount: 2n * 10n ** 14n, since: 1_000 - 7 * 86_400 } } }, V8).proposal).toMatchObject({ harvestSale: true })
   })
 })
+
+describe('a harvest nobody read yet (otto/mamoru#626)', () => {
+  // On the Safe and in no book: what the last harvest brought, as far as this review can know.
+  const fees = (USDC_: bigint, WETH_: bigint) => ({ balances: { USDC: USDC_, USDT: 0n, cbBTC: 0n, WETH: WETH_ } })
+  const unread = { harvestUnread: true as const }
+  const cases = { 'the volatile side': fees(0n, 2n * 10n ** 16n), 'the USDC side': fees(60n * USDC, 0n), both: fees(60n * USDC, 2n * 10n ** 16n) }
+
+  test('a few dollars of the volatile side: the idle sale takes them whole; unknown, it does not', () => {
+    const few = 2n * 10n ** 15n
+    const o = account(500n * USDC, 0n, 0n, fees(0n, few))
+    const d = decide(o, V8)
+    // No bucket is short: it is the sale of idle money, not a step of the allocation.
+    expect(d.trail.map((s) => s.reason)).not.toContain('STRATEGY_PREFERENCE_DEVIATION')
+    expect(d.proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', amountIn: few })
+    expect(decide({ ...o, ...unread }, V8).proposal).toBeNull()
+  })
+  test('taken for ordinary money it is sold or placed; unknown, none of it moves, and the review says why', () => {
+    for (const over of Object.values(cases)) {
+      expect(decide(account(500n * USDC, 0n, 0n, over), V8).proposal).not.toBeNull()
+      const d = decide(account(500n * USDC, 0n, 0n, { ...over, ...unread }), V8)
+      expect([d.proposal, d.kind, d.reason]).toEqual([null, 'hold', 'DECIDE_WAIT_HARVEST_READ'])
+    }
+  })
+  test('nor by a policy with fixed weights, nor to another chain', () => {
+    const empty = { positions: [], vaults: [vault('vault:gtUSDCp', 0n), vault('vault:waBasUSDC', 0n)] }
+    const o = account(0n, 0n, 0n, { ...fees(900n * USDC, 0n), ...empty })
+    const fixed = { ...V8, allocation: undefined } as typeof V8
+    expect(decide(o, fixed).proposal).not.toBeNull()
+    expect(decide({ ...o, ...unread }, fixed).proposal).toBeNull()
+  })
+  test('what spends none of it goes on: a harvest, a reduce, the deposit of savings already read', () => {
+    const more = { ...position(WETH, 1n, 250n * USDC), collectable1: 20n * USDC }
+    const same = (o: Observation, kind: string) => {
+      const [known, not] = [decide(o, V8), decide({ ...o, ...unread }, V8)]
+      expect(known.proposal?.kind as string).toBe(kind)
+      expect(not.proposal).toEqual(known.proposal)
+    }
+    same(account(500n * USDC, 0n, 0n, { ...cases.both, positions: [more, position(BTC, 2n, 250n * USDC)] }), 'harvest')
+    same(account(300n * USDC, 0n, 0n, { ...cases.both, positions: [position(WETH, 1n, 900n * USDC), position(BTC, 2n, 250n * USDC)] }), 'reduce')
+    same(account(500n * USDC, 0n, 5n * USDC, {}), 'vault_deposit')
+  })
+  test('absent, every decision is byte for byte the one of before', () => {
+    const o = account(500n * USDC, 0n, 0n, cases.both)
+    expect(decide({ ...o, harvestUnread: undefined }, V8)).toEqual(decide(o, V8))
+  })
+})
