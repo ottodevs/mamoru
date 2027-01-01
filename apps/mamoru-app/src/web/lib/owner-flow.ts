@@ -32,7 +32,7 @@ export function isAddress(s: string): s is Hex0x {
 export function errorText(e: unknown): string {
   if (isPromptCancel(e)) return flowCopy.cancelled
   if (e instanceof ApiRequestError || e instanceof PasskeyError) return e.message
-  return e instanceof Error && e.message ? e.message : flowCopy.apiFailed
+  return e instanceof Error && e.message && e.name !== 'TimeoutError' ? e.message : flowCopy.apiFailed
 }
 
 export type OwnerKind = 'activate' | 'transfer' | 'stop' | 'renew'

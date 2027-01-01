@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { ApiRequestError, httpClient, type ApiClient } from '../../src/web/api/client.ts'
+import { errorText } from '../../src/web/lib/owner-flow.ts'
 
 // otto/mamoru#680: what the browser can say of a signed action whose answer did not come, or came from somebody else.
 const SIG = { prepareId: 'p_5a7e', credentialId: 'c', authenticatorData: 'a', clientDataJSON: 'c', signature: 's' }
@@ -59,6 +60,20 @@ describe('a signed action', () => {
       const e = await errorOf(httpClient.transfer(K, SIG))
       expect([e.status, e.message]).toEqual([status, 'no' === body.error ? 'no' : 'Account not found.'])
     }
+  })
+
+  test('a connection that hangs is cut, and then it is unknown too; a read that hangs says so in words', async () => {
+    const real = AbortSignal.timeout
+    const limits: number[] = []
+    AbortSignal.timeout = (ms) => (limits.push(ms), AbortSignal.abort(new DOMException('signal timed out', 'TimeoutError')))
+    try {
+      globalThis.fetch = ((_: string, init: RequestInit) => new Promise((_ok, cut) => (init.signal!.aborted ? cut(init.signal!.reason) : undefined))) as unknown as typeof fetch
+      for (const [action, send] of SENDS) expect([action, (await errorOf(send(httpClient))).code]).toEqual([action, 'SEND_UNKNOWN'])
+      expect(errorText(await errorOf(httpClient.ops(K)))).toBe('Mamoru did not answer. Try again.')
+    } finally {
+      AbortSignal.timeout = real
+    }
+    expect(Math.min(...limits)).toBeGreaterThan(90_000)
   })
 
   test('with no connection nothing leaves, and it says so', async () => {

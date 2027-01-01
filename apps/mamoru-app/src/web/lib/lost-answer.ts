@@ -237,6 +237,9 @@ function stop(): void {
   for (const w of open) w.none(w.lost)
 }
 
+/** What stays of an account that is closed on this device: what may still be on its way, without how much it was. */
+const closed = (l: LostSend): LostSend[] => (l.gone ? [] : [{ ...l, amountUsdc: undefined }])
+
 export const lostSends = {
   /** By account, each of those nobody has an answer to, without the ones that this page is sending. */
   get(accountKey: string): readonly LostSend[] {
@@ -250,14 +253,15 @@ export const lostSends = {
   drop: (id: string): void => remove((l) => l.id === id),
   /** Another approval of this kind is asked for, or worked: what was said of the last one goes. */
   dropGone: (accountKey: string, kind: LostSend['kind']): void => remove((l) => l.accountKey === accountKey && l.kind === kind && !!l.gone),
-  /** Another account is signed in: nothing of the one before is kept. */
+  /** These accounts are signed in: what is left of another one waits for its own next sign-in, and nobody sees it here. */
   only(accountKeys: readonly string[]): void {
-    if (read().all.some((l) => !accountKeys.includes(l.accountKey))) remove((l) => !accountKeys.includes(l.accountKey))
+    const other = (l: LostSend): boolean => !accountKeys.includes(l.accountKey)
+    if (read().all.some((l) => other(l) && (l.gone || l.amountUsdc))) write((all) => all.flatMap((l) => (other(l) ? closed(l) : [l])))
   },
-  /** Signed out or locked: the searches end. What may still be on its way waits for the next sign-in to its account, without how much it was. */
+  /** Signed out or locked: the searches end. */
   forget(): void {
     stop()
-    write((all) => all.filter((l) => !l.gone).map(({ amountUsdc: _, ...l }) => l))
+    write((all) => all.flatMap(closed))
   },
   subscribe(l: () => void): () => void {
     if (!listeners.size && typeof window !== 'undefined') window.addEventListener('storage', heard)
@@ -315,26 +319,36 @@ export function lookForLost(api: ApiClient, qc: QueryClient, accountKey: string,
   const look = async <T>(sends: LostSend[], ask: () => Promise<T>, d: { find: (v: T, l: LostSend) => unknown; tells: (v: T, l: LostSend) => boolean; keep: (v: T) => void }): Promise<boolean> => {
     if (!sends.length) return true
     const began = clock.now()
+    let v = undefined as T
     try {
-      const v = await ask()
-      // Signed out while it was on its way: it belongs to nobody here.
-      if (mine !== epoch) return false
-      const has = sends.map((l) => d.find(v, l))
-      // First what was read, and then the line goes: what waits for it is never free in between.
-      if (has.some(Boolean)) d.keep(v)
-      sends.forEach((l, i) => {
-        if (has[i]) return found(l, has[i])
-        // Another tab knew it first: what this page waits for ends as well.
-        if (l.gone) return waiters.has(l.id) ? ended(l, l.gone, l.goneAt ?? began) : undefined
-        if (began <= unsentFrom(l)) return
-        if (d.tells(v, l)) ended(l, 'unsent', began)
-        else if (began > unsentFrom(l) + UNSEEN_MS) ended(l, 'unseen', began)
-      })
-      return true
+      v = await ask()
     } catch (e) {
-      // Not read, or not to be understood: it says nothing, and the next one is asked for.
-      return !signedOut(e)
+      if (signedOut(e)) return false
+      // Mamoru is down or busy, or there is no connection: nothing is known, however long it takes. A refusal is an answer, one that says nothing.
+      if (!(e instanceof ApiRequestError) || e.status >= 500 || e.status === 429) return true
     }
+    // Signed out while it was on its way: it belongs to nobody here.
+    if (mine !== epoch) return false
+    const says = sends.map((l) => {
+      try {
+        return { it: d.find(v, l), tells: d.tells(v, l) }
+      } catch {
+        // Not to be understood: it does not have it, nor say that it is not there.
+        return { it: null, tells: false }
+      }
+    })
+    // First what was read, and then the line goes: what waits for it is never free in between.
+    if (says.some((s) => s.it)) d.keep(v)
+    sends.forEach((l, i) => {
+      const { it, tells } = says[i]!
+      if (it) return found(l, it)
+      // Another tab knew it first: what this page waits for ends as well.
+      if (l.gone) return waiters.has(l.id) ? ended(l, l.gone, l.goneAt ?? began) : undefined
+      if (began <= unsentFrom(l)) return
+      if (tells) ended(l, 'unsent', began)
+      else if (began > unsentFrom(l) + UNSEEN_MS) ended(l, 'unseen', began)
+    })
+    return true
   }
 
   void (async () => {

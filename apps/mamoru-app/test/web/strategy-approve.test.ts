@@ -46,7 +46,7 @@ const unsure = (message: string) => ({ ok: false as const, sent: true as const, 
 
 afterEach(() => {
   lostSends.forget()
-  lostSends.only([])
+  for (const l of lostSends.get('k')) lostSends.drop(l.id)
 })
 
 describe('an assertion', () => {

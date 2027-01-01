@@ -185,6 +185,16 @@ describe('when it can be said that it was not sent', () => {
     expect(a.reads.length).toBe(4)
   })
 
+  test('one that can never be understood, or is always refused, ends as not found', async () => {
+    for (const says of [() => [op('own-3-transfer', 'transfer', { amountUsdc: 'x' })], () => no(404, 'NOT_FOUND')]) {
+      const P = await page()
+      const c = clock()
+      await P.sendKept({ ...account(c, says), what: what(c), send: () => Promise.reject(lost()), clock: c }).catch(() => undefined)
+      expect(P.lostSends.get(K)[0]).toMatchObject({ gone: 'unseen' })
+      P.lostSends.drop('p_mine')
+    }
+  })
+
   test('a reading that began before that time and ended after it says nothing', async () => {
     const c = clock()
     const t0 = c.now()
@@ -422,12 +432,40 @@ describe('whose it is', () => {
     expect(b.reads.length).toBe(1)
   })
 
-  test('another account is signed in: what was of the one before goes', async () => {
+  test('another account is signed in, and then the first one again: it waits all the same, and the other sees nothing of it', async () => {
+    for (const inFlight of [false, true]) {
+      const c = clock()
+      let lose: (e: unknown) => void = () => undefined
+      const a = account(c, () => new Promise<OpView[]>(() => undefined))
+      const sending = L.sendKept({ ...a, what: what(c), send: () => new Promise((_, r) => (lose = r)), clock: c }).catch(() => undefined)
+      if (!inFlight) lose(lost())
+      await new Promise((r) => setTimeout(r, 1))
+      L.lostSends.forget()
+      const other = account(c, () => [])
+      L.goOnLooking(other.api, other.qc, ['acct_b'], c)
+      expect([L.lostSends.get('acct_b'), L.lostSends.checking('acct_b', 'transfer'), other.reads.length]).toEqual([[], false, 0])
+      if (inFlight) lose(lost())
+      await sending
+      L.lostSends.forget()
+      const back = account(c, () => [op('own-3-transfer', 'transfer', { prepareId: 'p_mine' })])
+      expect([inFlight, L.lostSends.checking(K, 'transfer')]).toEqual([inFlight, true])
+      L.goOnLooking(back.api, back.qc, [K], c)
+      await until(() => store.size === 0)
+    }
+  })
+
+  test('two tabs with two accounts take nothing from each other but what is over, and how much it was', async () => {
     const c = clock()
     for (const accountKey of ['acct_a', 'acct_b']) void L.sendKept({ ...account(c, () => []), what: what(c, { id: accountKey, accountKey }), send: () => new Promise(() => undefined), clock: c })
-    const other = await page()
-    other.goOnLooking(account(c, () => []).api, new QueryClient(), ['acct_b', 'acct_c'], c)
-    expect([other.lostSends.get('acct_a').length, other.lostSends.get('acct_b').length]).toEqual([0, 1])
+    const [a, b] = [await page(), await page()]
+    a.lostSends.only(['acct_a'])
+    b.lostSends.only(['acct_b'])
+    for (const tab of [a, b]) expect([tab.lostSends.checking('acct_a', 'transfer'), tab.lostSends.checking('acct_b', 'transfer')]).toEqual([true, true])
+    expect([...store.values()].join()).not.toContain('50000000')
+    a.lostSends.only(['acct_a', 'acct_b'])
+    store.set('mamoru:lost-sends', JSON.stringify(a.lostSends.get('acct_a').map((l) => ({ ...l, gone: 'unsent', goneAt: c.now() }))))
+    b.lostSends.only(['acct_b'])
+    expect(store.size).toBe(0)
   })
 })
 

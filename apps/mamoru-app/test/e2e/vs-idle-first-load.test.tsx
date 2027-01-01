@@ -335,7 +335,7 @@ for (const [name, leave] of [
     await leave(new QueryClient())
     expect(lostSends.checking('acct-a', 'transfer')).toBe(true)
     expect(lostSends.get('acct-a')[0]!.amountUsdc).toBeUndefined()
-    lostSends.only([])
+    lostSends.drop('p_5a7e')
   })
 
 // The purges the app has (a lock in this tab, a lock or unlock from another tab, a sign-out and a sign-in with another account) remove the

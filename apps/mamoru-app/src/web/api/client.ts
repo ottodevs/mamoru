@@ -233,10 +233,14 @@ export class ApiRequestError extends Error {
   }
 }
 
+/** The Worker answers within 90 s, or twice that where it asks two things. A connection that hangs longer than this is cut: what waits for it ends. */
+const REQUEST_LIMIT_MS = 3 * 60_000
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   noteApproval(path, typeof init?.body === 'string' ? init.body : undefined)
   const res = await fetch(path, {
     ...init,
+    signal: AbortSignal.timeout(REQUEST_LIMIT_MS),
     credentials: 'same-origin',
     headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}), ...passkeyHint(path) },
   })
