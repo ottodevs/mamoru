@@ -152,6 +152,14 @@ test('the report and the two Max have their place from the first paint, and wait
   await page.keyboard.press('Escape')
   await expect(report).toBeEnabled()
   expect(await below()).toBeCloseTo(at, 0)
+  // The balance is in and the session is not: they stay where they are, and the form is as ready as with one Max.
+  await page.goto(`${q}&late=session:6000`)
+  await expect(report).toBeDisabled({ timeout: 5_000 })
+  await page.getByTestId('withdraw-button').locator('visible=true').first().click()
+  await expect(sheet.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled()
+  for (const m of ['max-savings', 'max-all']) await expect(sheet.getByTestId(m)).toBeDisabled({ timeout: 100 })
+  for (const m of ['max-savings', 'max-all']) await expect(sheet.getByTestId(m)).toBeEnabled({ timeout: 10_000 })
+  await page.keyboard.press('Escape')
   // A session that cannot be read offers neither.
   await page.goto(`${q}&down=session`)
   await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
@@ -274,6 +282,19 @@ for (const [how, why] of [['late=ops:4000', 'the history is in'], ['down=ops', '
     await expect(page.getByTestId('renew')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('dialog[open]')).toHaveCount(1)
   })
+
+test('nor for longer than a few seconds where the history never comes', async ({ page }) => {
+  await visit(page, '/?renewdue&kept')
+  await renewalOnItsWay(page)
+  await page.evaluate(() => sessionStorage.clear())
+  await page.goto('/?renewdue&kept&late=funding:800,ops:600000')
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+  // Held back at first: it may be the one that was given.
+  await page.waitForTimeout(2_000)
+  await expect(page.getByTestId('renew')).toHaveCount(0)
+  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 6_000 })
+  await expect(page.locator('dialog[open]')).toHaveCount(1)
+})
 
 test('a copy that the page breaks on: it opens without it, in the same visit', async ({ page }) => {
   await visit(page, '/?dashboard=v7&kept')

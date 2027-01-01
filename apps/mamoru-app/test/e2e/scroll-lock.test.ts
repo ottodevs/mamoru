@@ -56,6 +56,16 @@ describe('lockScroll', () => {
   })
 })
 
+// otto/mamoru#682: a page that breaks on what the browser kept opens again without it (WithoutKept, routes/root.tsx), which is inside the
+// root route. A route with an error component of its own would catch the error first, and that copy would stay.
+test('no route catches an error before the page that opens without what was kept', () => {
+  const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+  expect(router.options.defaultErrorComponent).toBeUndefined()
+  const routes = Object.values(router.routesById) as { id: string; options: { errorComponent?: unknown } }[]
+  expect(routes.length).toBeGreaterThan(5)
+  expect(routes.filter((r) => r.options.errorComponent).map((r) => r.id)).toEqual([])
+})
+
 // Review of PR 532: navigation (browser Back) ends the holds before the router records the page's scroll, tells each
 // holder (its drawer closes), and a hold from before no longer moves the page it was not opened on.
 describe('navigation releases the page', () => {

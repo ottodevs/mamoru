@@ -1512,9 +1512,10 @@ function CheckingPane({ accountKey, kind, onClose }: { accountKey: string; kind:
  * (flag off): today's screen, one Max, no path sent with the prepare. Null too for an account that holds bitcoin
  * (otto/mamoru#618): a withdrawal takes from both sides (spec 020 HB-14), and the savings path would take from one.
  */
-export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null, kept = null }: { /** otto/mamoru#682: opened on the figures of an earlier visit: how old they are. Nothing is filled in from them or prepared until this visit's are in; `off`, why there are none to withdraw from. */ kept?: { ago?: string; off?: string } | null; accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null }) {
+export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null, maxOff = false, kept = null }: { /** otto/mamoru#682: opened on the figures of an earlier visit: how old they are. Nothing is filled in from them or prepared until this visit's are in; `off`, why there are none to withdraw from. */ kept?: { ago?: string; off?: string } | null; accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null; /** otto/mamoru#682: that this account has the two Max is known from an earlier visit only: they keep their place, off, and the form is today's. */ maxOff?: boolean }) {
   const flow = useOwnerAction(accountKey, 'transfer')
-  const tiers = savings !== null
+  const two = savings !== null
+  const tiers = two && !maxOff
   // The path the last prepare was sent with: what the review checks the plan against.
   const [sentTier, setSentTier] = useState<WithdrawTier | null>(null)
   const [amount, setAmount] = useState(initialAmount)
@@ -1574,7 +1575,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
   const unexpectedUnwind = tiers && sentTier === 'savings' && (flow.prepared?.reduce?.length ?? 0) > 0
   const typed = parseUsdc(amount)
   const path = tiers && typed !== null ? pickTier(BigInt(typed), savings) : null
-  const maxes = tiers ? maxOptions(savings, s.maxWithdraw) : []
+  const maxes = two ? maxOptions(savings, s.maxWithdraw) : []
   const done = flow.result !== null
   const checking = flow.busy === 'checking'
   const divergence = flow.prepared?.divergence
@@ -1631,7 +1632,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
         </WithdrawReview>
       ) : (
         <form className="grid gap-[0.55rem]" onSubmit={submit}>
-          <div className={`grid ${tiers ? 'grid-cols-[auto_minmax(0,1fr)]' : 'grid-cols-[auto_minmax(0,1fr)_auto]'} items-stretch gap-2`}>
+          <div className={`grid ${two ? 'grid-cols-[auto_minmax(0,1fr)]' : 'grid-cols-[auto_minmax(0,1fr)_auto]'} items-stretch gap-2`}>
             <AssetPicker value={asset} options={options} onChange={edit(setAsset)} />
             <label className="relative block min-w-0">
               <span className="sr-only">Amount in USD</span>
@@ -1640,16 +1641,16 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
               </span>
               <input className="field pl-7" value={amount} onChange={(e) => edit(setAmount)(e.target.value)} inputMode="decimal" placeholder="0.00" autoComplete="off" />
             </label>
-            {tiers ? null : (
+            {two ? null : (
               <button type="button" className="chipbtn" disabled={!!kept} onClick={() => setAmount(usdExactInput(s.maxWithdraw))}>
                 Max
               </button>
             )}
           </div>
-          {tiers ? (
+          {two ? (
             <div className={`grid gap-2 ${maxes.length > 1 ? 'sm:grid-cols-2' : ''}`} data-testid="withdraw-maxes">
               {maxes.map((m) => (
-                <button key={m.tier} type="button" disabled={!!kept} className="chipbtn grid! h-auto! justify-items-start gap-[0.15rem] py-2! text-left" onClick={() => edit(setAmount)(usdExactInput(m.amount))} data-testid={`max-${m.tier}`}>
+                <button key={m.tier} type="button" disabled={!!kept || maxOff} className="chipbtn grid! h-auto! justify-items-start gap-[0.15rem] py-2! text-left" onClick={() => edit(setAmount)(usdExactInput(m.amount))} data-testid={`max-${m.tier}`}>
                   <span>{m.label}</span>
                   <span className="font-mono text-[0.72rem] font-normal tracking-[0.03em] text-stone normal-case">{m.sub}</span>
                 </button>
@@ -2122,6 +2123,8 @@ export function LostNote({ l, off = false, onRetry, onClose }: { l: LostSend; /*
 
 /** A failed owner operation is offered again in the frame for a week; after that it is only a row of History. */
 const RETRY_NOTE_MS = 7 * 86_400_000
+/** An approval of the last visit holds the row that asks for the next one this long, where this visit's history does not come (otto/mamoru#682). */
+const HOLD_ROW_MS = 5_000
 
 /**
  * The signed-in app (otto/mamoru#510): one view for the four tabs, so the account's reads, an open dialog and a prepared
@@ -2273,9 +2276,17 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const apy = useApy()
   const armed = activationLive(opList)
   // A renewal the owner signed is on its way: the row that asks for it steps aside until it settles.
-  // otto/mamoru#682: one of an earlier visit may be over by now. It holds the row back until this visit's history is in, or fails to come.
+  // otto/mamoru#682: one of an earlier visit may be over by now. It holds the row back until this visit's history is in or fails to come,
+  // and never for more than a few seconds once the account is read.
   const sentRenewal = opList.find((o) => o.kind === 'renew' && !TERMINAL.has(o.state))?.opId ?? null
-  const renewing = checking('renew') || checking('strategy') || (sentRenewal !== null && !(opsKept && ops.isError))
+  const holdsRow = sentRenewal !== null && opsKept && !kept && !ops.isError
+  const [heldEnough, setHeldEnough] = useState(false)
+  useEffect(() => {
+    if (!holdsRow) return
+    const t = setTimeout(() => setHeldEnough(true), HOLD_ROW_MS)
+    return () => clearTimeout(t)
+  }, [holdsRow])
+  const renewing = checking('renew') || checking('strategy') || (sentRenewal !== null && !(opsKept && (ops.isError || heldEnough)))
   const renewAsk = renewAskFor(read, renewing)
   useEffect(() => {
     if (renewAsk && !askedBefore(renewAsk)) setRenewAsked(true)
@@ -2368,7 +2379,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Base sleeve only: the card, its copy and the reads below are about Base and the chains it watches.
   const depositFirstOn = sessionData?.depositFirst === true && chain.chainId === BASE_SLEEVE.chainId
   // otto/mamoru#202: two Max options on Withdraw and its progress in the notice area; off, today's screen.
-  const withdrawTiersOn = withdrawTiersFor((kept ? placed : mine)?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
+  const withdrawTiersOn = withdrawTiersFor(placed?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
   const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
   const otherChains = useOtherChains(otherKey)
   const bridgeOut = useBridgeOut(otherKey)
@@ -2851,7 +2862,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
               </div>
             )}
           </Modal>
-          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} kept={waitsOnCopy ? { ...(kept ? { ago: ageOf(funding.dataUpdatedAt) } : {}), ...(liveDown ? { off: homeCopy.noReading } : fromChain ? { off: homeCopy.withdrawalsPaused } : {}) } : null} />
+          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} maxOff={!sessionRead} kept={waitsOnCopy ? { ...(kept ? { ago: ageOf(funding.dataUpdatedAt) } : {}), ...(liveDown ? { off: homeCopy.noReading } : fromChain ? { off: homeCopy.withdrawalsPaused } : {}) } : null} />
           {read ? (
             <>
               <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />

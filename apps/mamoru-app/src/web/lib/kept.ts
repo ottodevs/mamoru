@@ -90,6 +90,13 @@ const readKept = (): Kept | null => parse(get(KEPT_KEY))
 
 export const forgetKept = (): void => drop(KEPT_KEY)
 
+/** One read of the copy is over: it alone goes from it, unless another tab has kept a newer one. */
+function forgetRead(read: 'ops' | 'vsIdle', at: number | undefined): void {
+  const k = readKept()
+  if (!k?.[read] || k[read].at !== at) return
+  if (!set(KEPT_KEY, JSON.stringify({ ...k, [read]: undefined }))) forgetKept()
+}
+
 /** There is something to open with: the account's page is worth loading at once. */
 export const hasKept = (): boolean => on && readKept()?.funding !== undefined
 
@@ -119,7 +126,9 @@ export function openKept(qc: QueryClient, now: number = Date.now()): boolean {
   put('session', queryKeys.session, k.session!)
   put('funding', queryKeys.funding(k.accountKey), k.funding)
   if (good(k.ops)) put('ops', queryKeys.ops(k.accountKey), k.ops!)
+  else forgetRead('ops', k.ops?.at)
   if (good(k.vsIdle)) put('vsIdle', vsIdleKey(k.accountKey, k.session!.data), k.vsIdle!)
+  else forgetRead('vsIdle', k.vsIdle?.at)
   return true
 }
 
@@ -159,7 +168,10 @@ export function onKeptOver(qc: QueryClient, cb: () => void, every = 60_000): () 
       if (readKept()?.funding?.at === opened.funding?.at) forgetKept()
       return cb()
     }
-    for (const { queryKey } of over) void qc.resetQueries({ queryKey, exact: true })
+    for (const { read, at, queryKey } of over) {
+      if (read === 'ops' || read === 'vsIdle') forgetRead(read, at)
+      void qc.resetQueries({ queryKey, exact: true })
+    }
   }, every)
   return () => clearInterval(t)
 }
@@ -177,7 +189,7 @@ const ADDRESS = /0x[0-9a-f]{40}(?![0-9a-f])/gi
 function withoutWhose(key: string, v: unknown): unknown {
   if (LEFT_OUT.has(key)) return undefined
   if (typeof v !== 'string' || PUBLIC.has(key)) return v
-  const short = v.replace(ADDRESS, shortHex)
+  const short = v.replace(ADDRESS, (m) => shortHex(m))
   return WHOSE.has(key) && !/^0x[0-9a-f]{4}…[0-9a-f]{4}$/i.test(short) ? undefined : short
 }
 

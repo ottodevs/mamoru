@@ -25,7 +25,7 @@ const T0 = Date.parse('2027-01-01T10:00:00Z')
 
 const fake = () => {
   const m = new Map<string, string>()
-  return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, String(v)), removeItem: (k: string) => void m.delete(k), clear: () => m.clear(), key: () => null, length: 0 } as Storage
+  return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, String(v)), removeItem: (k: string) => void m.delete(k), clear: () => m.clear(), key: (i: number) => [...m.keys()][i] ?? null, get length() { return m.size } } as Storage
 }
 const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
 const put = (value: Storage | undefined, was?: PropertyDescriptor) =>
@@ -100,9 +100,9 @@ describe('the next visit opens painted (#682)', () => {
   })
 
   test('nor any other whole address, wherever it is: only of a pool, a vault or a token, which are public', () => {
-    const PUBLIC = new Set(['pool', 'vault', 'token'].map((n, i) => [n, `0x${String(i + 1).repeat(40)}`] as const).map(([, a]) => a))
-    const [pool, vault, token] = [...PUBLIC]
-    const paid = [op(1, { from: SAFE, vaultOut: [{ vault, amountUsdc: '1' }], unwind: [{ pool, tokenId: '1', bps: 1 }], swapBack: [{ token, pool }] } as never), op(2, { note: `it went to ${SAFE}.`, others: [SAFE] } as never)]
+    const PUBLIC = new Set(['pool', 'vault', 'token', 'tokenIn', 'tokenOut'].map((n, i) => [n, `0x${String(i + 1).repeat(40)}`] as const).map(([, a]) => a))
+    const [pool, vault, token, tokenIn, tokenOut] = [...PUBLIC]
+    const paid = [op(1, { from: SAFE, vaultOut: [{ vault, amountUsdc: '1' }], unwind: [{ pool, tokenId: '1', bps: 1 }], swapBack: [{ token, pool, tokenIn, tokenOut }] } as never), op(2, { note: `it went to ${SAFE}.`, others: [SAFE] } as never)]
     for (const f of [rowanFunding('flight'), rowanAfterMove(), withStuckTransfer(), dashboardV23(), dashboardV23TwoVaults(), strategyFunding('mix')]) {
       keepAccount(visited({ funding: f, ops: paid }), KEY, lastLines)
       const whole = new Set(stored()!.match(/0x[0-9a-f]{40}(?![0-9a-f])/gi))
@@ -357,17 +357,21 @@ describe('when it goes', () => {
       const stop = onKeptOver(qc, () => void heard++, 5)
       await new Promise((r) => setTimeout(r, 60))
       stop()
-      return [heard, stored() === null, ...Object.values(keys).map((k) => qc.getQueryData(k) !== undefined)]
+      const left = JSON.parse(stored() ?? 'null')
+      return [heard, left === null ? 'nothing' : Object.keys(keys).filter((k) => left[k]).join(' '), ...Object.values(keys).map((k) => qc.getQueryData(k) !== undefined)]
     }
+    const ALL = 'session funding ops vsIdle'
     // The session or the balance: the page stands on them.
-    expect(await over('session')).toEqual([1, true, true, true, true, true])
-    expect(await over('funding')).toEqual([1, true, true, true, true, true])
-    // The history or the earnings: that one alone.
-    expect(await over('ops')).toEqual([0, false, true, true, false, true])
-    expect(await over('vsIdle')).toEqual([0, false, true, true, true, false])
+    expect(await over('session')).toEqual([1, 'nothing', true, true, true, true])
+    expect(await over('funding')).toEqual([1, 'nothing', true, true, true, true])
+    // The history or the earnings: that one alone, from the page and from what is kept.
+    expect(await over('ops')).toEqual([0, 'session funding vsIdle', true, true, false, true])
+    expect(await over('vsIdle')).toEqual([0, 'session funding ops', true, true, true, false])
     // What this visit read is not an earlier one's.
-    expect(await over('session', (qc) => qc.setQueryData(queryKeys.session, session()))).toEqual([0, false, true, true, true, true])
-    expect(await over('ops', (qc) => qc.setQueryData(queryKeys.ops(KEY), { ops: [] }))).toEqual([0, false, true, true, true, true])
+    expect(await over('session', (qc) => qc.setQueryData(queryKeys.session, session()))).toEqual([0, ALL, true, true, true, true])
+    expect(await over('ops', (qc) => qc.setQueryData(queryKeys.ops(KEY), { ops: [] }))).toEqual([0, ALL, true, true, true, true])
+    // Another tab has kept a newer one since.
+    expect(await over('ops', () => localStorage.setItem(KEPT_KEY, JSON.stringify({ ...JSON.parse(stored()!), ops: { at: Date.now(), data: { ops: [] } } })))).toEqual([0, ALL, true, true, false, true])
   })
 
   test('and the history or the earnings that are too old are not painted with the rest', () => {
@@ -376,6 +380,7 @@ describe('when it goes', () => {
     keepAccount(was, KEY, lastLines)
     const { qc, painted } = next()
     expect([painted, qc.getQueryData(queryKeys.ops(KEY)), qc.getQueryData<FundingView>(queryKeys.funding(KEY))?.usdc]).toEqual([true, undefined, '85080000'])
+    expect(Object.keys(JSON.parse(stored()!))).toEqual(['v', 'accountKey', 'mark', 'session', 'funding', 'vsIdle'])
   })
 
   test('a session that cannot be read is read again, soon and then less often, until it is', async () => {
