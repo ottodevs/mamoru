@@ -303,7 +303,8 @@ async function send<T extends { prepareId?: string }>(path: string, body: { prep
   if (is(answer) && (named === body.prepareId || (named === undefined && !/^[0-9a-f]{44}$/.test(body.prepareId)))) return answer
   throw new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })
 }
-const sendOp = (path: string, body: { prepareId: string }) => send<OpView>(path, body, isOpView)
+/** `kind`: what it is in the account's history. */
+const sendOp = (path: string, body: { prepareId: string }, kind: OpView['kind']) => send<OpView>(path, body, (v) => isOpView(v) && v.kind === kind)
 /** The move that was approved, as its own status has it. */
 const sendMove = <T extends BridgeOutView | EthereumSiblingView>(path: string, body: { prepareId: string }, of: (v: T) => { state: string } | null | undefined) =>
   send<T>(path, body, (v) => !!v && isMoveState(of(v)?.state))
@@ -374,26 +375,26 @@ export const httpClient: ApiClient = {
   // otto/mamoru#340: with the deposit rows (the operator leaves them out for apps that do not ask).
   ops: (k) => request<{ ops: OpView[] }>(acct(k, 'ops?deposits=1')),
   activatePrepare: (k) => post<OwnerTxToSign>(acct(k, 'activate/prepare')),
-  activate: (k, sig) => sendOp(acct(k, 'activate'), sig),
+  activate: (k, sig) => sendOp(acct(k, 'activate'), sig, 'activate'),
   // otto/mamoru#680: the Worker asks the operator for 15 s at most (ASK_TIMEOUT_MS).
   approval: (k, prepareId) => request<unknown>(acct(k, 'approval'), { method: 'POST', body: JSON.stringify({ prepareId }) }, 20_000),
   withdrawAssets: (k) => request<{ assets: { asset: WithdrawAsset; available: boolean; reason?: string }[] }>(acct(k, 'withdraw-assets')),
   transferPrepare: (k, body) => transferPrepareValidated(acct(k, 'transfer/prepare'), body),
-  transfer: (k, sig) => sendOp(acct(k, 'transfer'), sig),
+  transfer: (k, sig) => sendOp(acct(k, 'transfer'), sig, 'transfer'),
   stopPrepare: (k) => post<OwnerTxToSign>(acct(k, 'stop/prepare')),
-  stop: (k, sig) => sendOp(acct(k, 'stop'), sig),
+  stop: (k, sig) => sendOp(acct(k, 'stop'), sig, 'exit'),
   renewPrepare: (k) => post<OwnerTxToSign>(acct(k, 'renew/prepare')),
   strategy: (k) => request<StrategyView>(acct(k, 'strategy')),
   strategyKeep: (k) => post<StrategyView>(acct(k, 'strategy/keep')),
   strategyChallenge: (k, choice) => post<StrategyChallenge>(acct(k, 'strategy/challenge'), choice),
   strategyChoose: (k, body) => post<StrategyView>(acct(k, 'strategy'), body),
   strategyMovePrepare: (k, body) => post<OwnerTxToSign>(acct(k, 'strategy-move/prepare'), body),
-  strategyMove: (k, body) => sendOp(acct(k, 'strategy-move'), body),
-  renew: (k, sig) => sendOp(acct(k, 'renew'), sig),
+  strategyMove: (k, body) => sendOp(acct(k, 'strategy-move'), body, 'renew'),
+  renew: (k, sig) => sendOp(acct(k, 'renew'), sig, 'renew'),
   returnHomePrepare: (k, home) => post<OwnerTxToSign>(acct(k, 'return-home/prepare'), { home }),
-  returnHome: (k, sig) => sendOp(acct(k, 'return-home'), sig),
+  returnHome: (k, sig) => sendOp(acct(k, 'return-home'), sig, 'exit'),
   monadSellPrepare: (k) => post<OwnerTxToSign>(acct(k, 'monad-sell/prepare')),
-  monadSell: (k, sig) => sendOp(acct(k, 'monad-sell'), sig),
+  monadSell: (k, sig) => sendOp(acct(k, 'monad-sell'), sig, 'reduce'),
   bridgeOutPrepare: (k) => post<BridgeOutToSign>(acct(k, 'bridge-out/prepare')),
   bridgeOut: (k, sig) => sendMove<BridgeOutView>(acct(k, 'bridge-out'), sig, (v) => v.route),
   bridgeOutStatus: (k) => request<BridgeOutView>(acct(k, 'bridge-out')),

@@ -147,6 +147,11 @@ describe('operator proxy', () => {
   const LOST: [string, () => Response][] = [
     ['no answer at all', () => { throw new TypeError('connect ECONNRESET') }],
     ['a timeout', () => { throw new DOMException('The operation timed out.', 'TimeoutError') }],
+    // The pages of before read "nothing left" in what has no code of the operator's.
+    ['a page of a gateway', () => new Response('<html>', { status: 502 })],
+    ['a refusal of a proxy', () => new Response('Request Timeout', { status: 408 })],
+    ['a failure with no code', () => Response.json({ error: 'nothing was sent, try again' }, { status: 503 })],
+    ['a code that is none', () => Response.json({ error: 'x', code: 524 }, { status: 524 })],
   ]
   for (const [what, reply] of LOST) {
     test(`a signed action with ${what}: unknown, never "nothing was sent"`, async () => {
@@ -164,8 +169,8 @@ describe('operator proxy', () => {
     })
   }
 
-  test('an answer that did come goes on as it came, a failure too: what it means is not for the Worker to say', async () => {
-    for (const [status, body] of [[409, { error: 'no', code: 'INSUFFICIENT_FUNDS' }], [503, { error: 'no', code: 'REMOTE_UNAVAILABLE' }], [502, { error: 'no', code: 'BRIDGE_FAILED' }], [500, { error: 'no', code: 'OPERATOR_ERROR' }], [524, { error: 'a gateway' }]] as const) {
+  test('an answer of the operator goes on as it came, a failure too: what it means is not for the Worker to say', async () => {
+    for (const [status, body] of [[409, { error: 'no', code: 'INSUFFICIENT_FUNDS' }], [503, { error: 'no', code: 'REMOTE_UNAVAILABLE' }], [502, { error: 'no', code: 'BRIDGE_FAILED' }], [500, { error: 'no', code: 'OPERATOR_ERROR' }]] as const) {
       const op = fakeOperator(() => Response.json(body, { status }))
       const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
       const { cookie, owner } = await onboard(h)
@@ -174,6 +179,12 @@ describe('operator proxy', () => {
         expect([path, res.status, await res.json()]).toEqual([path, status, body])
       }
     }
+    // What only prepares or reads sends nothing: a gateway's answer is its answer.
+    const op = fakeOperator(() => Response.json({ error: 'a gateway' }, { status: 524 }))
+    const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
+    const { cookie, owner } = await onboard(h)
+    expect((await h.post(`/api/accounts/${owner.accountKey}/bridge-out/prepare`, {}, { cookie })).status).toBe(524)
+    expect((await h.request(`/api/accounts/${owner.accountKey}/ops`, { cookie })).status).toBe(524)
   })
 
   test('only a signed action is ever "being checked": a question, or a path that is no submit, without an answer is not', async () => {

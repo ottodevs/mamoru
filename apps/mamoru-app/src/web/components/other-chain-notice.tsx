@@ -168,7 +168,8 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     } catch (e) {
       // It is spent; what is said of it is why it was refused, or what is kept.
       if (e instanceof SearchOver) setPrepared(null)
-      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
+      const no = e instanceof SearchOver ? e.refusal : e
+      if (no) setError(errorText(no))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
@@ -261,7 +262,8 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     } catch (e) {
       // It is spent; what is said of it is why it was refused, or what is kept.
       if (e instanceof SearchOver) setPrepared(null)
-      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
+      const no = e instanceof SearchOver ? e.refusal : e
+      if (no) setError(errorText(no))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])

@@ -181,13 +181,13 @@ test('refused: its own words are what is said, in the dialog and nowhere else', 
   await expect(note(page)).toHaveCount(0)
 })
 
-test('refused once its dialog was closed: Home says that it was not sent', async ({ page }) => {
+test('refused once its dialog was closed: Home says that it was not sent, and why', async ({ page }) => {
   await withdraw(page, '/?dashboard=v7&sent=refused&slowsend=20000')
   await expect.poll(() => prompts(page)).toBe(1)
   await page.keyboard.press('Escape')
   await expect(button(page)).toBeDisabled()
   await page.clock.fastForward(20_000)
-  await expect(note(page)).toContainText('Your withdrawal of 10.00 USDC was not sent.')
+  await expect(note(page)).toContainText('Your withdrawal of 10.00 USDC was not sent. You can withdraw less than that right now.')
   await expect(button(page)).toBeEnabled()
 })
 

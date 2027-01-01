@@ -720,7 +720,8 @@ describe('every route that asks for or sends an owner approval takes any passkey
     test(path, async () => {
       const w = await both({ live: true, any: true, owners: [WALLET, K2.proxy] })
       await drive(w, K2.credentialId)
-      const sent = posts(w).at(-1)
+      // After a refusal the operator is asked what came of it (otto/mamoru#680): that is not one of these.
+      const sent = posts(w).findLast((c) => c.path !== '/approval')
       expect([sent?.path.endsWith('/prepare'), sent?.ctx.approver]).toEqual([path.endsWith('/prepare') || path === '/backup-owner/follow', key(K2)])
     })
 })

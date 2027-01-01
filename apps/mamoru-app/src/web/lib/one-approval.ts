@@ -225,7 +225,8 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
       }
       // It is spent: the next tap prepares it again. What is said of it is why it was refused, or what is kept.
       if (e instanceof SearchOver) setParts(parts.some((p) => p.signed) ? expire(parts, cur) : null)
-      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
+      const no = e instanceof SearchOver ? e.refusal : e
+      if (no) setError(errorText(no))
     } finally {
       setBusy(null)
     }

@@ -24,6 +24,9 @@ let meanwhile: (() => Promise<void>) | null
 /** What the operator prepares, bent; and what it answers to a submit (an Error: nothing comes back). */
 let bent: { input?: Partial<StrategyMoveInput>; tx?: Record<string, unknown> }
 let submitted: { status: number; body: unknown } | Error
+/** What the operator says came of the approval, when it is asked; and which ones it was asked about. */
+let came: { status: number; body: unknown } | Error
+let askedOf: unknown[]
 let forwarded: Record<string, unknown>[]
 
 const input = (): StrategyMoveInput => preparedMove(w.address, w.now(), bent.input).strategyMove
@@ -59,6 +62,8 @@ beforeEach(async () => {
   meanwhile = null
   bent = {}
   submitted = { status: 200, body: { opId: 'own-1', state: 'submitted', kind: 'renew' } }
+  came = { status: 200, body: { state: 'never' } }
+  askedOf = []
   forwarded = []
   await w.open([SHARED])
   w.flag('strategies', true, w.id.accountKey)
@@ -76,6 +81,11 @@ beforeEach(async () => {
       }
     }
     if (c.path === '/strategy-move/prepare') return { status: 200, body: prepared() }
+    if (c.path === '/approval') {
+      askedOf.push(c.body)
+      if (came instanceof Error) throw came
+      return came
+    }
     if (c.path !== '/strategy-move') return null
     forwarded.push(c.body)
     await meanwhile?.()
@@ -308,15 +318,35 @@ describe('the newest approval wins (ST-04, S-12)', () => {
 })
 
 describe('what the operator says decides whether it is a choice', () => {
-  test('a refusal of its own leaves the strategy as it was, and passes', async () => {
+  test('a refusal leaves the strategy as it was once the operator says that it never was sent, and passes', async () => {
     const tx = await asked()
-    for (const [status, code] of [[409, 'BRIDGE_IN_FLIGHT'], [404, 'PREPARE_UNKNOWN'], [503, 'OWNER_CHECK_UNAVAILABLE']] as const) {
+    for (const [status, code] of [[409, 'BRIDGE_IN_FLIGHT'], [404, 'PREPARE_UNKNOWN'], [503, 'OWNER_CHECK_UNAVAILABLE'], [500, 'OPERATOR_ERROR']] as const) {
       submitted = { status, body: { error: 'x', code } }
+      askedOf = []
       await refused(send(signed(K1, tx)), status, code)
+      expect(askedOf).toEqual([{ prepareId: tx.prepareId }])
+    }
+    // One that was taken needs no question.
+    submitted = { status: 200, body: { opId: 'own-1', state: 'submitted', kind: 'renew' } }
+    askedOf = []
+    expect((await send(signed(K1, tx))).status).toBe(200)
+    expect([askedOf, rows().length]).toEqual([[], 1])
+  })
+  test('a refusal with a code, and the operator does not say that it never was sent: it is a choice (otto/mamoru#680)', async () => {
+    const sent = { state: 'sent', prepareId: 'x', op: { opId: 'own-1', state: 'submitted', kind: 'renew', updatedAt: '2027-01-01T10:00:00.000Z' } }
+    const says: (typeof came)[] = [new Error('down'), { status: 200, body: { state: 'in-hand' } }, { status: 200, body: sent }, { status: 404, body: { error: 'not found' } }, { status: 502, body: { state: 'never' } }, { status: 200, body: { state: 'never', more: 1 } }]
+    for (const [i, s] of says.entries()) {
+      came = s
+      submitted = { status: 503, body: { error: 'x', code: 'UPSTREAM_BUSY' } }
+      w.pass(1_000)
+      bent = { input: { generation: String(i + 4) } }
+      const r = await send(signed(K1, await asked()))
+      expect([i, r.status, r.body.code, rows().length]).toEqual([i, 503, 'UPSTREAM_BUSY', i + 1])
     }
   })
   test('no answer, or one that does not say, is a choice: it may have been sent', async () => {
-    const answers: [typeof submitted, number][] = [[new Error('timeout'), 504], [{ status: 500, body: { error: 'x', code: 'OPERATOR_ERROR' } }, 500], [{ status: 502, body: 'bad gateway' }, 502]]
+    came = { status: 200, body: { state: 'in-hand' } }
+    const answers: [typeof submitted, number][] = [[new Error('timeout'), 504], [{ status: 500, body: { error: 'x', code: 'OPERATOR_ERROR' } }, 500], [{ status: 502, body: 'bad gateway' }, 504]]
     for (const [i, [s, status]] of answers.entries()) {
       submitted = s
       w.pass(1_000)

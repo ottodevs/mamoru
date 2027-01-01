@@ -260,7 +260,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
           await prepare()
           return null
         }
-        setError(errorText(e))
+        setError(errorText(no ?? e))
         return null
       } finally {
         if (shown()) setBusy(null)

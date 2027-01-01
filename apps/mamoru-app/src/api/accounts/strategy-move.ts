@@ -10,7 +10,7 @@ import { apiError } from '../errors.ts'
 import { b64url } from '../auth/challenge.ts'
 import { assertionOf } from '../auth/owner-assertion.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
-import type { ForwardGuard, OperatorFetch } from './operator.ts'
+import { neverSent, type ForwardGuard, type OperatorFetch } from './operator.ts'
 import { readMoveChain, type MoveChain } from './stop-reads.ts'
 import type { AccountRow } from './store.ts'
 import { HOLD_POLICY, notOffered, strategyGate, used, type Choice } from './strategy.ts'
@@ -62,16 +62,6 @@ const preparedAt = (input: StrategyMoveInput): number => input.validUntil - stra
 function limitsOf(input: StrategyMoveInput, now: number): 'validity' | 'cap' | null {
   if ([input.validAfter, preparedAt(input)].some((t) => Math.abs(t - now) > CLOCK_SLACK_S)) return 'validity'
   return BigInt(input.capUsdc) > BigInt(ENGINE_SETTINGS_BOUNDS.capUsdc.max) * 1_000_000n ? 'cap' : null
-}
-
-/**
- * Whether a refusal of the operator says that nothing was sent. Each of its own is a 4xx or a 503 with a code; its
- * unexpected error, and what stands in front of it (a tunnel, a proxy), may come after the transaction left.
- */
-function nothingSent(answer: { status: number; text: string }): boolean {
-  if (!(answer.status >= 400 && answer.status < 500) && answer.status !== 503) return false
-  const code = objectOf(answer.text)?.code
-  return typeof code === 'string' && code !== 'OPERATOR_ERROR'
 }
 
 /** It may be one that already ran, sent twice: it does not say that nothing changed. */
@@ -161,7 +151,8 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
     const proof = await approved(c, row, a, b64url(hexToBytes(m.hash)), may)
     if (proof instanceof Response) return proof
     return async (answer) => {
-      if (answer && nothingSent(answer)) return null
+      // A refusal does not say by itself that nothing left (otto/mamoru#680): only the operator does, asked about this very approval.
+      if (answer && !(answer.status >= 200 && answer.status < 300) && (await neverSent(c, operatorFetch, row, sent.prepareId))) return null
       // Taken, or nobody can say: the owner chose it, and until the account runs it nothing is bought (HB-16). The answer
       // stays the operator's.
       const written = async (waits: readonly number[]): Promise<boolean> => {

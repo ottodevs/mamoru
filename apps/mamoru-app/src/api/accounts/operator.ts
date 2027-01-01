@@ -84,27 +84,34 @@ export async function operatorSignature(secret: string, method: string, path: st
   return Array.from(mac, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-/** A signed GET of `/api/accounts/<key>/<what>` at the operator of `row`'s chain; null when it cannot be had (unset, unreachable, not OK). */
-export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> {
+/** A signed call of `/api/accounts/<key>/<what>` at the operator of `row`'s chain, a POST when it has a `body`; null when it cannot be had (unset, unreachable, not OK). */
+async function operatorCall(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string, body?: string, timeoutMs = OPERATOR_TIMEOUT_MS): Promise<unknown | null> {
   const env = c.env
+  const method = body === undefined ? 'GET' : 'POST'
   const operatorUrl = operatorUrlFor(env, row.chain_id)
   if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return null
   const path = `/api/accounts/${row.account_key}/${what}`
   const header = base64url(JSON.stringify(accountContext(row)))
   const ts = Math.floor(Date.now() / 1000).toString()
-  const sig = await operatorSignature(env.OPERATOR_SECRET, 'GET', path, header, '', ts)
+  const sig = await operatorSignature(env.OPERATOR_SECRET, method, path, header, body ?? '', ts)
   try {
-    const res = await operatorFetch(operatorUrl + path, { method: 'GET', headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json' }, signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS) })
+    const res = await operatorFetch(operatorUrl + path, {
+      method,
+      headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
     return res.ok ? await res.json() : null
   } catch (e) {
     console.error('operator unreachable', e instanceof Error ? e.message : String(e))
     return null
   }
 }
+export const operatorGet = (c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> => operatorCall(c, operatorFetch, row, what)
 
 /**
- * otto/mamoru#680: a signed action left the Worker and no answer came. Any answer that did come goes on as it is: the app asks what came of
- * the approval after all of them (lib/lost-answer.ts). The words are for a page that does not.
+ * otto/mamoru#680: a signed action left the Worker, and no answer came or one that is not the operator's. Every other answer goes on as it
+ * is: the app asks what came of the approval after all of them (lib/lost-answer.ts). The words are for a page from before that.
  */
 const sendUnknown = (c: Context) => apiError(c, 504, 'Mamoru is checking it. Look at your account before you approve again.', 'SEND_UNKNOWN')
 
@@ -117,6 +124,9 @@ const parsed = (text: string): unknown => {
 }
 /** What came of an approval is answered from memory (approvals.ts of the operator): one that takes longer is asked again by the app. */
 const ASK_TIMEOUT_MS = 15_000
+/** otto/mamoru#680: the operator says that this approval never was sent, and never will be. Nothing else says it. */
+export const neverSent = async (c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, prepareId: unknown): Promise<boolean> =>
+  readApproval(await operatorCall(c, operatorFetch, row, 'approval', JSON.stringify({ prepareId }), ASK_TIMEOUT_MS), String(prepareId))?.state === 'never'
 /**
  * otto/mamoru#680: what came of an approval whose answer was lost, as the operator of this account's chain says it, and only in one of
  * its three forms. "never" releases the button, so nothing else may look like it: an operator from before the question, or any other
@@ -599,6 +609,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       }
       const instead = await then?.(r)
       if (instead) return instead
+      // Each refusal and failure of the operator has a code: this one came from something in front of it, which knows nothing of what left.
+      if (!ok && opts.is === 'send' && typeof (parsed(r.text) as { code?: unknown } | null)?.code !== 'string') return sendUnknown(c)
       const out = await answerWithCredentials(c, approvals, by, r)
       return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
     }

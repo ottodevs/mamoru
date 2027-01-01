@@ -10,14 +10,15 @@ const K = 'acct_5a7e'
 const OP = { opId: 'own-1-transfer', kind: 'transfer', state: 'submitted', updatedAt: '2027-01-01T10:00:00.000Z', prepareId: ID }
 /** What each move answers: its own status, with the move in it, and the approval that it answers. */
 const MOVES: Record<string, { prepareId: string }> = { 'bridge-out': { enabled: true, route: { state: 'sending' }, prepareId: ID } as never, 'eth-convert': { enabled: true, route: null, convert: { state: 'sending' }, prepareId: ID } as never, 'ethereum-sibling': { state: 'sending', offered: false, prepareId: ID } as never }
-const SENDS: [string, (api: ApiClient) => Promise<unknown>][] = [
-  ['activate', (a) => a.activate(K, SIG)],
-  ['transfer', (a) => a.transfer(K, SIG)],
-  ['stop', (a) => a.stop(K, SIG)],
-  ['renew', (a) => a.renew(K, SIG)],
-  ['strategy-move', (a) => a.strategyMove(K, SIG as never)],
-  ['return-home', (a) => a.returnHome(K, SIG)],
-  ['monad-sell', (a) => a.monadSell(K, SIG)],
+/** Each route, and what it is in the history where it has a row there. */
+const SENDS: [string, (api: ApiClient) => Promise<unknown>, string?][] = [
+  ['activate', (a) => a.activate(K, SIG), 'activate'],
+  ['transfer', (a) => a.transfer(K, SIG), 'transfer'],
+  ['stop', (a) => a.stop(K, SIG), 'exit'],
+  ['renew', (a) => a.renew(K, SIG), 'renew'],
+  ['strategy-move', (a) => a.strategyMove(K, SIG as never), 'renew'],
+  ['return-home', (a) => a.returnHome(K, SIG), 'exit'],
+  ['monad-sell', (a) => a.monadSell(K, SIG), 'reduce'],
   ['bridge-out', (a) => a.bridgeOut(K, SIG)],
   ['eth-convert', (a) => a.ethConvert(K, SIG)],
   ['ethereum-sibling', (a) => a.ethereumSibling(K, SIG)],
@@ -45,13 +46,15 @@ describe('a signed action', () => {
     })
 
   test('its own operation, or its own move, is the answer', async () => {
-    for (const [action, send] of SENDS) {
-      const body = MOVES[action] ?? OP
+    for (const [action, send, kind] of SENDS) {
+      const body = MOVES[action] ?? { ...OP, kind }
       answer(() => Response.json(body))
       expect([action, await send(httpClient)]).toEqual([action, body] as never)
-      // What another one answers is not.
-      answer(() => Response.json(MOVES[action] ? OP : MOVES['bridge-out']))
-      expect([action, (await errorOf(send(httpClient))).code]).toEqual([action, 'SEND_UNKNOWN'])
+      // What another one answers is not, be it with this approval's own id.
+      for (const other of kind ? [MOVES['bridge-out'], ...['activate', 'transfer', 'exit', 'renew', 'reduce', 'enter'].filter((k) => k !== kind).map((k) => ({ ...OP, kind: k }))] : [OP]) {
+        answer(() => Response.json(other))
+        expect([action, (other as { kind?: string }).kind, (await errorOf(send(httpClient))).code]).toEqual([action, (other as { kind?: string }).kind, 'SEND_UNKNOWN'])
+      }
     }
   })
 

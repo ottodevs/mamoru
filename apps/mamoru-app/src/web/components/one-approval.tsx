@@ -158,7 +158,8 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
       const problem = promptProblemOf(e)
       if (problem) return report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
       if (e instanceof SearchOver) setPrepared(null)
-      if (!(e instanceof SearchOver) || e.refusal) setError(errorText(e))
+      const no = e instanceof SearchOver ? e.refusal : e
+      if (no) setError(errorText(no))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.ethereumSibling(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
