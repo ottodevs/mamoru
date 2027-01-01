@@ -159,6 +159,12 @@ describe('each network says itself what the file is about to sign for, and what 
     ] as const) expect([over, await files(over as Partial<Says>)]).toEqual([over, want])
   })
 
+  test('one that Mamoru could not read stays behind, unless the file recovers it by itself after all', async () => {
+    const one = { on: [LONG], holds: [LONG] }
+    for (const [over, want] of [[one, 'other'], [{ ...one, guardians: [FILE, TEAM] }, 'other'], [{ on: true, holds: true }, 'same'], [{ on: true, holds: false }, 'same'], [{ ...one, guardians: [FILE, OTHER] }, 'same'], [{ ...one, guardians: [FILE, TEAM], threshold: 2n }, 'same']] as const)
+      expect([over, await left('unread', over as Partial<Says>, SIBLING)]).toEqual([over, want])
+  })
+
   test('the modules and the guardians of one that stays behind are of one call; on Ethereum there may be no Safe, and that is an answer', async () => {
     const all = (chainId: number, safe: Address, modules: Address[]) => modules.flatMap((m) => [[chainId, safe, 'isModuleEnabled', m], [chainId, m, 'getGuardians', safe], [chainId, m, 'threshold', safe]])
     for (const [safe, modules] of [[{ chainId: 143, safe: MONAD }, [RECOVERY_MODULE]], [SIBLING, [RECOVERY_MODULE, LONG]]] as [Left, Address[]][]) {

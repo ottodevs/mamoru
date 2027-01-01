@@ -1101,7 +1101,7 @@ export class RecoveryAttempts {
     if (runs) return this.runsAlready(net, at.ctx === undefined ? [this.slot(acc, asked.chainId).guardianRecovery] : this.askedThere(a, at).map(({ t }) => t.stands))
     const known = parseList(passkeys ?? [], (raw) => this.keyOf(raw), MOST_OWNERS).filter((k) => k !== null)
     const s = await this.standing(acc, at, guardian)
-    if (s.kind === 'unread') return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${net} could not be read just now: nothing was sent, try again in a minute`)
+    if (s.kind === 'unread' || (s.kind === 'left-out' && s.reason === 'unread')) return refuse(503, 'RECOVERY_READ_UNAVAILABLE', `your account on ${net} could not be read just now: nothing was sent, try again in a minute`)
     if (s.kind === 'left-out' && s.reason === 'other-guardians') return refuse(409, ...cannotStart('guardians', net))
     if (s.kind === 'left-out') return refuse(409, s.reason === 'no-file' ? 'RECOVERY_NOT_GUARDIAN' : 'RECOVERY_TARGET_REFUSED', s.reason === 'no-file' ? `this recovery file is not on your account on ${net}: only its owners can change it` : `your account on ${net} cannot be recovered now`)
     if (s.kind === 'refused') return refuse(409, ...cannotStart(s.why, net))

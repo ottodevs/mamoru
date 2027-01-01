@@ -235,7 +235,10 @@ describe('the wait', () => {
   test('one that stays behind: who is asked about it, and why it does, by Mamoru or by nobody', () => {
     const out = { reason: 'not-deployed', hasMoney: false } as const
     expect([out, { ...out, hasMoney: true }, { ...out, unread: true as const }, { ...out, reason: 'no-file' as const }].map(mayHoldMoney)).toEqual([false, true, true, true])
-    expect([out, { ...out, unread: true as const }].map(whyBehind)).toEqual(['Your account is not set up there yet.', 'It could not be checked just now. If you go on, it stays behind.'])
+    expect([out, { ...out, unread: true as const }].map(whyBehind)).toEqual(['Your account is not set up there yet.', 'It could not be checked just now.'])
+    // Each true of all that it stands for: a file that is on a module that is off, and one that another guardian keeps behind, whoever has to ask.
+    expect((['no-file', 'other-guardians', 'unread'] as const).map((reason) => whyBehind({ reason }))).toEqual(['Your recovery file is not active there.', 'Recovery was changed there outside Mamoru.', 'It could not be checked just now.'])
+    expect(recoveryProblem(coded('RECOVERY_OTHER_GUARDIANS'), false).text).toBe('The recovery of this account was changed outside Mamoru, so it cannot be started here. Nothing was sent. Contact support.')
   })
 
   test('the networks in a sentence', () => {

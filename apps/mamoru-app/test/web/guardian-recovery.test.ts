@@ -63,7 +63,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
     const elsewhere = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, chain, assert: async () => ({ credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) }).catch((x: unknown) => x)
     expect([(elsewhere as RecoveryRequestError).code, calls.length, read]).toEqual(['BUILD_MISMATCH', 2, []])
     // And a challenge that names another one: the text that the file signs would name it. Neither the passkey nor the file signs anything.
-    for (const chainIds of [[8453, 1], [1], [1, 8453], [], ['8453,1'], undefined]) {
+    for (const chainIds of [[8453, 1], [1], [1, 8453], [], ['8453,1'], ['8453'], [[8453]], 8453, '8453', undefined]) {
       calls.length = 0
       c.chainIds = chainIds as number[]
       let prompts = 0
@@ -217,7 +217,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
     expect([await again(), (asked as { chainId: number }[][]).map((l) => l.map((s) => s.chainId))]).toEqual(['RECOVERY_LEFT_OUT', [[1, 143]]])
     expect(read.at(-1)).toEqual([listed, f.address])
     // One that was set up, whatever it is said to hold: it can have what Mamoru does not read. One that was not, when there is money.
-    for (const [reason, hasMoney] of [['other-guardians', false], ['no-file', false], ['no-passkey-signer', false], ['not-deployed', true]] as const) {
+    for (const [reason, hasMoney] of [['other-guardians', false], ['no-file', false], ['no-passkey-signer', false], ['unread', false], ['not-deployed', true]] as const) {
       listed = { ...list, leftOut: [{ ...out!, reason, hasMoney }] }
       expect([await again(), (asked as { reason: string }[][]).map((l) => l.map((s) => s.reason))]).toEqual(['RECOVERY_LEFT_OUT', [[reason]]])
     }

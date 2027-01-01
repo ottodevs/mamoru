@@ -623,9 +623,12 @@ export class GuardianRecoveryRelay {
       const others = async (): Promise<SafeForRecovery> => (home ? { kind: 'refused', ...at, why: 'guardians' } : await out('other-guardians'))
       if (r.recoveryModulesOn.length > 1) {
         const each = await Promise.all(r.recoveryModulesOn.map((m) => this.read(safe, undefined, m)))
+        if (each.some((x) => x.kind === 'safe' && x.guardians.some((g) => isAddressEqual(g, guardian)))) return await others()
         const unread = each.find((x) => x.kind !== 'safe')
-        if (unread) throw new Error(unread.kind === 'unread' ? unread.error : 'the Safe reads as not deployed')
-        return await (each.some((x) => x.kind === 'safe' && x.guardians.some((g) => isAddressEqual(g, guardian))) ? others() : out('no-file'))
+        if (!unread) return await out('no-file')
+        // It is left out whichever of the two it is, so a read that fails does not hold back the home. Of the home itself nothing is guessed.
+        if (home) throw new Error(unread.kind === 'unread' ? unread.error : 'the Safe reads as not deployed')
+        return await out('unread')
       }
       if (!r.moduleEnabled || !r.guardians.some((g) => isAddressEqual(g, guardian))) return await out('no-file')
       // Before what waits there: the other guardian can ask for one after another, and the home would wait for each of them.

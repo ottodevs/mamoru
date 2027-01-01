@@ -179,7 +179,7 @@ const begin = async (opts: StartOptions) => ({ newOwner: recoveryPasskeyOwner(Bi
 export async function startRecoveryWithFile(opts: StartOptions): Promise<RecoveryStarted & { attempt: string; waitSeconds: number }> {
   const { send, guardian, newOwner, c } = await begin(opts)
   // The page speaks of Base, and the text that the file signs names every network of the challenge.
-  if (String(c.chainIds) !== String(BASE)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another network. Nothing was signed.')
+  if (!Array.isArray(c.chainIds) || c.chainIds.length !== 1 || c.chainIds[0] !== BASE) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another network. Nothing was signed.')
   const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, waitSeconds: c.waitSeconds, nonce: c.nonce, issuedAt: c.issuedAt })
   // The new passkey signs the nonce first (one prompt), so the file is opened only for a passkey that works.
   const assertion = await (opts.assert ?? assertNewPasskey)(opts.newPasskey.credentialId, c.nonce, c.rpId)

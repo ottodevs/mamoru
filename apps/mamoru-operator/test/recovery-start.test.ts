@@ -186,12 +186,23 @@ describe('which Safes a recovery is about (RC-22)', () => {
       has(two.base)
       expect([holds, await code(list(two))]).toEqual([holds, holds ? '409 RECOVERY_OTHER_GUARDIANS' : '409 RECOVERY_NOT_GUARDIAN'])
     }
-    // One of the two that is not read: nobody knows.
-    const blind = world()
-    blind.eth.n.modules = [RECOVERY_MODULE, LONG]
-    const real = blind.eth.client.readContract.bind(blind.eth.client)
-    spyOn(blind.eth.client, 'readContract').mockImplementation((async (a: { address: Address; functionName: string }) => (a.functionName === 'getGuardians' && isAddressEqual(a.address, LONG) ? Promise.reject(new Error('ECONNRESET')) : real(a as never))) as never)
-    expect(await code(list(blind))).toBe('503 RECOVERY_READ_UNAVAILABLE')
+    // One of the two is not read: it stays behind either way, and the home goes on. With the file on the other one the reason is known. Of the home nothing is guessed.
+    for (const holds of [true, false]) {
+      const blind = world()
+      const has = (net: Net) => {
+        net.n.modules = [RECOVERY_MODULE, LONG]
+        const real = net.client.readContract.bind(net.client)
+        const says = (a: { address: Address; functionName: string }) => (isAddressEqual(a.address, LONG) ? Promise.reject(new Error('ECONNRESET')) : Promise.resolve([holds ? FILE : other.address]))
+        spyOn(net.client, 'readContract').mockImplementation((async (a: { address: Address; functionName: string }) => (a.functionName === 'getGuardians' ? says(a) : real(a as never))) as never)
+      }
+      has(blind.eth)
+      const said = await listed(blind)
+      expect([said.targets.map((t) => t.chainId), said.leftOut, recoveryTargetsOf(said, HOME)]).toEqual([[8453, 143], [{ chainId: 1, safe: HOME, reason: holds ? 'other-guardians' : 'unread', hasMoney: false }], said] as never)
+      expect((await start(blind, await asks(said))).progress.leftOut).toEqual([{ chainId: 1, safe: HOME }] as never)
+      const home = world()
+      has(home.base)
+      expect([holds, await quietly(() => code(list(home)))]).toEqual([holds, holds ? '409 RECOVERY_OTHER_GUARDIANS' : '503 RECOVERY_READ_UNAVAILABLE'])
+    }
   })
 
   test('with the switch or the flag off, or for a Safe that is not a home, it is not offered', async () => {
@@ -2011,10 +2022,11 @@ describe('ops', () => {
     const says = (body: unknown) => new RemotePeer(143, 'http://127.0.0.1:1', SECRET, async () => Response.json(body))
     const target = { kind: 'left-out', chainId: 143, safe: REMOTE, reason: 'no-file', hasMoney: false }
     const others = { ...target, reason: 'other-guardians' }
+    const unread = { ...target, reason: 'unread' }
     const covers = { kind: 'target', chainId: 143, safe: REMOTE, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }
     const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
     for (const bad of bads) await expect(says(bad).recoverySafe(monadCtx, FILE)).rejects.toThrow('did not say')
-    for (const good of [target, others, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE)).toEqual(good as never)
+    for (const good of [target, others, unread, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE)).toEqual(good as never)
     // What it says of its request is shown to the person, and its date is compared with the others'.
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])

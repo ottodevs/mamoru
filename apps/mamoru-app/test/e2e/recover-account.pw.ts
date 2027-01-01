@@ -202,7 +202,7 @@ test('one that could not be checked is said to be so, and the person can go on w
   await page.getByTestId('recover-start').click()
   const asks = page.getByTestId('recover-leave')
   await expect(asks).toContainText('Monad stays behind')
-  await expect(asks).toContainText('It could not be checked just now. If you go on, it stays behind.')
+  await expect(asks).toContainText('It could not be checked just now.')
   await expect(asks).toContainText('You may have money on Monad. This recovery does not reach it.')
   await expect(asks).not.toContainText('not set up there')
   await page.getByTestId('recover-leave-go').click()

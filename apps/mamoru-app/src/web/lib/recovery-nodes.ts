@@ -100,7 +100,9 @@ async function notSo({ chainId, safe, reason }: Pick<RecoveryLeftOut, 'chainId' 
   const has = on.some((m) => m.guardians.some((g) => isAddressEqual(g, guardian)))
   if (reason === 'no-file') return has
   const known = (g: Address) => isAddressEqual(g, guardian) || team.some((t) => t.address === g.toLowerCase())
-  return !has || (on.length === 1 && on[0]!.threshold === 1n && on[0]!.guardians.every(known))
+  const alone = has && on.length === 1 && on[0]!.threshold === 1n && on[0]!.guardians.every(known)
+  // Of one that Mamoru could not read, only that the file recovers it by itself after all.
+  return reason === 'unread' ? alone : !has || alone
 }
 
 /** What each recovery module of that network says of the Safe, in one call, so of one block: with the modules of one and the guardians of the next, a change would be read as what never was. */

@@ -253,6 +253,14 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     w.eth.n.factory = true
     w.eth.n.guardians = [FILE, WALLET]
     expect(await code(asked(w, 'eth'))).toBe('409 RECOVERY_OTHER_GUARDIANS')
+    // Two modules on, the file not on the one that was read and the other one not read.
+    w.eth.n.guardians = [WALLET]
+    w.eth.n.modules = [RECOVERY_MODULE, LONG]
+    const real = w.eth.client.readContract.bind(w.eth.client)
+    const blind = spyOn(w.eth.client, 'readContract').mockImplementation((async (a: { address: Address; functionName: string }) => (a.functionName === 'getGuardians' && a.address === LONG ? Promise.reject(new Error('ECONNRESET')) : real(a as never))) as never)
+    expect(await code(asked(w, 'eth'))).toBe('503 RECOVERY_READ_UNAVAILABLE')
+    blind.mockRestore()
+    w.eth.n.modules = [RECOVERY_MODULE]
     w.eth.n.guardians = [FILE]
     w.eth.n.request = { newOwners: [WALLET], executeAfter: 1n }
     expect(await code(asked(w, 'eth'))).toBe('409 RECOVERY_PENDING')
