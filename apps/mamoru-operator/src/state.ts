@@ -194,6 +194,11 @@ export type ArmedActivation = {
   reserveWei?: string
   /** otto/mamoru#15: unix time after which that swap reverts: an approval never sent is dropped near it. */
   reserveDeadline?: string
+  /** otto/mamoru#667: USDC the signed batch pays the relayer for the sign-up (it waits for a deposit that covers it), and the part that is the Safe's ETH reserve. */
+  startCostUsdc?: string
+  startReserveUsdc?: string
+  /** otto/mamoru#667: the wei that part pays for. */
+  startReserveWei?: string
 }
 
 /**
@@ -351,6 +356,11 @@ export type AccountState = RecoverySlot & {
   seq: number
   /** Signed activation waiting for the first USDC deposit. */
   armed?: ArmedActivation
+  /**
+   * otto/mamoru#667: the Safe's ETH when the reserve its owner pays for was first about to be added, at that Safe nonce: every later
+   * attempt at the same nonce, of this approval or of one signed in its place, adds only what is missing of it.
+   */
+  startEth?: { nonce: string; wei: string }
   /** When owner executions of this account failed (ISO), last 24 h: the relayer's failure budget. */
   ownerFailures?: string[]
   /**

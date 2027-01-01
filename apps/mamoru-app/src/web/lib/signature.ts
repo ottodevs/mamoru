@@ -1,4 +1,5 @@
 import { signedFacts } from '../components/approval-dialog.tsx'
+import { usd, usdPlain } from './money.ts'
 
 /**
  * otto/mamoru#19: every passkey prompt is preceded by one plain line saying what that signature does and what it
@@ -23,12 +24,18 @@ export const signatureCopy = {
     details: 'What you sign',
     // The first signature, as it was worded before v4: it stays in the disclosure so its meaning does not change (#41).
     signs: 'This signature creates your Mamoru account on Base. Only you can take money out of it.',
+    // otto/mamoru#667: what the sign-up costs, said before anything is signed (the most it can be), and exactly once it is prepared.
+    costUpTo: (maxUsdc: string) => `Setting up your account costs up to ${usdPlain(maxUsdc)} USDC, once. It comes out of your first deposit, and you see the exact amount before you deposit.`,
+    cost: (usdc: string) => `Setting up your account costs ${usdc} USDC, once. It comes out of your first deposit.`,
   },
   activate: {
     body: 'This signature lets Mamoru open, adjust and close positions with your USDC.',
     setup: 'Where needed it also creates your Safe on Base and sets up its gas reserve.',
     days: (n: number) => `Valid for ${n} days.`,
     never: 'It can never send your money to anyone but you.',
+    // otto/mamoru#667: with the sign-up paid in the same signature, that payment is named and the promise is about the rest.
+    cost: (usdc: string) => `It also pays ${usdc} USDC, once, for setting up your account.`,
+    neverElse: 'Apart from that, it can never send your money to anyone but you.',
   },
   // otto/mamoru#295 (Rowan, v4): the amount and where it goes come first, right above the button; "only your passkey" is
   // one line under them. The full signed sentence above stays behind "What you sign" (#41).
@@ -59,8 +66,13 @@ function withdraw(asset: string, also: { create?: boolean; fromPool?: boolean } 
   return `This signature ${said}. Only your passkey can do this.`
 }
 
-/** What the activation signature allows, what it sets up and, when the signed lines say it, for how long. */
-export function activateLine(summary: string[]): string {
+/** What the activation signature allows, what it sets up, what it pays (otto/mamoru#667) and, when the signed lines say it, for how long. */
+export function activateLine(summary: string[], startCostUsdc?: string): string {
   const days = signedFacts(summary).days
-  return [signatureCopy.activate.body, signatureCopy.activate.setup, ...(days !== null ? [signatureCopy.activate.days(days)] : [])].join(' ')
+  return [signatureCopy.activate.body, signatureCopy.activate.setup, ...(days !== null ? [signatureCopy.activate.days(days)] : []), ...(startCostUsdc ? [signatureCopy.activate.cost(usd(startCostUsdc))] : [])].join(' ')
+}
+
+/** What the activation can never do, true of what it signs: a sign-up it pays for is the one exception. */
+export function activateNever(startCostUsdc?: string): string {
+  return startCostUsdc ? signatureCopy.activate.neverElse : signatureCopy.activate.never
 }

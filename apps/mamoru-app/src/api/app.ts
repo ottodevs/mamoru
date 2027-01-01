@@ -1,5 +1,5 @@
 import { Hono, type Handler } from 'hono'
-import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type Hex0x, type SessionView } from '@mamoru/domain'
+import { PRODUCTION_BANNER, LIVE_BANNER, START_COST_MAX_USDC, type AppConfig, type Hex0x, type SessionView } from '@mamoru/domain'
 import { SESSION_FLAG_FIELDS, type OpsFlagName } from '@mamoru/policy'
 import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
@@ -119,11 +119,12 @@ export function createApp(options: AppOptions = {}) {
     // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
     if (env) {
-      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required', 'guardian_recovery', 'second_passkey_live'], env)
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required', 'start_cost', 'guardian_recovery', 'second_passkey_live'], env)
       if (f.signin_env_hint) config.envHint = env
       if (f.visitor_example) config.visitorExample = true
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
       if (f.second_method_required) config.secondMethodRequired = true
+      if (f.start_cost) config.startCostMaxUsdc = START_COST_MAX_USDC.toString()
       if (f.guardian_recovery && f.second_passkey_live) config.recovery = true
     }
     const wc = walletConnectProjectId(c.env)

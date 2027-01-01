@@ -17,7 +17,7 @@ import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
-import { accountFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
+import { accountFlagsFor, envFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
 import { defaultRemoteRegistry, remoteOf, upsertRemoteSleeve, verifyRemote, type RemoteRegistry } from '../remote.ts'
 import { answerWithCredentials, approvalsOf, approverNamed, credentialNamed, prepareFor, type ApproverKey } from './approver.ts'
 import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain-funding.ts'
@@ -490,7 +490,11 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  /** otto/mamoru#667: whether this sign-up pays for itself: on Base, while start_cost covers the account's environment. Flags unread: not charged. */
+  const startCharged = async (c: Context<AppEnv>, row: AccountRow): Promise<boolean> =>
+    row.chain_id === BASE && (await envFlagsFor(c.env.DB, ['start_cost'], row.env)).start_cost === true
+
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; /** otto/mamoru#667: this route is the activate prepare: its signed context says whether the sign-up pays for itself. */ startCost?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -531,8 +535,9 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const url = new URL(c.req.url)
     const path = url.pathname + url.search
     const secret = env.OPERATOR_SECRET
+    const startCost = opts.startCost === true && (await startCharged(c, row))
     const send = async (approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
-      const header = base64url(JSON.stringify(accountContext(row, approver)))
+      const header = base64url(JSON.stringify({ ...accountContext(row, approver), ...(startCost ? { startCost: true as const } : {}) } satisfies AccountContext))
       const ts = Math.floor(Date.now() / 1000).toString()
       const sig = await operatorSignature(secret, method, path, header, body, ts)
       const headers: Record<string, string> = { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json' }
@@ -588,13 +593,14 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
 
   const forward = forwardWith()
   const transferPrepare = forwardWith({ tierGate: true })
+  const activatePrepare = forwardWith({ startCost: true })
   routes.get('/:accountKey/funding', forwardWith(chain ? { timeoutMs: (c, row) => (fundingRpcUrls(c.env, row.chain_id).length > 0 ? FUNDING_TIMEOUT_MS : OPERATOR_TIMEOUT_MS), fallback: (c, row) => chainFundingResponse(c, row, chain) } : {}))
   routes.get('/:accountKey/ops', forward)
   routes.get('/:accountKey/withdraw-assets', forward)
   routes.get('/:accountKey/bridge-out', forward)
   routes.get('/:accountKey/ethereum-sibling', forward)
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
-    routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
+    routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : action === 'activate' ? activatePrepare : forward)
     routes.post(`/:accountKey/${action}`, forward)
   }
   if (guards) {

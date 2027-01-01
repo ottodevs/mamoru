@@ -7,7 +7,7 @@ import { nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type Pr
 import { errorText } from '../lib/owner-flow.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
-import { activateLine, signatureCopy } from '../lib/signature.ts'
+import { activateLine, activateNever, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from './sign-banner.tsx'
 
 export const ethereumCopy = {
@@ -41,7 +41,7 @@ function PartBlock({ p, current }: { p: PreparedPart; current: boolean }) {
       </span>
       {p.part === 'base' ? (
         <span className="text-[0.95rem]" data-testid="sign-scope">
-          {activateLine(p.tx.summary)} <strong>{signatureCopy.activate.never}</strong>
+          {activateLine(p.tx.summary, p.tx.startCostUsdc)} <strong>{activateNever(p.tx.startCostUsdc)}</strong>
         </span>
       ) : (
         <ul className="m-0 grid gap-1 pl-5 text-[0.92rem]">

@@ -36,7 +36,7 @@ import { useMaskText } from '../lib/mask.ts'
 import { activePlan, recentMovePool, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
-import { activateLine, signatureCopy } from '../lib/signature.ts'
+import { activateLine, activateNever, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-banner.tsx'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
@@ -1730,7 +1730,7 @@ function StartDialog({ accountKey, s, open, onClose }: { accountKey: string; s: 
             </div>
           </div>
         ) : flow.prepared ? (
-          <Review scope={<ActivateScope summary={flow.prepared.tx.summary} />} lines={flow.prepared.tx.summary} busy={flow.busy} error={flow.error} onApprove={() => void flow.approve()} />
+          <Review scope={<ActivateScope summary={flow.prepared.tx.summary} startCostUsdc={flow.prepared.tx.startCostUsdc} />} lines={flow.prepared.tx.summary} busy={flow.busy} error={flow.error} onApprove={() => void flow.approve()} />
         ) : (
           <>
             {flow.error ? <p className="err mb-3">{flow.error}</p> : null}
@@ -2005,10 +2005,10 @@ function MonadUpgradeDialog({ accountKey, approval, open, onClose, onDone }: { a
 }
 
 /** The activation line, with the one thing it never does in bold. */
-export function ActivateScope({ summary }: { summary: string[] }) {
+export function ActivateScope({ summary, startCostUsdc }: { summary: string[]; startCostUsdc?: string }) {
   return (
     <>
-      {activateLine(summary)} <strong>{signatureCopy.activate.never}</strong>
+      {activateLine(summary, startCostUsdc)} <strong>{activateNever(startCostUsdc)}</strong>
     </>
   )
 }
@@ -2054,7 +2054,7 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
         <>
           {flow.prepared ? (
             <span className="block" data-testid="sign-scope">
-              <ActivateScope summary={flow.prepared.tx.summary} />
+              <ActivateScope summary={flow.prepared.tx.summary} startCostUsdc={flow.prepared.tx.startCostUsdc} />
             </span>
           ) : null}
           {flow.error ? <span className="err mt-1 block">{flow.error}</span> : null}
@@ -2639,6 +2639,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <ExampleAccount stats={exampleStats.data} view="portfolio" />
         ) : empty && f ? (
           <DepositFirst
+            start={f}
             kind={empty}
             address={f.address}
             capUsdc={f.capUsdc}
@@ -2713,6 +2714,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           <Modal open={dialog === 'add'} onClose={() => setDialog(null)} title={homeCopy.add}>
             <DepositDetails
               address={f.address}
+              start={f}
               capUsdc={f.source === 'chain' && !f.chainRead?.capKnown ? undefined : f.capUsdc}
               onConfirmed={() => {
                 // otto/mamoru#191: no Sent screen to close by hand. Base confirmed (and said so): close, read the balance now.

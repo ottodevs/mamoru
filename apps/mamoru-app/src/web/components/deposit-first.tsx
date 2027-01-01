@@ -4,7 +4,7 @@
 import { Link } from '@tanstack/react-router'
 import type { EmptyAccount } from '../lib/empty-account.ts'
 import { usdPlain } from '../lib/money.ts'
-import { DepositDetails } from '../routes/add-money.tsx'
+import { DepositDetails, type StartCostOf } from '../routes/add-money.tsx'
 import '../deposit-first.css'
 
 export const depositFirstCopy = {
@@ -28,7 +28,7 @@ export const depositFirstCopy = {
 }
 
 /** Portfolio when the account is empty: the deposit up front, what happens after it, and the way to an example. */
-export function DepositFirst({ kind, address, capUsdc, minUsdc, active, onConfirmed, onExample }: { kind: NonNullable<EmptyAccount>; address: string; capUsdc?: string; minUsdc: bigint | null; /** The engine already runs for this account: no approval to come. */ active: boolean; onConfirmed: () => void; onExample?: (() => void) | null }) {
+export function DepositFirst({ kind, address, capUsdc, minUsdc, start, active, onConfirmed, onExample }: { start?: StartCostOf; kind: NonNullable<EmptyAccount>; address: string; capUsdc?: string; minUsdc: bigint | null; /** The engine already runs for this account: no approval to come. */ active: boolean; onConfirmed: () => void; onExample?: (() => void) | null }) {
   const c = depositFirstCopy
   return (
     <section className="df" data-testid="deposit-first" data-kind={kind} aria-labelledby="df-title">
@@ -40,7 +40,7 @@ export function DepositFirst({ kind, address, capUsdc, minUsdc, active, onConfir
         </p>
       </div>
       <div className="df-body">
-        <DepositDetails address={address} capUsdc={capUsdc} onConfirmed={onConfirmed} />
+        <DepositDetails address={address} capUsdc={capUsdc} start={{ startCostUsdc: start?.startCostUsdc, startReserveUsdc: start?.startReserveUsdc }} onConfirmed={onConfirmed} />
         <div className="df-after" data-testid="deposit-after">
           <p className="df-k">{c.afterTitle}</p>
           <ol>
