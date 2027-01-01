@@ -240,6 +240,9 @@ describe('the wait', () => {
     // Each true of all that it stands for: a file that is on a module that is off, and one that another guardian keeps behind, whoever has to ask.
     expect((['no-file', 'other-guardians', 'unread'] as const).map((reason) => whyBehind({ reason }))).toEqual(['Your recovery file is not active there.', 'Recovery was changed there outside Mamoru.', 'It could not be checked just now.'])
     expect(recoveryProblem(coded('RECOVERY_OTHER_GUARDIANS'), false).text).toBe('The recovery of this account was changed outside Mamoru, so it cannot be started here. Nothing was sent. Contact support.')
+    // No node can say that one, whatever it holds: with its own reason.
+    const other = { reason: 'another-home', hasMoney: false } as const
+    expect([mayHoldMoney(other), whyBehind(other)]).toEqual([true, 'It belongs with another account on Base.'])
   })
   test('the money on what stays behind: known where it was read, and "may" where it was not, or where the account is set up and reads as empty', () => {
     const at = (network: string, reason: LeftOutWhy, hasMoney: boolean, unread = false) => ({ chainId: 1, network, safe: SAFE, reason, hasMoney, ...(unread && { moneyUnread: true as const }) })

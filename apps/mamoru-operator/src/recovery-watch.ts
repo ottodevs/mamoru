@@ -96,8 +96,8 @@ export const RECOVERY_FINAL_ASK_MS = 24 * 60 * 60_000
 /** Since when its end is known, and not only that it was gone. */
 export const endKnown = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>): number => Date.parse(e.foundAt ?? e.endedAt!)
 
-/** That a block is from after an entry's end was found, and not one that a provider that is behind still shows. `time`: unix seconds. */
-export const afterEnd = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>, time: number): boolean => time * 1000 > endKnown(e)
+/** That a block is not from before an entry's end was found, as one that a provider that is behind still shows; any is when that time is not known. `time`: unix seconds. */
+export const afterEnd = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>, time: number): boolean => !(time * 1000 <= endKnown(e))
 
 /** That a read shows again, on its own module, a request whose end was told and is not for good: a reorganisation can have taken that end. The same request on another module is another one. */
 export const backAgain = (e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>, time: number): boolean =>
@@ -332,6 +332,11 @@ export const requestWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): strin
 
 /** Whether a read shows an entry's request, with whatever nonce. */
 export const waitsStill = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => r.kind === 'safe' && !!r.request && sameRequest(e, r.request)
+
+/** What a provider has of a Safe in the block it is asked for. */
+export type InBlock = Exclude<GuardianRead, { kind: 'unread' }> | 'another block'
+/** That it was read there, and the entry does not wait. */
+export const isGone = (e: WatchedRecovery) => (r: InBlock): boolean => r !== 'another block' && r.kind === 'safe' && !waitsStill(e, r)
 
 /** The same, with its nonce. */
 export const showsEntry = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => waitsStill(e, r) && (r as { recoveryNonce: bigint }).recoveryNonce === BigInt(e.recoveryNonce)

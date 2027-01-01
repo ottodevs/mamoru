@@ -842,6 +842,13 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
       return attemptsOf(w.monadOp.op).standsHere(w.monadOp.acc, { attempt: rec.challenge })!.final
     })
     expect(final).toEqual(['recovered', 'home_ready', 'bound', 'split'])
+    // Nowhere else is one found that is done: set aside it is bound or split, and one that ended is cancelled or taken, which is not asked about again.
+    const { monadOp: { op, acc } } = w
+    const says = () => { const s = attemptsOf(op).standsHere(acc, { attempt: rec.challenge })!; return [s.state, s.final ?? false] }
+    delete acc.guardianRecovery
+    for (const state of ['bound', 'split'] as const) expect([state, ((acc.guardianRecoveryDone = { ...rec, state }), says())]).toEqual([state, ['done', true]])
+    delete acc.guardianRecoveryDone
+    for (const [how, state] of [['cancelled', 'cancelled'], ['changed', 'taken']] as const) expect([how, ((acc.guardianRecoveryEnded = { ...rec, chainId: 143, how }), says())]).toEqual([how, [state, false]])
   })
 
   test('one that its operator knows with another home is not recovered alone, and nothing is signed for it', async () => {

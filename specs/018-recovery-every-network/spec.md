@@ -173,7 +173,8 @@ which can then do everything the first passkey did.
   did not add, or asks for two of them, or has two recovery modules on. That one is left out, whatever waits on it: a
   refusal would keep the home from being recovered for as long as it is so. With two modules on it is left out also when
   one of them was not read, and the list says that it could not be checked. So is one that its own operator knows with
-  another home, for it would take no request of this one; no node can say that, so the person is asked about it. At home it refuses the start. The browser
+  another home, for it would take no request of this one; no node can say that, so none is asked, and the person is asked
+  about it with that reason. At home it refuses the start. The browser
   asks the nodes of RC-20 whether the reason of each Safe that is left out is so. It signs nothing when two of them say
   that it is not: the file is a guardian there on a module that is on, and was said not to be; or it is not, or it
   recovers that Safe alone, and another guardian was said to keep it behind; or the passkey factory is there after

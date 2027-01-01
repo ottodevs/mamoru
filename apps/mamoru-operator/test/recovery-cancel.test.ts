@@ -1248,13 +1248,20 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     expect(await said(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }))).toBe('OK')
     const peer = w.baseOp.op.cfg.remotePeers![143]! as unknown as { recoveryStands(...a: unknown[]): Promise<unknown> }
     const { recoveryStands } = peer
-    let asks = 0
-    peer.recoveryStands = async (...a) => (asks++, { ...((await recoveryStands.apply(peer, a)) as object), state: 'left-behind', kept: true })
+    let calls = 0
+    peer.recoveryStands = async (...a) => (calls++, { ...((await recoveryStands.apply(peer, a)) as object), state: 'left-behind', kept: true })
     for (let i = 0; i < 4; i++) (later(w, MIN), await pass(w, ['base']))
-    for (asks = 1; asks; ) (later(w, MIN), (asks = 0), await pass(w, ['base']))
+    for (calls = 1; calls; ) (later(w, MIN), (calls = 0), await pass(w, ['base']))
     const { acc } = w.baseOp
     const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { wants(a: typeof acc): boolean } }).recoveryAttempts()
     expect([!!acc.recoveryAttempt!.ended, [acc, acc.recoveryElsewhere?.[1]].map((at) => at?.guardianRecovery?.kept), attempts.wants(acc)]).toEqual([true, [undefined, undefined], true])
+    // It is in every pass from there on, with nobody asked until its time comes, and another start does not wait for it.
+    expect(calls).toBe(0)
+    // What waits on a module is another thing: it keeps any start out, until it is cancelled.
+    for (const net of ['base', 'monad'] as const) w[net].cancel(`0x${'c1'.repeat(32)}`, 1n)
+    await goesFinal(w)
+    const list = await w.baseOp.op.recoveryTargets(ctx, { guardian: FILE })
+    expect([attempts.wants(acc), await said(w.baseOp.op.startRecovery(ctx, await asks(list, { passkey: second })))]).toEqual([true, 'OK'])
   })
 
   /** An owner cancels on Ethereum and that is not on disk: a pass that is at work by then holds what the account had before. */

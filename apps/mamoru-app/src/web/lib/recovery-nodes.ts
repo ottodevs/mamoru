@@ -49,7 +49,7 @@ export type SignedFor = Pick<RecoveryTarget, 'chainId' | 'safe' | 'module' | 're
 /** What Mamoru named: the Safes that the file is about to sign for, and those that stay behind. */
 export type Named = { targets: readonly SignedFor[]; leftOut?: readonly Pick<RecoveryLeftOut, 'chainId' | 'safe' | 'reason'>[] }
 
-/** `same`: nothing of it is other than it was named. `unread`: the networks of the Safes that stay behind for a reason that no two nodes said anything of. */
+/** `same`: nothing of it is other than it was named, as far as a node can say. `unread`: the networks of the Safes that stay behind for a reason that no two nodes said anything of. */
 export type Networks = { same: boolean; unread: SafeChainId[] }
 
 /**
@@ -96,8 +96,8 @@ async function notSo({ chainId, safe, reason }: Pick<RecoveryLeftOut, 'chainId' 
   const code = async (at: Address): Promise<Hex> => (await node.getCode({ address: at })) ?? '0x'
   if (reason === 'not-deployed') return (await code(safe)) !== '0x'
   if (reason === 'no-passkey-signer') return keccak256(await code(SIGNER_FACTORY)) === SIGNER_FACTORY_CODEHASH
-  // By its address no node knows whose a Safe is: that is Mamoru's word alone, and the person is told so.
-  if (reason === 'another-home') throw new Error('no node says whose a Safe is')
+  // No node knows whose a Safe is, now or later: the person is asked about it with that reason, as about any Safe that can hold money.
+  if (reason === 'another-home') return false
   const on = (await modulesOf(chainId, safe, node)).filter((m) => m.on)
   const has = on.some((m) => m.guardians.some((g) => isAddressEqual(g, guardian)))
   if (reason === 'no-file') return has
