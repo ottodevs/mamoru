@@ -30,8 +30,12 @@ export function withSent(ops: readonly OpView[], sends: readonly (LostSend | Ans
   const rows = sends.filter((l) => inHistory(l.kind) && !hasIt(ops, l))
   return rows.length ? [...rows.map((l) => (l.state === 'answered' ? { ...l.op, prepareId: l.id } : sentRow(l))), ...ops] : ops
 }
-/** What was answered and this history does not have yet: it is read again until it does. */
-export const owedTo = (ops: readonly OpView[], sends: readonly (LostSend | Answered)[], now: number = Date.now()): boolean => sends.some((l) => l.state === 'answered' && now - l.at < OPEN_MS && !hasIt(ops, l))
+const OFTEN_MS = 5 * 60_000
+/** How often the history is read while it does not have yet what was answered: until it does, or that is not kept any more (a day). */
+export function owedTo(ops: readonly OpView[], sends: readonly (LostSend | Answered)[], now: number = Date.now()): number | false {
+  const owed = sends.filter((l) => l.state === 'answered' && !hasIt(ops, l))
+  return owed.length ? (owed.some((l) => now - l.at < OFTEN_MS) ? 4_000 : 60_000) : false
+}
 
 /** What is on its way out, from the signature until it is confirmed: one line for all of it, with no name of its own where there are two. Not one that is being checked, which has its own line. */
 export function goingOut(ops: readonly OpView[], now: number = Date.now()): OpView | null {

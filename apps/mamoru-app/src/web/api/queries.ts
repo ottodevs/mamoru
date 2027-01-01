@@ -470,21 +470,22 @@ export function useEthereumSibling(accountKey: string | undefined) {
 /**
  * Operations on the account. Polls every 4 s while any operation is not confirmed or failed; otto/mamoru#340: every
  * 30 s while only a deposit is arriving (it turns confirmed about 10 minutes later, once its block is deep enough).
+ * `owed`: how often for what this history does not have yet (otto/mamoru#682, lib/at-once.ts owedTo).
  */
-export function opsInterval(ops: readonly Pick<OpView, 'kind' | 'state'>[] | undefined): number | false {
+export function opsInterval(ops: readonly Pick<OpView, 'kind' | 'state'>[] | undefined, owed: number | false = false): number | false {
   const open = (ops ?? []).filter((op) => !TERMINAL.has(op.state))
-  if (open.some((op) => op.kind !== 'deposit')) return 4_000
-  return open.length ? 30_000 : false
+  const own = open.some((op) => op.kind !== 'deposit') ? 4_000 : open.length ? 30_000 : false
+  return own && owed ? Math.min(own, owed) : own || owed
 }
 
-/** `owed`: this history does not have yet what it should (otto/mamoru#682), and is read until it does, also after a read that failed. */
-export function useOps(accountKey: string | undefined, enabled: boolean, owed: (ops: readonly OpView[]) => boolean = () => false) {
+/** `owed`: this history does not have yet what it should, and is read until it does, also after a read that failed. */
+export function useOps(accountKey: string | undefined, enabled: boolean, owed: (ops: readonly OpView[]) => number | false = () => false) {
   const api = useApi()
   return useQuery({
     queryKey: queryKeys.ops(accountKey ?? ''),
     queryFn: () => api.ops(accountKey as string),
     enabled: enabled && accountKey !== undefined,
-    refetchInterval: (q) => (owed(q.state.data?.ops ?? []) ? 4_000 : opsInterval(q.state.data?.ops)),
+    refetchInterval: (q) => opsInterval(q.state.data?.ops, owed(q.state.data?.ops ?? [])),
   })
 }
 

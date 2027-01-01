@@ -54,11 +54,15 @@ describe('the history has it at once', () => {
     const answered = { ...send(), state: 'answered', op: op({ prepareId: undefined }) } as const
     for (const had of [[], before]) {
       const all = withSent(had, [answered])
-      expect([all.map((o) => o.opId), rowKey(all[0]!), owedTo(had, [answered], T + 60_000)]).toEqual([['own-4-transfer', ...had.map((o) => o.opId)], sentId('p1'), true])
+      expect([all.map((o) => o.opId), rowKey(all[0]!), owedTo(had, [answered], T + 60_000)]).toEqual([['own-4-transfer', ...had.map((o) => o.opId)], sentId('p1'), 4_000])
     }
     // Read, with the name of its approval or without.
     for (const row of [op(), op({ prepareId: undefined })]) expect([withSent([row, ...before], [answered]), owedTo([row], [answered], T + 60_000)]).toEqual([[row, ...before], false])
-    expect([owedTo([], [send()], T), owedTo([], [answered], T + 31 * 60_000)]).toEqual([false, false])
+    expect(owedTo([], [send()], T)).toBe(false)
+    // Each minute after the first five, for as long as it is kept: nobody else asks for it while the reads fail.
+    const late = { ...answered, id: 'p2', at: T + 20 * 60_000, op: op({ opId: 'own-5-transfer', prepareId: undefined }) }
+    const at = (min: number, sends: Parameters<typeof owedTo>[1] = [answered]) => owedTo([], sends, T + min * 60_000)
+    expect([at(4), at(6), at(31), at(23 * 60), at(21, [answered, late]), at(26, [answered, late])]).toEqual([4_000, 60_000, 60_000, 60_000, 4_000, 60_000])
   })
   test('not one that is being checked, that failed, that nobody signed or that nobody saw in half an hour', () => {
     const none = [withSent(before, [send({ state: 'lost' })]), [op({ state: 'failed' })], [op({ state: 'proposed', prepareId: undefined })]].map((ops) => goingOut(ops, T + 60_000))
