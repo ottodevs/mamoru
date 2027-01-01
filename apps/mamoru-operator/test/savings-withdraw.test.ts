@@ -28,7 +28,7 @@ describe('a withdrawal takes savings first (otto/mamoru#413)', () => {
 
   test('otto/mamoru#326: the network fees it pays back come out of them too', async () => {
     const { op } = await withdrawn(conservadorLiveV8.policyId, '1000000', 2_000_000n, 700_000n)
-    expect(op).toMatchObject({ gasPaybackUsdc: '700000', savingsOut: { pending: '1700000', shares: {} } })
+    expect(op).toMatchObject({ gasPaybackUsdc: '100000', savingsOut: { pending: '1100000', shares: {} } })
   })
 
   test('larger: all of the pending savings, the rest is bucket money and not in the books', async () => {

@@ -73,7 +73,7 @@ import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, sh
 import type { Relayer } from './relayer.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
-import { advanceUsdc, gasPaybackOwed } from './gas-payback.ts'
+import { gasPayback, type GasPayback } from './gas-payback.ts'
 import { OWNER_NONCE_KEY } from '@mamoru/account/userop'
 import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage } from './session-usage.ts'
 import { scoped } from './rpc-scope.ts'
@@ -9571,9 +9571,10 @@ export class Operator {
     const owed = this.inScope(acc, 'yield_fee') && this.cfg.chainId !== BRIDGE_MONAD_CHAIN_ID ? yieldFee(acc.ops, YIELD_FEE_BPS, YIELD_FEE_FROM, await this.remoteFeeBase(acc), this.store.state.vaultFeeFrom ? { from: this.store.state.vaultFeeFrom, now: (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })), onSkip: (vault, why) => this.noteVaultFeeSkip(acc.accountKey, vault, why) } : undefined) : null
     let fee = owed?.owedUsdc ?? 0n
     let pay = amount
-    // otto/mamoru#326: the gas the relayer advanced to this Safe, paid back in this same batch under the fee's rules. A
-    // withdrawal no larger than both pays none of it: it stays owed.
-    let gas = this.gasPayback(acc)
+    // otto/mamoru#326: the gas the relayer advanced to this Safe, paid back in this same batch under the fee's rules, at
+    // most a tenth of the amount. A withdrawal no larger than both pays none of it: it stays owed.
+    const back = this.gasPaybackOf(acc, amount)
+    let gas = back?.pay ?? 0n
     if (amount <= fee + gas) gas = 0n
     // otto/mamoru#618: null for every policy that holds no token, and then nothing below changes.
     const held = await this.heldOf(acc, live.safe, r)
@@ -9662,7 +9663,7 @@ export class Operator {
         : []),
       ...(gas > 0n
         ? [
-            `Pay back network fees: ${fmtUsdc(gas)} USDC to Mamoru's relayer ${this.relayer.address}, for the ETH it sent to your Safe`,
+            `Pay back network fees: ${fmtUsdc(gas)} USDC to Mamoru's relayer ${this.relayer.address}. It advanced ${fmtUsdc(back!.advanced)} USDC of gas to your Safe since ${back!.since.slice(0, 10)}, in ${back!.refills} ${back!.refills === 1 ? 'top-up' : 'top-ups'}${back!.paid > 0n ? `; ${fmtUsdc(back!.paid)} USDC is already paid` : ''}${back!.left > 0n ? `; ${fmtUsdc(back!.left)} USDC stays for your next withdrawal` : ''}`,
             ...(pay < amount ? [`${fee > 0n ? 'Both come' : 'It comes'} out of this withdrawal: your Safe cannot free ${fmtUsdc(amount + fee + gas)} USDC, so ${fmtUsdc(pay)} USDC is sent`] : []),
           ]
         : []),
@@ -9674,7 +9675,6 @@ export class Operator {
     return {
       ...(div ? { divergence: div.warning } : {}),
       ...(fee > 0n ? { fee: { feeUsdc: fee.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),
-      ...(gas > 0n ? { gasPayback: { usdc: gas.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),
       reduce: reduce.map((x) => ({ tokenId: x.pos.tokenId.toString(), liquidityBps: x.bps })),
       ...(held ? { held: swaps.filter((sw) => sw.token === held.token).map((sw) => ({ token: sw.token, amount: sw.amountIn.toString(), minimumUsdc: sw.amountOutMinimum.toString() })) } : {}),
       ...(out
@@ -10781,25 +10781,31 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#326: what the next withdrawal pays back of the gas the relayer advanced to this Safe. Never throws: an
+   * otto/mamoru#326: what a withdrawal of `amount` pays back of the gas the relayer advanced to this Safe. Never throws: an
    * owner's exit does not depend on our books. Base only: a remote Safe's operator charges nothing (as the yield fee).
    */
-  private gasPayback(acc: AccountState): bigint {
-    if (this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID || !this.inScope(acc, 'gas_payback')) return 0n
+  private gasPaybackOf(acc: AccountState, amount: bigint): GasPayback | null {
+    if (this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID || !this.inScope(acc, 'gas_payback')) return null
     try {
-      return gasPaybackOwed(acc.gasAdvances, acc.ops)
+      return gasPayback(acc.gasAdvances, acc.ops, amount)
     } catch (e) {
       logErr(`[gas-reserve] ${acc.accountKey} what it owes for gas cannot be worked out, nothing charged:`, thrownSummary(e))
-      return 0n
+      return null
     }
   }
 
-  /** otto/mamoru#326: keeps a refill that was mined, in scope only. Never throws: the ETH is already sent. */
-  private noteGasAdvance(acc: AccountState, obs: Observation, wei: bigint, txHash: string): void {
+  /**
+   * otto/mamoru#326: keeps a mined refill, in scope only, in USDC at the 30-minute TWAP (a spot moved for one block charges
+   * nobody more; no TWAP, no charge). At most `most` wei of it, what a new Safe buys for itself: the threshold follows the
+   * network fee, and what a spike adds to a refill is Mamoru's cost, not the owner's debt. Never throws: the ETH is sent.
+   */
+  private async noteGasAdvance(acc: AccountState, block: bigint, spent: bigint, most: bigint, txHash: string): Promise<void> {
     if (this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID || !this.inScope(acc, 'gas_payback')) return
     try {
-      const usdc = advanceUsdc(wei, obs, 'WETH', this.cfg.registry)
-      if (usdc === null) return logErr(`[gas-reserve] ${acc.accountKey} refill ${txHash} has no price, it is not charged`, undefined)
+      const wei = spent < most ? spent : most
+      const pool = nativePricePool(this.cfg.registry)
+      const tick = await twapTickAt(this.client, address(pool, this.cfg.registry), SELF_RESERVE_TWAP_SECONDS, block)
+      const usdc = usdcForWeiAtTick(wei, tick, entry(pool, this.cfg.registry).token0 === 'WETH')
       acc.gasAdvances = [...(acc.gasAdvances ?? []), { at: now(), wei: wei.toString(), usdc: usdc.toString(), txHash }]
       this.store.save()
     } catch (e) {
@@ -10860,7 +10866,8 @@ export class Operator {
       if (movedOut()) return held('the owner moved money out or stopped in the last 24 h')
       // The balance is read again at send time: the observation may be minutes old, and an op may have spent since.
       const native = await this.client.getBalance({ address: obs.account.address })
-      const value = reserveRefillWei(native, threshold, await this.topUpMarginWei())
+      const margin = await this.topUpMarginWei()
+      const value = reserveRefillWei(native, threshold, margin)
       if (value === 0n) return
       const estimate = value + 50_000n * (await this.gasPrice())
       // Synchronous from here to the record, as chargeActivation: two refills never both take the last slot, and a
@@ -10884,7 +10891,7 @@ export class Operator {
         this.settleSponsor(acc, entry, receipt, receipt.status === 'success' ? value : 0n)
         this.refillHeld.delete(key)
         const gasPaid = receipt.gasUsed !== undefined && receipt.effectiveGasPrice !== undefined ? receipt.gasUsed * receipt.effectiveGasPrice : 0n
-        if (receipt.status === 'success') this.noteGasAdvance(acc, obs, value + gasPaid, hash)
+        if (receipt.status === 'success') await this.noteGasAdvance(acc, obs.block.number, value + gasPaid, policy.gasReserveWei + margin, hash)
         if (receipt.status === 'success') console.log(`[gas-reserve] ${key} refilled +${value} wei (was ${native}, threshold ${threshold}) tx ${hash}`)
         else logErr(`[gas-reserve] ${key} refill reverted, tx ${hash}`, undefined)
       } catch (e) {

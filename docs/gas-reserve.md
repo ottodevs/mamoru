@@ -97,11 +97,13 @@ a fee spike can ask for many refills at once.
 With the scoped flag `gas_payback`, off by default, a refill is an advance and not a gift:
 
 - **What is kept.** Each refill mined while the account is in scope, in `AccountState.gasAdvances`: the ETH sent plus the
-  gas of sending it, in USDC at the lower of the pool's spot and its TWAP. Refills from before are never charged.
+  gas of sending it, in USDC at the pool's 30-minute TWAP. At most 0.0005 ETH of each, what a new Safe buys for itself:
+  what a fee spike adds on top is Mamoru's cost. Refills from before are never charged.
 - **When it is paid.** In the owner's next withdrawal, in USDC, to the relayer, on its own line of the summary the owner
-  signs: "Pay back network fees: 0.70 USDC to Mamoru's relayer ..., for the ETH it sent to your Safe". The engine's
-  sessions cannot pay anyone but the account, so nothing is taken without that signature.
+  signs, with what was advanced, since when, what is already paid and what stays. The engine's sessions cannot pay anyone
+  but the account, so nothing is taken without that signature.
+- **How much at once.** At most a tenth of the amount asked for (`GAS_PAYBACK_MAX_BPS`). The rest stays owed.
 - **When the Safe cannot free both,** it comes out of the amount, and the summary says so.
-- **It never stops a withdrawal.** One no larger than what is owed (with the yield fee) goes in full and pays no gas: it
-  stays owed. So does anything that cannot be read, or has no price.
+- **It never stops a withdrawal,** and in doubt it is not charged: no TWAP, books that cannot be read, a refill whose
+  receipt did not arrive, or an earlier withdrawal that paid it and whose outcome nobody knows yet.
 - **A Stop charges nothing**, and neither does a Safe on another chain.

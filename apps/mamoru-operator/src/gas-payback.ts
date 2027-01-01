@@ -3,46 +3,45 @@
 // and paid back in the owner's next withdrawal, on its own line of the summary the owner signs (the engine cannot pay
 // anyone but the account). Only refills made while the account is in the `gas_payback` scope are kept, so nothing from
 // before is ever charged. When in doubt the owner is not charged, and a withdrawal never waits for this.
-import type { Observation } from '@mamoru/decide'
-import type { Registry } from '@mamoru/registry'
-import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { inUsdc } from './chain.ts'
+import { takenNonces } from './hold-book.ts'
 import type { StoredOp } from './state.ts'
 
-/** One refill the relayer sent: what it cost it (the ETH plus the transaction's gas), and that in raw USDC at the time. */
+/** One refill the relayer sent: the part of its cost that is charged (Operator.noteGasAdvance), and that in raw USDC then. */
 export type GasAdvance = { at: string; wei: string; usdc: string; txHash: string }
 
 /** Below this (raw USDC, 0.01) nothing is charged, as for the yield fee. */
 export const GAS_PAYBACK_MIN = 10_000n
+/** One withdrawal pays back at most this part of what the owner asked for; the rest stays owed. */
+export const GAS_PAYBACK_MAX_BPS = 1_000n
+
+/** `pay` is what this withdrawal pays back; `left` what stays owed after it. Raw USDC. */
+export type GasPayback = { pay: bigint; advanced: bigint; paid: bigint; left: bigint; refills: number; since: string }
 
 const uint = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v)
 
-/**
- * `wei` in raw USDC as the review that asked for the refill saw the price: the lower of the pool's spot and its TWAP, so
- * a spot pushed up for one block charges nobody more. Null when the review has no price.
- */
-export function advanceUsdc(wei: bigint, obs: Pick<Observation, 'ethPrice' | 'pools'>, wrapped: string, registry: Registry): bigint | null {
-  const { pool, sqrtPriceX96 } = obs.ethPrice
-  if (sqrtPriceX96 <= 0n) return null
-  const spot = inUsdc(pool, wrapped, wei, sqrtPriceX96, registry)
-  const twapTick = obs.pools.find((p) => p.name === pool)?.twapTick ?? null
-  if (twapTick === null) return spot
-  const twap = inUsdc(pool, wrapped, wei, sqrtRatioAtTick(twapTick), registry)
-  return twap < spot ? twap : spot
-}
+/** Recorded as failed, but nobody knows: its receipt was not read, or nothing was kept to look for it. It may have run. */
+const OUTCOME_UNKNOWN = new Set(['OWNER_TX_ERROR', 'OWNER_TX_UNTRACEABLE'])
 
 /**
- * What the next withdrawal pays back, raw USDC: every advance less what withdrawals already paid, 0 under GAS_PAYBACK_MIN.
- * A withdrawal counts as paid from the moment it is signed until it fails (as yield-fee.ts `charged`), so the same advance
- * is never in two of them. An advance that cannot be read is left out; a payment that cannot be read stops the charge.
+ * What a withdrawal of `amount` pays back: every advance less what withdrawals already paid, at most GAS_PAYBACK_MAX_BPS
+ * of the amount; null when that is under GAS_PAYBACK_MIN. A withdrawal counts as paid from the moment it is signed until
+ * it is known not to have paid, so the same advance is never in two of them: a proven failure, or an unknown outcome
+ * whose Safe nonce another operation is known to have taken. An advance that cannot be read is left out; a payment that
+ * cannot be read stops the charge.
  */
-export function gasPaybackOwed(advances: readonly GasAdvance[] | undefined, ops: readonly StoredOp[]): bigint {
-  let owed = 0n
-  for (const a of advances ?? []) if (uint(a?.usdc)) owed += BigInt(a.usdc)
-  for (const op of ops) {
-    if (op.kind !== 'transfer' || op.gasPaybackUsdc === undefined || op.state === 'failed') continue
-    if (!uint(op.gasPaybackUsdc)) return 0n
-    owed -= BigInt(op.gasPaybackUsdc)
+export function gasPayback(advances: readonly GasAdvance[] | undefined, ops: readonly StoredOp[], amount: bigint): GasPayback | null {
+  const kept = (advances ?? []).filter((a) => uint(a?.usdc))
+  const advanced = kept.reduce((n, a) => n + BigInt(a.usdc), 0n)
+  const paying = ops.filter((op) => op.kind === 'transfer' && op.gasPaybackUsdc !== undefined)
+  const taken = paying.some((op) => op.state === 'failed') ? takenNonces(ops) : new Set<string>()
+  let paid = 0n
+  for (const op of paying) {
+    if (op.state === 'failed' && !(OUTCOME_UNKNOWN.has(op.code ?? '') && !(op.safeNonce !== undefined && taken.has(op.safeNonce)))) continue
+    if (!uint(op.gasPaybackUsdc)) return null
+    paid += BigInt(op.gasPaybackUsdc)
   }
-  return owed >= GAS_PAYBACK_MIN ? owed : 0n
+  const owed = advanced - paid
+  const most = (amount * GAS_PAYBACK_MAX_BPS) / 10_000n
+  const pay = owed < most ? owed : most
+  return pay >= GAS_PAYBACK_MIN ? { pay, advanced, paid, left: owed - pay, refills: kept.length, since: kept[0]!.at } : null
 }
