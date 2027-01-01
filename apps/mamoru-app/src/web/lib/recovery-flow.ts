@@ -33,11 +33,17 @@ export type RecoveryProgress = {
   leftOut: { chainId: number; network: string; safe: Address }[]
 }
 
-export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean; /** Its network did not say whether the reason is so. */ unread?: true }
+export type LeftOutSafe = { chainId: number; network: string; safe: Address; reason: LeftOutWhy; hasMoney: boolean; /** Its network did not say whether the reason is so. */ unread?: true; /** Mamoru read money there. Without it, it may have some. */ moneyRead?: true }
 /** The person is asked about one of these. What was set up can hold something that Mamoru does not read; where nothing was, only what it did read counts, unless nobody could check that. */
 export const mayHoldMoney = (s: Pick<LeftOutSafe, 'reason' | 'hasMoney' | 'unread'>): boolean => s.hasMoney || s.reason !== 'not-deployed' || !!s.unread
 /** Why one stays behind, in the question about it. */
 export const whyBehind = (s: Pick<LeftOutSafe, 'reason' | 'unread'>): string => (s.unread ? recoveryCopy.leaveUnread : recoveryCopy.leaveWhy[s.reason])
+/** What the question says of the money on those that stay behind. Null: there is none to speak of. */
+export function moneyBehind(safes: readonly LeftOutSafe[]): string | null {
+  const known = safes.filter((s) => s.hasMoney && s.moneyRead && !s.unread)
+  const may = safes.filter((s) => mayHoldMoney(s) && !known.includes(s))
+  return known.length + may.length ? recoveryCopy.leaveMoney(listOf(known.map((s) => s.network)), listOf(may.map((s) => s.network))) : null
+}
 
 export type RecoveryStart = { attempt: string; progress: RecoveryProgress }
 
@@ -115,13 +121,13 @@ export const recoveryCopy = {
   notYours: 'If it is not yours, whoever still has a signer of the account signs in and cancels it, in Home or in Security, before the wait ends.',
 
   leaveTitle: (names: readonly string[]) => `${listOf(names)} ${names.length > 1 ? 'stay' : 'stays'} behind`,
-  leaveWhy: { 'no-file': 'Your recovery file is not active there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Recovery was changed there outside Mamoru.', unread: COULD_NOT_CHECK } satisfies Record<LeftOutWhy, string>,
+  leaveWhy: { 'no-file': 'Your recovery file is not active there.', 'no-passkey-signer': 'A new passkey cannot sign there yet.', 'not-deployed': 'Your account is not set up there yet.', 'other-guardians': 'Recovery was changed there outside Mamoru.', 'another-home': 'It belongs with another account on Base.', unread: COULD_NOT_CHECK } satisfies Record<LeftOutWhy, string>,
   /** The reason is Mamoru's word alone. */
   leaveUnread: COULD_NOT_CHECK,
   /** More than one network, each for its own reason. */
   leaveWhyOn: (network: string, why: string) => `${network}: ${why}`,
-  /** Also for one whose balance nobody could read, or that reads as empty. */
-  leaveMoney: (names: string) => `You may have money on ${names}. This recovery does not reach it.`,
+  /** `known`: where Mamoru read some. `may`: where nobody could read it, or it reads as empty and can hold what Mamoru does not read. */
+  leaveMoney: (known: string, may: string) => `${known ? `You have money on ${known}${may ? `, and you may have some on ${may}` : ''}` : `You may have money on ${may}`}. This recovery does not reach it.`,
   leaveGo: (names: string) => `Go on without ${names}`,
   leaveStop: 'Stop here',
 
@@ -215,6 +221,7 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'BUILD_MISMATCH') return { at: 'passkey', text: say('Mamoru prepared something other than this recovery, so the request was not signed. Reload the page and try again.', 'Mamoru prepared something other than this recovery, so this try was not signed. Reload the page and try again.') }
   if (code === 'RECOVERY_TARGET_REFUSED') return { at: 'passkey', text: say('One network could not take the request, so nothing was sent. Try again later.', 'One network could not take the request. Try again later.') }
   if (code === 'RECOVERY_OTHER_GUARDIANS') return { at: 'passkey', help: true, text: say('The recovery of this account was changed outside Mamoru, so it cannot be started here. Nothing was sent. Contact support.', 'The recovery of this account was changed outside Mamoru, so it cannot be started here. Contact support.') }
+  if (code === 'RECOVERY_OTHER_HOME') return { at: 'passkey', help: true, text: say('That account belongs with another account on Base, so your file cannot recover it from here. Nothing was sent. Contact support.', 'That account belongs with another account on Base, so your file cannot recover it from here. Contact support.') }
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: `${say('A recovery of this account already waits, with another passkey.', 'A recovery of this account already waits, and it may be with another passkey.')} ${recoveryCopy.notYours}` }
   if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }

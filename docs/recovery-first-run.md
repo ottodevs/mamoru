@@ -2,6 +2,8 @@
 
 For the coordinator (otto/mamoru#613). One account on beta, made for this, goes through a whole recovery with its recovery file, the wait included, before the flag is on for anybody else: first a rehearsal that is cancelled, then the real one. Nothing of it was run when this was written. No address, key, password or name of the run goes in this repository or in a ticket.
 
+A Safe recovered alone that stays **On hold** with no signer left to cancel it has a page of its own: [recovery-on-hold.md](recovery-on-hold.md).
+
 It needs the start of a recovery (acba6d570) on both operators, and that and its follow-up (the change that added this file) on the beta Worker.
 
 **What production runs is a check, not a fact.** On 30 December 2026 (e86049b) it had no recovery routes, so nothing there touched the rows of this run. While the run lasts, before any release of app, look that the commit that goes out has the start in it: `git merge-base --is-ancestor acba6d570 <commit>` exits 0. One cut from an older `main` could bring older routes and an older sweep to the database that both share: hold it until the run ends.

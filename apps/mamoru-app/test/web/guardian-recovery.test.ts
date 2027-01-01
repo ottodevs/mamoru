@@ -94,7 +94,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
         { chainId: 8453, safe: SAFE, module: RECOVERY_MODULE, waitSeconds: 7 * 86_400, recoveryNonce: '3' },
         { chainId: 1, safe: SAFE, module: LONG, waitSeconds: 14 * 86_400, recoveryNonce: '0' },
       ],
-      leftOut: [{ chainId: 143, safe: MONAD, reason: 'no-file', hasMoney: true }],
+      leftOut: [{ chainId: 143, safe: MONAD, reason: 'no-file', hasMoney: true, moneyRead: true }],
     }
     const progress = { state: 'waiting', startedAt: '2026-12-04T10:00:00.000Z', readyAt: '1797588000', targets: [], leftOut: [] }
     let listed: unknown = list
@@ -147,7 +147,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
       })
     expect(await go()).toEqual({ attempt: c.nonce, progress } as never)
     expect(steps).toEqual(['challenge', 'passkey', 'used', 'targets', 'networks', 'left out?', 'networks', 'sending true', 'start'])
-    expect(asked).toEqual([[{ chainId: 143, network: 'Monad', safe: MONAD, reason: 'no-file', hasMoney: true }]])
+    expect(asked).toEqual([[{ chainId: 143, network: 'Monad', safe: MONAD, reason: 'no-file', hasMoney: true, moneyRead: true }]])
     const said = { domain: c.domain, account: SAFE, guardian: f.address, nonce: c.nonce, issuedAt: c.issuedAt }
     const signer = async (p: unknown) => recoverMessageAddress(p as { message: string; signature: Hex })
     expect(bodies.targets).toEqual({ account: SAFE, nonce: c.nonce, guardian: f.address, proof: { message: fileProofMessage(said), signature: expect.any(String) as unknown as string } })
@@ -213,7 +213,7 @@ describe('recovery with the recovery file, browser (#497)', () => {
     then = [true]
     answer = false
     // One of them has: it is asked about all.
-    listed = { targets: list.targets.slice(0, 1), leftOut: [{ ...out!, chainId: 1, safe: SAFE, hasMoney: false }, out] }
+    listed = { targets: list.targets.slice(0, 1), leftOut: [{ ...out!, chainId: 1, safe: SAFE, hasMoney: false, moneyRead: undefined }, out] }
     expect([await again(), (asked as { chainId: number }[][]).map((l) => l.map((s) => s.chainId))]).toEqual(['RECOVERY_LEFT_OUT', [[1, 143]]])
     expect(read.at(-1)).toEqual([listed, f.address])
     // One that was set up, whatever it is said to hold: it can have what Mamoru does not read. One that was not, when there is money.

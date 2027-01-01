@@ -558,6 +558,21 @@ describe('one that was signed and never landed is closed (RC-28)', () => {
     }
   })
 
+  test('one on Monad that is asked for seldom by then: once it is closed its operator is asked at the next pass, and each minute until it is final there', async () => {
+    const { w } = await open('monad')
+    for (let i = 0; i < 90; i++) (after(60_000), await pass(w))
+    expect([lines(w)[2], confirming(w)]).toEqual(['open', []])
+    await ok(close(w, { chainId: 143 }))
+    after(60_000)
+    await pass(w)
+    expect([lines(w)[2], confirming(w)]).toEqual(['open', [143]])
+    w.monad.settle()
+    after(60_000)
+    await pass(w, ['monad'])
+    await pass(w, ['base'])
+    expect([lines(w)[2], confirming(w)]).toEqual(['cancelled', []])
+  })
+
   test('somebody sends the request while the owner approves: nothing of the close is done, and it is cancelled as any other', async () => {
     const { w } = await open('monad')
     const p = await w.baseOp.op.prepareCloseRecovery(ctx, { chainId: 143 })
@@ -570,6 +585,13 @@ describe('one that was signed and never landed is closed (RC-28)', () => {
     await goesFinal(w)
     await goesFinal(w)
     expect([lines(w)[2], locks(w)[2]]).toEqual(['cancelled', false])
+    // Before the owner could approve it: what it is refused for is there at the next look too, and it can be cancelled.
+    const { w: soon } = await open('monad')
+    soon.monad.mine({ nonce: 1n, request: { newOwners: [K3], executeAfter: soon.monad.n.now + BigInt(WEEK) } })
+    expect(await said(soon.baseOp.op.prepareCloseRecovery(ctx, { chainId: 143 }))).toBe('409 RECOVERY_PENDING')
+    await pass(soon)
+    await pass(soon)
+    expect(lines(soon)[2]).toBe('waiting')
     // Between the last look and the block: the request does not run twice, and the cancel takes out the one that is there.
     const late = await open('eth')
     const q = await late.w.baseOp.op.prepareCloseRecovery(ctx, { chainId: 1 })
@@ -1218,6 +1240,30 @@ describe("an owner's act ends the attempt in the same step (RC-27)", () => {
     expect([there[0] === there[1], w.sent()[0], w.baseOp.acc.recoveryAttempt!.peers[0]!.told]).toEqual([false, 0, undefined])
     await pass(w, ['base'])
     expect([w.sent()[0], w.baseOp.acc.recoveryAttempt!.peers[0]!.told]).toEqual([1, true])
+  })
+
+  test('an attempt that ended goes on following one whose operator is asked seldom: that its time has not come is not that nothing is left to hear', async () => {
+    const { w } = await started()
+    const p = await w.baseOp.op.prepareCancelRecovery(ctx, { chainId: 1 })
+    expect(await said(w.baseOp.op.submitCancelRecovery(ctx, { chainId: 1, ...sign(p as never, passkey) }))).toBe('OK')
+    const peer = w.baseOp.op.cfg.remotePeers![143]! as unknown as { recoveryStands(...a: unknown[]): Promise<unknown> }
+    const { recoveryStands } = peer
+    let calls = 0
+    peer.recoveryStands = async (...a) => (calls++, { ...((await recoveryStands.apply(peer, a)) as object), state: 'left-behind', kept: true })
+    for (let i = 0; i < 4; i++) (later(w, MIN), await pass(w, ['base']))
+    // Seldom, and so there is a pass that asks nobody.
+    const asked: number[] = []
+    for (let i = 0; i < 10; i++) (later(w, MIN), (calls = 0), await pass(w, ['base']), asked.push(calls))
+    expect([asked.includes(0), asked.some((n) => n > 0)]).toEqual([true, true])
+    const { acc } = w.baseOp
+    const attempts = (w.baseOp.op as unknown as { recoveryAttempts(): { wants(a: typeof acc): boolean } }).recoveryAttempts()
+    expect([!!acc.recoveryAttempt!.ended, [acc, acc.recoveryElsewhere?.[1]].map((at) => at?.guardianRecovery?.kept), attempts.wants(acc)]).toEqual([true, [undefined, undefined], true])
+    // It is in every pass from there on, and another start does not wait for it.
+    // What waits on a module is another thing: it keeps any start out, until it is cancelled.
+    for (const net of ['base', 'monad'] as const) w[net].cancel(`0x${'c1'.repeat(32)}`, 1n)
+    await goesFinal(w)
+    const list = await w.baseOp.op.recoveryTargets(ctx, { guardian: FILE })
+    expect([attempts.wants(acc), await said(w.baseOp.op.startRecovery(ctx, await asks(list, { passkey: second })))]).toEqual([true, 'OK'])
   })
 
   /** An owner cancels on Ethereum and that is not on disk: a pass that is at work by then holds what the account had before. */

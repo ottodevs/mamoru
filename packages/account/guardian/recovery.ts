@@ -193,7 +193,7 @@ export function hasOwners(r: { owners: readonly Address[]; threshold: bigint }, 
 }
 
 export type RecoveryPlan =
-  /** The owner set is exactly the new one: the recovery is done here. */
+  /** The owner set is exactly the new one, and no request for it waits: the recovery is done here. */
   | { kind: 'done' }
   /** No request and those are not the owners: cancelled (or never landed). */
   | { kind: 'none' }
@@ -206,11 +206,11 @@ export type RecoveryPlan =
 
 /** What the operator does next for one Safe and one recovery, from a fresh read and the chain's `now` (seconds). */
 export function planRecovery(r: Extract<GuardianRead, { kind: 'safe' }>, to: NewOwners, now: bigint): RecoveryPlan {
-  if (hasOwners(r, to)) return { kind: 'done' }
   const req = r.request
-  if (!req) return { kind: 'none' }
-  if (!isRequestFor(req, to)) return { kind: 'foreign', newOwners: req.newOwners, executeAfter: req.executeAfter }
-  return now >= req.executeAfter ? { kind: 'finalize', executeAfter: req.executeAfter } : { kind: 'wait', executeAfter: req.executeAfter }
+  // Before the owners: they can have come by hand, and anyone can finalize it until it is over, over the owners of that day.
+  if (isRequestFor(req, to)) return { kind: now >= req!.executeAfter ? 'finalize' : 'wait', executeAfter: req!.executeAfter }
+  if (hasOwners(r, to)) return { kind: 'done' }
+  return req ? { kind: 'foreign', newOwners: req.newOwners, executeAfter: req.executeAfter } : { kind: 'none' }
 }
 
 /** The account rule holds once the recovery is done: the passkey's proxy signs, the file is still the guardian. */

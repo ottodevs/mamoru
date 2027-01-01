@@ -65,7 +65,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     sent: [] as Hex[], /** What each of them was. */ txs: [] as { to: Address; data: Hex }[], pool: new Set<Hex>(),
   }
   const receipts = new Map<Hex, { blockNumber: bigint }>()
-  const events: { address: Address; eventName: string; args: object; blockNumber: bigint; blockHash: Hex; transactionHash: Hex }[] = []
+  const events: { address: Address; eventName: string; args: object; blockNumber: bigint; blockHash: Hex; transactionHash: Hex; topics?: unknown[]; data?: Hex }[] = []
   /** Over which block each reorg was: the ones over it have another hash since. */
   const forks: bigint[] = []
   const hashOf = (b: bigint) => toHex((BigInt(forks.filter((over) => over < b).length) << 96n) + (BigInt(chainId) << 64n) + b, { size: 32 })
@@ -145,6 +145,14 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     mine({ request: null, nonce })
     events.push({ address: RECOVERY_MODULE, eventName: 'RecoveryCanceled', args: { wallet: safe, nonce: nonce - 1n }, blockNumber: n.head, blockHash: hashOf(n.head), transactionHash: tx })
   }
+  /** Somebody finalizes the one that waits, whoever it is; the module says so. */
+  const finalize = (tx: Hex = toHex((0xf1n << 64n) + n.head, { size: 32 })) => {
+    const { newOwners, newThreshold } = n.request!
+    mine({ owners: [...newOwners], needs: newThreshold ?? 1n, request: null })
+    const log = finalizedLog(safe, newOwners, newThreshold ?? 1n, n.nonce - 1n)
+    events.push({ ...log, eventName: 'RecoveryFinalized', args: { wallet: safe, nonce: n.nonce - 1n }, blockNumber: n.head, blockHash: hashOf(n.head), transactionHash: tx })
+    return log
+  }
   const send = async (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex, nonce: number) => void, _only?: { nonce: number }) => {
     if (n.sends === 'refused') throw new Error('no gas for it')
     const hash = toHex((BigInt(chainId) << 128n) + BigInt(n.sent.length), { size: 32 })
@@ -171,8 +179,9 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
     const done = n.request && n.request.executeAfter <= n.now && n.sends !== 'reverted' && n.sends !== 'fails' ? n.request : null
     const asks = done || n.sends === 'reverted' || n.sends === 'fails' ? undefined : decodeFunctionData({ abi: socialRecoveryModuleAbi, data: calls[0]!.callData })
     const [, newOwners, newThreshold] = (asks?.functionName === 'multiConfirmRecovery' ? asks.args : []) as readonly [Address?, Address[]?, bigint?]
-    mine(done ? { owners: done.newOwners, needs: done.newThreshold ?? 1n, request: null } : n.sends === 'fails' ? {} : { nonce: n.nonce + 1n, ...(newOwners ? { request: { newOwners, newThreshold: newThreshold!, executeAfter: n.now + BigInt(WEEK) } } : {}) })
-    const receipt = { status: n.sends === 'reverted' || n.sends === 'fails' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: done ? [finalizedLog(safe, done.newOwners, done.newThreshold ?? 1n, n.nonce - 1n)] : [] }
+    const log = done && finalize(hash)
+    if (!done) mine(n.sends === 'fails' ? {} : { nonce: n.nonce + 1n, ...(newOwners ? { request: { newOwners, newThreshold: newThreshold!, executeAfter: n.now + BigInt(WEEK) } } : {}) })
+    const receipt = { status: n.sends === 'reverted' || n.sends === 'fails' ? 'reverted' : 'success', transactionHash: hash, blockNumber: n.head, blockHash: hashOf(n.head), logs: log ? [log] : [] }
     receipts.set(hash, receipt)
     if (n.sends === 'late') throw new Error('the answer was lost')
     return { hash, receipt }
@@ -198,7 +207,7 @@ export function network(chainId: 8453 | 1 | 143, safe: Address) {
   }
   /** Its latest block is final, and from after all that was done. */
   const settle = () => void Object.assign(n, { final: n.head, finalAt: [BigInt(Math.ceil(Date.now() / 1000)) + 1n, n.now].reduce((a, b) => (a > b ? a : b)) })
-  return { n, client: provider(), provider, send, mine, cancel, settle, reorg, hold, receipts }
+  return { n, client: provider(), provider, send, mine, cancel, finalize, settle, reorg, hold, receipts }
 }
 
 const servers: { stop: (now: boolean) => void }[] = []

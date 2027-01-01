@@ -181,6 +181,11 @@ describe('each network says itself what the file is about to sign for, and what 
       expect([fails, holds, await left('no-file', { fails, holds, on: false }, SIBLING)]).toEqual([fails, holds, want])
   })
 
+  test('whose a Safe is no node can say: of one said to be of another home none is asked, and the person reads that reason and not that it could not be checked', async () => {
+    asked.length = 0
+    for (const over of [{ on: true, holds: true }, { on: false, holds: false }, { safe: '0x' as const }]) expect([over, await left('another-home', over), asked.filter(([chainId]) => chainId === 143)]).toEqual([over, 'same', []])
+  })
+
   test('one that stays behind and is not known holds back no other: its network is named. One that is signed for does', async () => {
     for (const reason of ['no-file', 'other-guardians', 'not-deployed', 'no-passkey-signer'] as const) {
       const leftOut = [{ ...SIBLING, reason }, { chainId: 143, safe: MONAD, reason }] as const

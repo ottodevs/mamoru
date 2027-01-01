@@ -16,7 +16,7 @@ export type AskedSafe = { chainId: number; safe: string; module: string; recover
 
 /**
  * `recovered`: the new passkey is the one owner, or the Safe has the owners it was to have, whoever finalized it. `due`: its request waits and its time is over. `waits`: until
- * `executeAfter`. `not-landed`: the nonce the file signed is not used. `gone`: it was, and that request is not there: cancelled, or
+ * `executeAfter`. Both also when it has those owners already, for it can still be finalized over the ones of that day. `not-landed`: the nonce the file signed is not used. `gone`: it was, and that request is not there: cancelled, or
  * another one took its place. `unspent`: those owners came in another way, so it can still land. `pending`: they did too, and another request
  * waits there, that can take them away again. `early`: nor is the nonce before it, or what used that one waits still in this block, so a later one
  * that has neither can be taken back.
@@ -87,8 +87,7 @@ async function standsAt(client: PublicClient, t: AskedSafe, to: NewOwners, since
   const spent = r.recoveryNonce - BigInt(t.recoveryNonce)
   // The module counts one more for each request it takes, and neither a cancel nor a finalize moves it: at any other count what waits is another one.
   const its = spent === 1n && isRequestFor(r.request, to)
-  if (hasOwners(r, to)) return { at: 'recovered', ...(r.request && !its ? { pending: true } : spent > 0n ? {} : { unspent: true }) }
-  if (spent <= 0n) return { at: 'not-landed', ...(spent < 0n || r.request ? { early: true } : {}) }
-  if (!its) return { at: 'gone' }
-  return timestamp >= r.request!.executeAfter ? { at: 'due' } : { at: 'waits', executeAfter: r.request!.executeAfter }
+  if (its) return timestamp >= r.request!.executeAfter ? { at: 'due' } : { at: 'waits', executeAfter: r.request!.executeAfter }
+  if (hasOwners(r, to)) return { at: 'recovered', ...(r.request ? { pending: true } : spent > 0n ? {} : { unspent: true }) }
+  return spent > 0n ? { at: 'gone' } : { at: 'not-landed', ...(spent < 0n || r.request ? { early: true } : {}) }
 }

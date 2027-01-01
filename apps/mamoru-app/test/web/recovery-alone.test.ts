@@ -10,6 +10,7 @@ import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 import { recoveryProblem, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
 import { knownOwners } from '../../src/web/lib/recovery-owners.ts'
+import { notOurs, ownCall } from '../own-call.ts'
 import { nodeSays } from './nodes.ts'
 
 // otto/mamoru#613 (spec 018 RC-37): the browser side of one Safe recovered alone. What is signed is for the owners that the browser read
@@ -181,14 +182,18 @@ describe('the client of the screens', () => {
     const first = { account: SAFE, attempt: 'f'.repeat(43) }
     saveAttempt(first)
     const paths: string[] = []
+    // By host and not any other: the global `fetch` is one for all test files, and one of them can leave a timer that asks elsewhere.
+    const ours = ['mainnet.base.org', 'base-rpc.publicnode.com', 'gateway.tenderly.co', 'ethereum-rpc.publicnode.com', 'cloudflare-eth.com']
     const nodes = new Set<string>()
     let last = () => Response.json({ ...first, progress })
     let nonces = 0
-    globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const answers = async (url: string, init: RequestInit) => {
+      const host = ownCall(url) ? '' : new URL(url).hostname
+      if (host && !ours.includes(host)) return notOurs(url)
       const body = JSON.parse(String(init.body)) as { method?: string; id?: number; params?: [{ to: Address; data: Hex }] }
       // Base, asked by the browser itself.
-      if (url.startsWith('https://')) {
-        nodes.add(new URL(url).hostname)
+      if (host) {
+        nodes.add(host)
         // And Ethereum, of the Safe that is recovered there.
         const there = nodeSays(body, { chainId: 1, module: LONG, guardian, nonce: 2n })
         if (there) return there
@@ -200,10 +205,15 @@ describe('the client of the screens', () => {
       paths.push(url.replace('/api/recovery/', ''))
       if (url.endsWith('/challenge')) return Response.json({ ...c, nonce: `${nonces++}`.padStart(43, 'n') })
       return url.endsWith('/alone') ? Response.json(alone) : last()
+    }
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      // One of another test, beside each of its own.
+      if (ownCall(url)) await answers('http://127.0.0.1:9/c/relayers', { body: '{}' }).catch(() => {})
+      return answers(url, init)
     }) as unknown as typeof fetch
     const one = () => recoveryClient.one({ account: SAFE, target: { chainId: 1, safe: SAFE }, file, password: PASSWORD, owners: async (set) => set.owners.length === 2 })
     expect(await one()).toEqual({ attempt: first.attempt, progress } as never)
-    expect([paths, savedAttempt(), nodes.size]).toEqual([['challenge', 'alone', 'alone/start'], first, 5])
+    expect([paths, savedAttempt(), [...nodes].sort()]).toEqual([['challenge', 'alone', 'alone/start'], first, [...ours].sort()])
     paths.length = 0
     last = () => new Response('', { status: 502 })
     const lost = await one().catch((e: unknown) => e)

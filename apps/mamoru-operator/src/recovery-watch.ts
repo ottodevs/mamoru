@@ -96,6 +96,13 @@ export const RECOVERY_FINAL_ASK_MS = 24 * 60 * 60_000
 /** Since when its end is known, and not only that it was gone. */
 export const endKnown = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>): number => Date.parse(e.foundAt ?? e.endedAt!)
 
+/** That a block is not from before an entry's end was found, as one that a provider that is behind still shows; any is when that time is not known. `time`: unix seconds. */
+export const afterEnd = (e: Pick<WatchedRecovery, 'endedAt' | 'foundAt'>, time: number): boolean => !(time * 1000 <= endKnown(e))
+
+/** That a read shows again, on its own module, a request whose end was told and is not for good: a reorganisation can have taken that end. The same request on another module is another one. */
+export const backAgain = (e: WatchedRecovery, r: Extract<GuardianRead, { kind: 'safe' }>): boolean =>
+  !e.final && isAddressEqual(watchedModule(e), r.module) && waitsStill(e, r) && r.recoveryNonce <= BigInt(e.recoveryNonce)
+
 /** How many denied ends are kept of one request, so that a search goes on past them. */
 export const RECOVERY_DENIED_KEPT = 50
 export const alsoDenied = (denied: readonly string[] = [], tx: string): string[] => [...denied.filter((x) => !sameTx(x, tx)), tx].slice(-RECOVERY_DENIED_KEPT)
@@ -323,8 +330,16 @@ export const newToWatch = (entries: readonly WatchedRecovery[], r: Extract<Guard
 export const requestWord = (r: Exclude<GuardianRead, { kind: 'unread' }>): string =>
   r.kind === 'none' ? 'no Safe' : `${r.recoveryNonce} ${r.request ? [r.request.executeAfter, r.request.newThreshold, ...r.request.newOwners.map((o) => getAddress(o)).toSorted()].join(' ') : 'nothing'}`
 
-/** Whether a read shows an entry's request, with its nonce. */
-export const showsEntry = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => r.kind === 'safe' && !!r.request && sameRequest(e, r.request) && r.recoveryNonce === BigInt(e.recoveryNonce)
+/** Whether a read shows an entry's request, with whatever nonce. */
+export const waitsStill = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => r.kind === 'safe' && !!r.request && sameRequest(e, r.request)
+
+/** What a provider has of a Safe in the block it is asked for. */
+export type InBlock = Exclude<GuardianRead, { kind: 'unread' }> | 'another block'
+/** That it was read there, and the entry does not wait. */
+export const isGone = (e: WatchedRecovery) => (r: InBlock): boolean => r !== 'another block' && r.kind === 'safe' && !waitsStill(e, r)
+
+/** The same, with its nonce. */
+export const showsEntry = (e: WatchedRecovery, r: Exclude<GuardianRead, { kind: 'unread' }>): boolean => waitsStill(e, r) && (r as { recoveryNonce: bigint }).recoveryNonce === BigInt(e.recoveryNonce)
 
 /** The module an entry waits on. */
 export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => getAddress(e.module ?? RECOVERY_MODULE)
@@ -336,12 +351,12 @@ export const watchedModule = (e: Pick<WatchedRecovery, 'module'>): Address => ge
  * `block`: the one it was made in, with its time in unix seconds; absent when that is one provider's word (otto/mamoru#652): an entry keeps the one it had. `noBlock`: it is, and then a request that this read does not
  * show waits as before, for nobody could say how it ended. How a request that is gone ended is not for a read to say: it is
  * `ended` here, and its events tell. `stands`: the block of an entry's end was read just now and is the chain's. `lost`: the block an
- * entry was last seen to wait in was, and is not.
+ * entry was last seen to wait in was, and is not. `alone`: what this read says of an entry that was known otherwise cannot be taken (otto/mamoru#642, `knownByTwo`): it stays as it was.
  */
 export function stepWatch(
   prev: readonly WatchedRecovery[],
   read: GuardianRead,
-  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; block?: EndBlock & { time: number }; stands?: (e: WatchedRecovery) => boolean; noBlock?: boolean; lost?: (e: WatchedRecovery) => boolean },
+  at: { chainId: number; safe: Address; waitOf: (module: Address) => number | undefined; nowMs: number; ours: (r: RecoveryRequest) => boolean; block?: EndBlock & { time: number }; stands?: (e: WatchedRecovery) => boolean; noBlock?: boolean; lost?: (e: WatchedRecovery) => boolean; alone?: (e: WatchedRecovery) => boolean },
 ): { next: WatchedRecovery[]; events: WatchEvent[]; changed: boolean; behind?: true } {
   const iso = new Date(at.nowMs).toISOString()
   let next = prev.map((e) => ({ ...e }))
@@ -364,7 +379,7 @@ export function stepWatch(
   // The read must not be behind: it no longer shows a request, or shows another one, or one from before with the nonce of then. What was
   // seen in a block that is not the chain's any more says nothing of this one: the request that waits takes its nonce from here.
   const ahead = open.filter((e) => read.recoveryNonce < BigInt(e.recoveryNonce))
-  if (ahead.some((e) => !at.lost?.(e))) return { next, events, changed, behind: true }
+  if (ahead.some((e) => !at.lost?.(e) || at.alone?.(e))) return { next, events, changed, behind: true }
   for (const e of ahead) {
     if (e === waits) continue
     Object.assign(e, { status: 'dropped', endedAt: iso })
@@ -375,7 +390,7 @@ export function stepWatch(
   const taken = () => ({ next, events, changed, ...(behind ? { behind: true as const } : {}) })
   for (const e of open) {
     if (e === waits || e.status !== 'pending') continue
-    if (at.noBlock) {
+    if (at.noBlock || at.alone?.(e)) {
       behind = true
       continue
     }
@@ -383,6 +398,7 @@ export function stepWatch(
     events.push({ kind: 'ended', entry: { ...e } })
     changed = true
   }
+  if (waits?.status === 'ended' && at.alone?.(waits)) return { next, events, changed, behind: true }
   if (waits) {
     const ours = at.ours(req)
     const startedAt = began(req.executeAfter)?.toString() ?? waits.startedAt

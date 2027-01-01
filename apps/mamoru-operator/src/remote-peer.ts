@@ -13,7 +13,7 @@ type Stands = PeerStands
 /** What a request can be, by the operator that has it. A state that the type has and this has not does not compile. */
 const STANDS: Record<Stands['state'], true> = { staged: true, sending: true, unsettled: true, waiting: true, done: true, cancelled: true, 'left-behind': true, taken: true, open: true }
 type Of<K extends SafeForRecovery['kind']> = Extract<SafeForRecovery, { kind: K }>
-const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true, 'other-guardians': true, unread: true }
+const LEFT_OUT: Record<Of<'left-out'>['reason'], true> = { 'no-file': true, 'no-passkey-signer': true, 'not-deployed': true, 'other-guardians': true, 'another-home': true, unread: true }
 const REFUSED: Record<Of<'refused'>['why'], true> = { waits: true, guardians: true }
 const isOne = (of: Record<string, true>, x: unknown) => typeof x === 'string' && Object.hasOwn(of, x)
 const isSafe = (x: unknown): x is Address => typeof x === 'string' && isAddress(x, { strict: false })
@@ -24,7 +24,7 @@ function saysWhatItIs(x: unknown): x is SafeForRecovery {
   const s = (x ?? {}) as Record<string, unknown>
   if (typeof s.chainId !== 'number' || !isSafe(s.safe)) return false
   if (s.kind === 'target') return isSafe(s.module) && isWait(s.waitSeconds) && isWhole(s.recoveryNonce)
-  if (s.kind === 'left-out') return isOne(LEFT_OUT, s.reason) && typeof s.hasMoney === 'boolean'
+  if (s.kind === 'left-out') return isOne(LEFT_OUT, s.reason) && typeof s.hasMoney === 'boolean' && (s.moneyRead === undefined || (s.moneyRead === true && s.hasMoney))
   return s.kind === 'unread' || (s.kind === 'refused' && isOne(REFUSED, s.why))
 }
 
@@ -194,8 +194,9 @@ export class RemotePeer {
     throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
   }
 
-  async recoverySafe(remote: AccountContext, guardian: Address): Promise<SafeForRecovery> {
-    const s = await this.recovery(remote, 'recovery-safe', { guardian })
+  /** `account`: the home, which that operator compares with the one it knows. */
+  async recoverySafe(remote: AccountContext, guardian: Address, account: Address): Promise<SafeForRecovery> {
+    const s = await this.recovery(remote, 'recovery-safe', { guardian, account })
     if (!saysWhatItIs(s)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say what its Safe is')
     return s
   }
@@ -221,9 +222,9 @@ export class RemotePeer {
   async recoveryStands(remote: AccountContext, attempt: string): Promise<Stands | null> {
     const said = await this.recovery(remote, 'recovery-stands', { attempt })
     if (said === null) return null
-    const { chainId, safe, state, executeAfter, waitSeconds, over, kept, confirming, held } = (said ?? {}) as Record<string, unknown>
+    const { chainId, safe, state, executeAfter, waitSeconds, over, kept, final, confirming, held } = (said ?? {}) as Record<string, unknown>
     if (chainId !== this.chainId || !isSafe(safe) || !isAddressEqual(safe, getAddress(remote.address)) || !isOne(STANDS, state) || !(executeAfter === null || isWhole(executeAfter)) || !isWait(waitSeconds)) throw new RemotePeerError(502, 'HTTP_502', 'the operator on the other network did not say how its request is')
-    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(confirming === true ? { confirming } : {}), ...(over === true ? { over } : {}), ...(kept === true ? { kept } : {}), ...(held === 'home-changed' || held === 'closed' ? { held } : {}) }
+    return { chainId, safe, state: state as Stands['state'], executeAfter, waitSeconds: waitSeconds as number, ...(confirming === true ? { confirming } : {}), ...(over === true ? { over } : {}), ...(kept === true ? { kept } : {}), ...(final === true ? { final } : {}), ...(held === 'home-changed' || held === 'closed' ? { held } : {}) }
   }
 
   /**

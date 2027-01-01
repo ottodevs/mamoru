@@ -342,7 +342,7 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     expect(await start(() => (w.chain.otherNeeds = 2))).toEqual([503, 'CHAIN_UNREADABLE', 0])
     delete w.chain.otherNeeds
     // The page says that nothing was sent: it is not one of those that may have started.
-    expect(RECOVERY_ALONE_REFUSALS).toContain('RECOVERY_OWNERS_DIFFER')
+    for (const code of ['RECOVERY_OWNERS_DIFFER', 'RECOVERY_OTHER_HOME']) expect(RECOVERY_ALONE_REFUSALS).toContain(code)
     expect(await start(() => (w.chain.owners = [K2, owner]))).toEqual([200, undefined, 1])
   })
 

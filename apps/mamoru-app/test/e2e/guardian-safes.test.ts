@@ -6,6 +6,7 @@ import { cancelRecoveryTx, guardianChangeTx, guardianSetupTx, revokeGuardianTx, 
 import { accountGuardians as joined, accountSafe, type AccountSafeJson, type SafeRole } from '@mamoru/account/guardian/every-safe'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import { monadRegistry, registryFor } from '@mamoru/registry'
+import { notOurs, ownCall } from '../own-call.ts'
 import { accountGuardians, prepareCancelOn, prepareCloseOn, prepareGuardianOn, prepareRemoveOn, sendThere, withBuiltTeamThere } from '../../src/web/lib/guardian-safes.ts'
 
 // otto/mamoru#613 (spec 018 RC-10 to RC-14): the guardians on every Safe of the account, in the browser. What the passkey is asked for on
@@ -47,6 +48,7 @@ afterEach(() => void (globalThis.fetch = real))
 function answering(answer: unknown, status = 200) {
   const asked: [string, unknown][] = []
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (!ownCall(url)) return notOurs(url)
     asked.push([`${init?.method} ${String(url).split('/guardian')[1]}`, init?.body ? JSON.parse(String(init.body)) : null])
     return Response.json(answer, { status })
   }) as typeof fetch

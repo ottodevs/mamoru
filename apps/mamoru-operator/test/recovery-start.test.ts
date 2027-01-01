@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { isAddressEqual, pad, type PublicClient } from 'viem'
+import { getAddress, isAddressEqual, pad, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry } from '@mamoru/registry'
 import { RECOVERY_MODULE, recoveryTypedData } from '@mamoru/account/guardian'
@@ -49,17 +49,43 @@ describe('which Safes a recovery is about (RC-22)', () => {
     expect(one.line.asked).toEqual([])
   })
 
+  // A target that its operator refuses afterwards was signed for, and refused at each try.
+  test('one that its operator knows with another home is left out with its reason, and the rest is recovered; with a home that is not known, or none said, it was not read', async () => {
+    const w = world()
+    const home = spyOn(w.monadOp.op as unknown as { designCHome(c: unknown): Address | null }, 'designCHome').mockReturnValue(other.address)
+    const out = { chainId: 143, safe: REMOTE, reason: 'another-home', hasMoney: true }
+    const said = await listed(w)
+    expect([said.leftOut, recoveryTargetsOf(said, HOME)] as unknown[]).toEqual([[out], said])
+    // And when it is a target all the same, that operator takes no request for it: the list and the start ask, and then what it is given is looked at.
+    home.mockReturnValueOnce(HOME).mockReturnValueOnce(HOME)
+    expect(await refusal(w, await asks(await list(w)))).toMatch(/Monad: the request does not name the home of this account/)
+    const runs = await start(w, await asks(await list(w)))
+    expect(runs.progress.leftOut).toEqual([{ chainId: 143, safe: REMOTE }] as never)
+    await pass(w)
+    expect(w.slots()).toEqual(['waiting', 'waiting', undefined])
+    const b = world()
+    spyOn(b.monadOp.op as unknown as { designCHome(c: unknown): Address | null }, 'designCHome').mockReturnValue(null)
+    expect(await quietly(() => code(list(b)))).toBe('503 RECOVERY_READ_UNAVAILABLE')
+    home.mockRestore()
+    for (const body of [{ guardian: FILE }, { guardian: FILE, account: 'x' }]) expect(await code(w.monadOp.op.recoverySafeHere(monadCtx, body)).catch(String)).toBe('400 BAD_REQUEST')
+    expect((await w.monadOp.op.recoverySafeHere(monadCtx, { guardian: FILE, account: HOME.toLowerCase() })).kind).toBe('target')
+  })
+
   test('one that does not hold it is left out, and says whether it has money; so is one where no new passkey can sign, and one that is not there yet', async () => {
     const w = world()
     w.eth.n.guardians = []
     w.monad.n.factory = false
     w.monad.n.money = 1n
-    expect((await list(w)).leftOut).toEqual([{ chainId: 1, safe: HOME, reason: 'no-file', hasMoney: false }, { chainId: 143, safe: REMOTE, reason: 'no-passkey-signer', hasMoney: true }])
+    expect((await list(w)).leftOut).toEqual([{ chainId: 1, safe: HOME, reason: 'no-file', hasMoney: false }, { chainId: 143, safe: REMOTE, reason: 'no-passkey-signer', hasMoney: true, moneyRead: true }])
     w.eth.n.code = false
     expect((await list(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: false })
     // Nobody could say that it has none.
     w.eth.n.noBalance = true
-    expect((await list(w)).leftOut[0]!.hasMoney).toBe(true)
+    expect((await listed(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: true })
+    // Another asset was read, and there is some of it.
+    const real = w.eth.client.readContract.bind(w.eth.client)
+    spyOn(w.eth.client, 'readContract').mockImplementation((async (a: { functionName: string }) => (a.functionName === 'balanceOf' ? 5n : real(a as never))) as never)
+    expect((await listed(w)).leftOut[0]).toEqual({ chainId: 1, safe: HOME, reason: 'not-deployed', hasMoney: true, moneyRead: true })
     // A V4 remote follows the owners of its home: it is not one of them, nor one left out (RC-35).
     const v4 = world({ monad: false })
     v4.baseOp.acc.oneAuth = { remote: { address: REMOTE } } as never
@@ -69,7 +95,7 @@ describe('which Safes a recovery is about (RC-22)', () => {
 
   // What this operator says and what the Worker takes are two pieces of code: whatever list an account can give goes through both.
   test('every list that an account gives here is one that the Worker takes, as it was given', async () => {
-    const reasons: ((n: World['eth']['n']) => void)[] = [() => {}, (n) => (n.guardians = []), (n) => ((n.guardians = []), (n.money = 1n)), (n) => (n.factory = false), (n) => (n.code = false)]
+    const reasons: ((n: World['eth']['n']) => void)[] = [() => {}, (n) => (n.guardians = []), (n) => ((n.guardians = []), (n.money = 1n)), (n) => ((n.guardians = []), (n.noBalance = true)), (n) => (n.factory = false), (n) => (n.code = false)]
     const lists: [string, World][] = []
     for (const [i, eth] of reasons.entries()) {
       for (const [j, monad] of reasons.entries()) {
@@ -167,7 +193,7 @@ describe('which Safes a recovery is about (RC-22)', () => {
       // That one asks for a recovery there, and for another after it.
       w[net].n.request = { newOwners: [K3], executeAfter: 9n }
       w[net].n.money = 1n
-      expect([net, await leaves()]).toEqual([net, [{ ...out, hasMoney: true }]])
+      expect([net, await leaves()]).toEqual([net, [{ ...out, hasMoney: true, moneyRead: true }]])
       const said = await start(w, await asks(await list(w)))
       expect([net, said.progress.leftOut]).toEqual([net, [{ chainId: out.chainId, safe: out.safe }]] as never)
       await pass(w)
@@ -547,13 +573,17 @@ describe('the one decision, and who has it (RC-23, RCS-39)', () => {
     const w = world()
     const all = await list(w)
     const [home, eth, monad] = all.targets
-    const staged = async (o: { targets?: typeof all.targets; text?: Partial<RecoveryTargets>; request?: object } = {}) => {
-      const targets = o.targets ?? all.targets
-      const { requests, ...said } = await asks({ ...all, targets }, { text: o.text })
+    const staged = async (o: { targets?: typeof all.targets; text?: Partial<RecoveryTargets>; request?: object; account?: Address } = {}) => {
+      const [targets, account] = [o.targets ?? all.targets, o.account ?? HOME]
+      const { requests, ...said } = await asks({ ...all, targets }, { text: o.text, account })
       const request = { ...(requests.find((r) => r.chainId === 143) ?? (await asks(all)).requests[2]!), ...o.request }
-      return { ...said, account: HOME, targets: targets.map(({ chainId, safe, waitSeconds }) => ({ chainId, safe, waitSeconds })), leftOut: [], request }
+      return { ...said, account, targets: targets.map(({ chainId, safe, waitSeconds }) => ({ chainId, safe, waitSeconds })), leftOut: [], request }
     }
     const take = async (body: unknown) => quietly(() => code(w.monadOp.op.stageRecoveryHere(monadCtx, body)))
+    // For the home of somebody else, with this Safe in its list: the file signed it all, and it is not this account's.
+    const theirs = getAddress(`0x5a7e${'c3'.repeat(18)}`)
+    expect(await take(await staged({ account: theirs, targets: [{ ...home!, safe: theirs }, monad!] }))).toBe('409 RECOVERY_PROOF_REFUSED')
+    expect([w.slots(), w.locked()]).toEqual([NOTHING, [false, false]])
     expect(await take(await staged({ text: { targets: [home!, eth!] } }))).toBe('400 RECOVERY_PROOF_REFUSED')
     expect(await take(await staged({ targets: [home!, eth!] }))).toBe('409 RECOVERY_PROOF_REFUSED')
     expect(await take(await staged({ request: { safe: HOME } }))).toBe('409 RECOVERY_PROOF_REFUSED')
@@ -2024,9 +2054,9 @@ describe('ops', () => {
     const others = { ...target, reason: 'other-guardians' }
     const unread = { ...target, reason: 'unread' }
     const covers = { kind: 'target', chainId: 143, safe: REMOTE, module: RECOVERY_MODULE, waitSeconds: WEEK, recoveryNonce: '0' }
-    const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
-    for (const bad of bads) await expect(says(bad).recoverySafe(monadCtx, FILE)).rejects.toThrow('did not say')
-    for (const good of [target, others, unread, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE)).toEqual(good as never)
+    const bads = [null, {}, { ...target, safe: 'x' }, { ...target, kind: 'fine' }, { ...target, chainId: '143' }, { ...target, reason: 'other' }, { ...target, reason: 'toString' }, { ...target, hasMoney: 1 }, { ...target, moneyRead: true }, { ...target, hasMoney: true, moneyRead: 'yes' }, { ...target, kind: 'refused' }, { ...target, kind: 'refused', why: 'toString' }, { ...covers, module: 'x' }, { ...covers, waitSeconds: '604800' }, { ...covers, waitSeconds: 0 }, { ...covers, recoveryNonce: 0 }, { ...covers, recoveryNonce: '-1' }]
+    for (const bad of bads) await expect(says(bad).recoverySafe(monadCtx, FILE, HOME)).rejects.toThrow('did not say')
+    for (const good of [target, { ...target, hasMoney: true, moneyRead: true }, others, unread, covers, { kind: 'refused', chainId: 143, safe: REMOTE, why: 'waits' }, { kind: 'unread', chainId: 143, safe: REMOTE }]) expect(await says(good).recoverySafe(monadCtx, FILE, HOME)).toEqual(good as never)
     // What it says of its request is shown to the person, and its date is compared with the others'.
     const line = { chainId: 143, safe: REMOTE, state: 'waiting', executeAfter: '9999999999', waitSeconds: WEEK }
     for (const bad of [{}, 'x', { ...line, chainId: 1 }, { ...line, safe: HOME }, { ...line, safe: 7 }, { ...line, state: 'fine' }, { ...line, state: 'toString' }, { ...line, executeAfter: 'soon' }, { ...line, executeAfter: 9 }, { ...line, waitSeconds: null }]) expect([bad, await says(bad).recoveryStands(monadCtx, 'this one').then(() => 'taken', (e: Error) => e.message)]).toEqual([bad, 'the operator on the other network did not say how its request is'])

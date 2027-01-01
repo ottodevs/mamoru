@@ -21,9 +21,9 @@ function stands(r: Pick<RecoveryRecord, 'chainId' | 'safe' | 'requestedAt' | 'ex
 
 /**
  * What another operator says of its request. `over`: nothing more of it is sent or finalized there, whatever its chain shows still. `kept`: left behind,
- * and what the file signed for it can still land: it is not its last word.
+ * and what the file signed for it can still land: it is not its last word. `final`: done, by a final block: before that it can be undone.
  */
-export type PeerStands = RecoveryStands['targets'][number] & { over?: true; kept?: true }
+export type PeerStands = RecoveryStands['targets'][number] & { over?: true; kept?: true; final?: true }
 
 /** RC-24: for how long an owner's stop that no final block shows yet is said to be on its way. After that it is told again as what still waits. */
 export const CONFIRMING_MS = 30 * 60_000
@@ -84,7 +84,12 @@ export function withOthers(home: RecoveryStands, others: RecoveryStands[]): Reco
 }
 
 /** One that a final block of its own chain showed recovered, whatever its operator said last. */
-export const doneBy = (t: Pick<AloneSafe, 'chainId' | 'safe' | 'waitSeconds' | 'stands'>): PeerStands => ({ chainId: t.chainId, safe: t.safe, state: 'done', executeAfter: t.stands?.executeAfter ?? null, waitSeconds: t.waitSeconds })
+export const doneBy = (t: Pick<AloneSafe, 'chainId' | 'safe' | 'waitSeconds'> & { stands?: PeerStands | null }): PeerStands => ({ chainId: t.chainId, safe: t.safe, state: 'done', executeAfter: t.stands?.executeAfter ?? null, waitSeconds: t.waitSeconds })
+
+/** What an operator says of a Safe that is not recovered any more by what it was asked for. */
+export const OVER: readonly PeerStands['state'][] = ['left-behind', 'cancelled', 'taken']
+/** One that a final block of its own chain showed gone. Its operator may have been freed before it saw that, and is not asked again: what it said last is no state to stay in. */
+export const goneBy = (t: Parameters<typeof doneBy>[0]): PeerStands => (t.stands && OVER.includes(t.stands.state) ? t.stands : { ...doneBy(t), state: 'left-behind', executeAfter: null })
 
 /**
  * RC-24: an attempt on every Safe, with what its other operators said last of theirs. Before its decision, and until every operator was
@@ -94,10 +99,12 @@ export const doneBy = (t: Pick<AloneSafe, 'chainId' | 'safe' | 'waitSeconds' | '
 export function attemptStands(a: RecoveryAttempt, own: RecoveryStands[], alone: readonly Pick<AloneSafe, 'chainId' | 'safe' | 'waitSeconds' | 'stands'>[] = []): RecoveryStands {
   // Of one that is over, what has no record never left: that Safe is as it was.
   const state = a.ended || a.decision === 'drop' ? 'left-behind' : 'staged'
-  const line = (t: Pick<AttemptTarget, 'chainId' | 'safe' | 'waitSeconds'>, { over: _, kept: __, ...said }: Partial<PeerStands> = {}): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said.state ? (said as PeerStands) : { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
-  const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t))
+  const line = (t: Pick<AttemptTarget, 'chainId' | 'safe' | 'waitSeconds'>, { over: _, kept: __, final: ___, ...said }: Partial<PeerStands> = {}): RecoveryStands => ({ state: 'staging', startedAt: a.startedAt, readyAt: null, targets: [said.state ? (said as PeerStands) : { chainId: t.chainId, safe: t.safe, state, executeAfter: null, waitSeconds: t.waitSeconds }] })
+  // One that had the owners by hand when the account ended is done, unless something of its request is there still.
+  const byHand = (t: AttemptTarget) => (t.byHand ? doneBy(t) : undefined)
+  const [home, ...rest] = a.own.map((t) => own.find((s) => s.targets[0]!.chainId === t.chainId) ?? line(t, byHand(t)))
   const apart = (t: { chainId: number; safe: string }) => alone.some((s) => s.chainId === t.chainId && s.safe.toLowerCase() === t.safe.toLowerCase())
-  const others = [...rest, ...a.peers.map((p) => line(p, p.at === 'recovered' ? doneBy(p) : p.stands))].filter((s) => !apart(s.targets[0]!))
+  const others = [...rest, ...a.peers.map((p) => line(p, p.at === 'recovered' ? doneBy(p) : p.at === 'gone' ? goneBy(p) : p.stands?.state === 'left-behind' ? (byHand(p) ?? p.stands) : p.stands))].filter((s) => !apart(s.targets[0]!))
   const all = withOthers(home!, [...others, ...alone.map((s) => line(s, s.stands ?? { chainId: s.chainId, safe: s.safe, state: s.stands === null ? 'left-behind' : 'staged', executeAfter: null, waitSeconds: s.waitSeconds }))])
   // Whoever finalized the home, also after the attempt ended or was dropped: what the account is follows from its chain (RC-27).
   const recovered = all.state === 'home_ready' || all.state === 'bound' || all.state === 'split'

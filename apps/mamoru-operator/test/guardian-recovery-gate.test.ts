@@ -2030,7 +2030,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     }
   })
 
-  test('a finalize that a reorg dropped goes with its block, once it is mined nowhere else; who finalized it after is said to be someone else', async () => {
+  test('a finalize that a reorg dropped goes with its block, once it is mined nowhere else; that it is done then is said to be by no finalize of ours', async () => {
     const w = finalizes()
     await alerts(() => w.op.tickGuardianRecoveries())
     Object.assign(w.o, { hashes: { 100: hashOf(LATEST, 0xbn) }, finalize: 'gone', final: LATEST })
@@ -2038,7 +2038,7 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     // The relayer's nonce went to another transaction, and that is final.
     expect(await alerts(() => w.op.tickGuardianRecoveries())).toEqual([])
     expect(w.acc.guardianRecovery!.finalize?.spent).toEqual({ block: 100, hash: hashOf(LATEST, 0xbn) })
-    expect(await alerts(() => w.op.tickGuardianRecoveries())).toEqual([expect.stringContaining('(finalized by someone else)')])
+    expect(await alerts(() => w.op.tickGuardianRecoveries())).toEqual([expect.stringContaining('(by no finalize of ours)')])
     expect(w.acc.guardianRecovery).not.toHaveProperty('finalize')
   })
 

@@ -23,16 +23,30 @@ import { addressOrNull, RECOVERY_PROOF_MAX_AGE_MS } from './recovery.ts'
  */
 export const RECOVERS_EVERY_SAFE = false
 
-/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians and does not recover it alone, for another one that Mamoru did not add, for two that have to ask, or for two modules that are on. `unread`: of two that are on, one was not read and the file is not on the other, so which of the two reasons it is nobody knows. */
-export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians' | 'unread'
+/** Why a Safe is left out of a recovery. `other-guardians`: the file is one of its guardians and does not recover it alone, for another one that Mamoru did not add, for two that have to ask, or for two modules that are on. `another-home`: the operator of its network knows it as the Safe of another account on Base, and would take no request for it. `unread`: of two that are on, one was not read and the file is not on the other, so which of the two reasons it is nobody knows. */
+export type LeftOutWhy = 'no-file' | 'no-passkey-signer' | 'not-deployed' | 'other-guardians' | 'another-home' | 'unread'
 /** A Safe the file recovers, with what its request is signed for: the module it has on, its wait and its nonce now. */
 export type RecoveryTarget = { chainId: SafeChainId; safe: Address; module: Address; waitSeconds: number; recoveryNonce: string }
-/** `hasMoney`: it holds some, or nobody could say that it does not. */
-export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: LeftOutWhy; hasMoney: boolean }
+/** `hasMoney`: it holds some, and then `moneyRead` is there, or nobody could say that it does not. An operator of before says both with `hasMoney` alone. */
+export type RecoveryLeftOut = { chainId: SafeChainId; safe: Address; reason: LeftOutWhy; hasMoney: boolean; moneyRead?: true }
 /** The home first in `targets`: it is always one of them. */
 export type RecoveryTargets = { targets: RecoveryTarget[]; leftOut: RecoveryLeftOut[] }
 
-const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed', 'other-guardians', 'unread']
+const REASONS: readonly LeftOutWhy[] = ['no-file', 'no-passkey-signer', 'not-deployed', 'other-guardians', 'another-home', 'unread']
+
+/** What one recovery module says of a Safe, and whether it is on there. */
+export type ModuleOfSafe = { on: boolean; guardians: readonly Address[]; threshold: bigint }
+
+/**
+ * RC-22: whether the file recovers a Safe by itself. One recovery module is on, one approval is enough for it, and whoever else is a guardian is a
+ * Safe of the team. The operator names a Safe by this and the browser asks the network by this: by two rules, a reason that is so could be refused
+ * at each try, and the home with it.
+ */
+export function recoversAlone(modules: readonly ModuleOfSafe[], file: Address, isTeam: (guardian: Address) => boolean): boolean {
+  const [one, ...more] = modules.filter((m) => m.on)
+  const isFile = (g: Address) => isAddressEqual(g, file)
+  return !!one && !more.length && one.threshold === 1n && one.guardians.some(isFile) && one.guardians.every((g) => isFile(g) || isTeam(g))
+}
 
 /** One target as it travels. Null: not a recovery module of that network, not the wait that it has, or no nonce. */
 export function recoveryTargetAt(at: { chainId: SafeChainId; safe: Address }, x: Record<string, unknown> | null): RecoveryTarget | null {
@@ -72,7 +86,7 @@ export function recoveryTargetsOf(raw: unknown, account: Address): RecoveryTarge
   for (const x of r.leftOut as (Record<string, unknown> | null)[]) {
     const at = place(x)
     if (!at || !REASONS.includes(x!.reason as LeftOutWhy) || typeof x!.hasMoney !== 'boolean') return null
-    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney })
+    leftOut.push({ ...at, reason: x!.reason as LeftOutWhy, hasMoney: x!.hasMoney, ...(x!.moneyRead === true && { moneyRead: true as const }) })
   }
   return { targets, leftOut }
 }
