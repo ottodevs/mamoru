@@ -1,9 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { keccak256, type Hex } from 'viem'
+import { getContractAddress, keccak256, type Hex } from 'viem'
 import { SIGNER_FACTORY, SIGNER_PROXY_CREATION_CODE } from '@mamoru/account/passkey-owner'
 import { ARACHNID_DEPLOYER, predictAddress } from './mainnet-policies.ts'
 import { factoryCode, factorySpec, planFactory } from './webauthn-factory.ts'
-import { getContractAddress } from 'viem'
 
 const RUNTIME = '0x6080604052' as Hex
 
@@ -67,4 +66,16 @@ describe('#598 SafeWebAuthnSignerFactory v0.2.1 replay on Monad', () => {
     expect(() => planFactory(spec, RUNTIME)).toThrow(/not Base's/)
     expect(() => planFactory(spec, factoryCode())).toThrow(/not Base's/)
   })
+})
+
+// Flags are read before any network call, so these run offline.
+describe('#598 the CLI never falls back to a default on a flag it did not understand', () => {
+  for (const bad of [['--version'], ['--version', '--execute'], ['--version', '0.3.0'], ['--version='], ['--versoin', '0.2.1'], ['--version', '0.2.0', '--version', '0.2.1'], ['--rpc'], ['--exec'], ['0.2.1']]) {
+    test(bad.join(' '), () => {
+      const run = Bun.spawnSync(['bun', `${import.meta.dir}/webauthn-factory-cli.ts`, ...bad])
+      expect(run.exitCode).not.toBe(0)
+      expect(run.stdout.toString()).toBe('')
+      expect(run.stderr.toString()).toContain('ABORT')
+    })
+  }
 })

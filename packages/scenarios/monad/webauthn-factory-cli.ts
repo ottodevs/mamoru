@@ -10,6 +10,7 @@
 // Idempotent: a factory with Base's code is not redeployed; foreign code at the address aborts. The key is read from the
 // environment only and never printed. After 0.2.0 lands: pin it in packages/registry/monad.json (bun run registry:pin, as
 // for any entry) and drop it from MISSING_ON_MONAD in registry.test.ts. 0.2.1 never enters the registry.
+import { parseArgs } from 'node:util'
 import { createPublicClient, createWalletClient, defineChain, http, keccak256, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
@@ -20,20 +21,23 @@ const KEY_ENV = 'MAMORU_MONAD_DEPLOYER_KEY'
 const BASE_CHAIN_ID = 8453
 const EXPECTED_DEPLOYER = '0x40eDADDd19dCE5478BEAbF9b0cA12202Fb90d0F3' as Address
 
-function arg(name: string): string | undefined {
-  const i = process.argv.indexOf(name)
-  if (i < 0) return undefined
-  const value = process.argv[i + 1]
-  // A flag without its value must never fall back to the default: with --execute that would send something else.
-  if (!value || value.startsWith('--')) fail(`${name} needs a value`)
-  return value
+/** Strict: an unknown, repeated or valueless flag aborts. Falling back to a default would send something else. */
+function flags() {
+  try {
+    const { values, tokens } = parseArgs({ args: process.argv.slice(2), options: { execute: { type: 'boolean' }, rpc: { type: 'string' }, 'base-rpc': { type: 'string' }, version: { type: 'string' }, from: { type: 'string' } }, strict: true, allowPositionals: false, tokens: true })
+    const names = tokens.flatMap((t) => (t.kind === 'option' ? [t.name] : []))
+    const bad = names.find((n, k) => names.indexOf(n) !== k) ?? Object.entries(values).find(([, v]) => v === '')?.[0]
+    return bad ? fail(`--${bad} is repeated or empty`) : values
+  } catch (e) {
+    return fail((e as Error).message)
+  }
 }
 
-const execute = process.argv.includes('--execute')
-const rpc = arg('--rpc') ?? 'https://rpc.monad.xyz'
-const baseRpc = arg('--base-rpc') ?? 'https://mainnet.base.org'
-const version = (arg('--version') ?? '0.2.0') as (typeof FACTORY_VERSIONS)[number]
-if (!FACTORY_VERSIONS.includes(version)) fail(`--version ${version}: expected ${FACTORY_VERSIONS.join(' or ')}`)
+const args = flags()
+const execute = args.execute ?? false
+const rpc = args.rpc ?? 'https://rpc.monad.xyz'
+const baseRpc = args['base-rpc'] ?? 'https://mainnet.base.org'
+const version = FACTORY_VERSIONS.find((v) => v === (args.version ?? '0.2.0')) ?? fail(`--version ${args.version}: expected ${FACTORY_VERSIONS.join(' or ')}`)
 
 const monadChain = defineChain({ id: MONAD_CHAIN_ID, name: 'Monad', nativeCurrency: { name: 'MON', symbol: 'MON', decimals: 18 }, rpcUrls: { default: { http: [rpc] } } })
 const client = createPublicClient({ chain: monadChain, transport: http(rpc, { timeout: 60_000 }) }) as PublicClient
@@ -68,7 +72,7 @@ async function main(): Promise<void> {
       fail(`${KEY_ENV} is not a valid private key`)
     }
   } else if (execute) fail(`--execute needs ${KEY_ENV} in the environment`)
-  const from = (account?.address ?? (arg('--from') as Address | undefined) ?? EXPECTED_DEPLOYER) as Address
+  const from = (account?.address ?? (args.from as Address | undefined) ?? EXPECTED_DEPLOYER) as Address
   console.log(`signer ${from}${account ? ' (from env key)' : ' (no key: dry run pricing only)'}${from.toLowerCase() === EXPECTED_DEPLOYER.toLowerCase() ? '' : ` — NOTE: expected deployer is ${EXPECTED_DEPLOYER}`}`)
 
   const spec = factorySpec(version)
@@ -80,7 +84,7 @@ async function main(): Promise<void> {
   if (keccak256(baseCode) !== spec.codeHash) fail(`Base has code of hash ${keccak256(baseCode)} at ${spec.address}, pinned ${spec.codeHash}`)
 
   const plan = planFactory(spec, await observeFactory(client, spec))
-  console.log(`\n${spec.name}`)
+  console.log(`\n${spec.name} ${spec.version}`)
   console.log(`  target    ${spec.address} (CREATE2 of the ${spec.originChain} calldata ${spec.originTx})`)
   console.log(`  code      ${plan.deployed ? 'present, Base code hash' : 'none'}`)
   console.log(`  to do     ${plan.steps.length ? plan.steps.map((x) => x.kind).join(' + ') : 'nothing'}`)
