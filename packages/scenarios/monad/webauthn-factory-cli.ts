@@ -4,6 +4,7 @@
 //   bun run monad:deploy-webauthn-factory --execute    sign with MAMORU_MONAD_DEPLOYER_KEY and send
 //   --rpc <url>      another Monad RPC (an anvil fork of Monad for a rehearsal); its chain id must still be 143
 //   --base-rpc <url> Base RPC for the byte-for-byte runtime comparison (default https://mainnet.base.org)
+//   --version <v>    0.2.0 (default, the one Mamoru uses) or 0.2.1 (Safe's later release, replayed for the network only)
 //   --from <addr>    address to price and check the balance of in a dry run without the key
 //
 // Idempotent: a factory with Base's code is not redeployed; foreign code at the address aborts. The key is read from the
@@ -12,8 +13,8 @@
 import { createPublicClient, createWalletClient, defineChain, http, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { ARACHNID_DEPLOYER, MONAD_CHAIN_ID, formatMon, gasLimitFor, monadscan } from './mainnet-policies.ts'
-import { factorySpec, observeFactory, planFactory, readSingleton } from './webauthn-factory.ts'
+import { MONAD_CHAIN_ID, formatMon, gasLimitFor, monadscan } from './mainnet-policies.ts'
+import { FACTORY_VERSIONS, factorySpec, observeFactory, planFactory, readSingleton } from './webauthn-factory.ts'
 
 const KEY_ENV = 'MAMORU_MONAD_DEPLOYER_KEY'
 const EXPECTED_DEPLOYER = '0x40eDADDd19dCE5478BEAbF9b0cA12202Fb90d0F3' as Address
@@ -26,6 +27,8 @@ function arg(name: string): string | undefined {
 const execute = process.argv.includes('--execute')
 const rpc = arg('--rpc') ?? 'https://rpc.monad.xyz'
 const baseRpc = arg('--base-rpc') ?? 'https://mainnet.base.org'
+const version = (arg('--version') ?? '0.2.0') as (typeof FACTORY_VERSIONS)[number]
+if (!FACTORY_VERSIONS.includes(version)) fail(`--version ${version}: expected ${FACTORY_VERSIONS.join(' or ')}`)
 
 const monadChain = defineChain({ id: MONAD_CHAIN_ID, name: 'Monad', nativeCurrency: { name: 'MON', symbol: 'MON', decimals: 18 }, rpcUrls: { default: { http: [rpc] } } })
 const client = createPublicClient({ chain: monadChain, transport: http(rpc, { timeout: 60_000 }) }) as PublicClient
@@ -63,13 +66,13 @@ async function main(): Promise<void> {
   const from = (account?.address ?? (arg('--from') as Address | undefined) ?? EXPECTED_DEPLOYER) as Address
   console.log(`signer ${from}${account ? ' (from env key)' : ' (no key: dry run pricing only)'}${from.toLowerCase() === EXPECTED_DEPLOYER.toLowerCase() ? '' : ` — NOTE: expected deployer is ${EXPECTED_DEPLOYER}`}`)
 
-  if (((await client.getCode({ address: ARACHNID_DEPLOYER })) ?? '0x') === '0x') fail(`Arachnid CREATE2 deployer ${ARACHNID_DEPLOYER} has no code`)
-  const spec = factorySpec()
+  const spec = factorySpec(version)
+  if (((await client.getCode({ address: spec.deployer })) ?? '0x') === '0x') fail(`CREATE2 deployer ${spec.deployer} has no code`)
   if (((await base.getCode({ address: spec.address })) ?? '0x') === '0x') fail(`no code on Base at ${spec.address}`)
 
   const plan = planFactory(spec, await observeFactory(client, spec))
   console.log(`\n${spec.name}`)
-  console.log(`  target    ${spec.address} (CREATE2 of the Ethereum calldata ${spec.ethereumTx})`)
+  console.log(`  target    ${spec.address} (CREATE2 of the ${spec.originChain} calldata ${spec.originTx})`)
   console.log(`  code      ${plan.deployed ? 'present, Base code hash' : 'none'}`)
   console.log(`  to do     ${plan.steps.length ? plan.steps.map((x) => x.kind).join(' + ') : 'nothing'}`)
   if (!plan.steps.length) {
@@ -106,7 +109,7 @@ async function main(): Promise<void> {
 }
 
 async function verify(): Promise<void> {
-  const spec = factorySpec()
+  const spec = factorySpec(version)
   const [m, b] = await Promise.all([client.getCode({ address: spec.address }), base.getCode({ address: spec.address })])
   const same = !!m && !!b && m.toLowerCase() === b.toLowerCase()
   console.log(`\nverify: Monad runtime ${same ? 'IDENTICAL to' : 'DIFFERENT from'} Base (${((m?.length ?? 2) - 2) / 2} bytes) ${monadscan.address(spec.address)}`)
