@@ -652,6 +652,52 @@ describe('the next one of its kind, after one that could not be checked', () => 
     expect([await next(), out]).toEqual([{ answered: 'op' }, 2] as never)
   })
 
+  describe('it is heard of while the question is on its way', () => {
+    /** The search asks, the next one asks, the search hears `first`, and only then does the next one hear `second`. What is asked after that hears `third`. */
+    const both = async (first: unknown, second: unknown, third: unknown, meanwhile: () => void = () => undefined) => {
+      keep()
+      const answers: ((v: unknown) => void)[] = []
+      const a = account(clock(), (n) => (n > 2 ? third : new Promise((r) => answers.push(r))))
+      L.goOnLooking(a.api, a.qc, [K], clock())
+      await until(() => a.asked.length === 1)
+      const told = L.beforeNext(a.api, a.qc, K, 'transfer')
+      await until(() => a.asked.length === 2)
+      answers[0]!(first)
+      await turn()
+      meanwhile()
+      answers[1]!(second)
+      return { a, told: await told }
+    }
+    const SENT_LINE = 'Your earlier withdrawal of 50.00 USDC was sent.'
+    const LOOK = 'Mamoru could not check your withdrawal. Look at History before you approve it again.'
+
+    test('"in hand" that comes after "sent": it is told that it was sent, and not that it is being checked', async () => {
+      const { a, told } = await both(sent(), HAND, sent())
+      expect([told, a.asked.length, a.ids, store.size]).toEqual([SENT_LINE, 3, [ID, ID, ID], 0])
+      expect(L.lostSends.checking(K, 'transfer')).toBe(false)
+    })
+    test('one that cannot be read after "sent": it is told, and nothing is prepared', async () => {
+      for (const second of [null, new TypeError('down')]) {
+        expect((await both(sent(), second, sent())).told).toBe(SENT_LINE)
+        // Nor when the second one cannot be read either. Once, and no more.
+        const { a, told } = await both(sent(), second, no(503, 'OPERATOR_UNAVAILABLE'))
+        expect([told, a.asked.length, store.size]).toEqual([LOOK, 3, 0])
+      }
+    })
+    test('what is kept by then is what counts: that it never was sent, or that another tab looks for it', async () => {
+      const never = await both(NEVER, null, null)
+      expect([never.told, never.a.asked.length]).toEqual([null, 3])
+      store.clear()
+      const found = await both(null, null, null, () => keep({ state: 'lost', overAt: undefined }))
+      expect(found.told).toBe('Mamoru is checking your withdrawal.')
+    })
+    test('it went, and it is in hand all the same: it is kept again, and looked for', async () => {
+      const { a, told } = await both(sent(), null, HAND)
+      expect([told, L.lostSends.checking(K, 'transfer')]).toEqual(['Mamoru is checking your withdrawal.', true])
+      await until(() => a.asked.length >= 5)
+    })
+  })
+
   test('its day is over, so nobody asks about it any more: found in hand, the search runs for it', async () => {
     keep({ at: Date.now() - 26 * 60 * MIN, overAt: Date.now() - 25 * 60 * MIN })
     let says: unknown = null

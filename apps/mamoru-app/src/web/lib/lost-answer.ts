@@ -386,6 +386,9 @@ async function question(api: ApiClient, qc: QueryClient, l: LostSend): Promise<S
   return mine !== epoch ? 'out' : found ? { found } : 'unreadable'
 }
 
+/** Nothing that is said later changes it. */
+const settled = (said: Said): boolean => said === 'never' || said === 'out' || typeof said === 'object'
+
 type Came = { found: unknown } | { over: 'never' | 'unchecked' }
 /**
  * Asks what came of an approval until that is known: at once, then after 1, 2 and 4 s, and up to every 30 s while nobody answers, however long.
@@ -456,10 +459,17 @@ function askFirst(what: Pick<LostSend, 'accountKey' | 'kind'>): void {
 export async function beforeNext(api: ApiClient, qc: QueryClient, accountKey: string, kind: LostSend['kind']): Promise<string | null> {
   begin()
   for (const l of kept().all.filter((x) => x.state === 'unchecked').filter(alike({ accountKey, kind }))) {
-    const said = await question(api, qc, l)
+    let said = await question(api, qc, l)
+    if (!settled(said) && byId(l.id)?.state !== 'unchecked') {
+      // Somebody heard of it while this was on its way, in this page or another: what that was is asked, once.
+      said = await question(api, qc, l)
+      const now = byId(l.id)?.state
+      // With no answer now either, nothing is prepared on this tap, unless it is kept that it never was sent.
+      if (!settled(said) && said !== 'in-hand' && now !== 'never') return now === 'lost' ? lostCopy.checking(kind) : lostCopy.unchecked(kind)
+    }
     if (said === 'never') lostSends.drop(l.id)
     if (said === 'in-hand') {
-      change(l.id, { state: 'lost', overAt: undefined, closed: undefined })
+      put({ ...(byId(l.id) ?? l), state: 'lost', overAt: undefined, closed: undefined })
       askNow()
       // Nobody asks about one whose day is over.
       goOnLooking(api, qc, [accountKey])
