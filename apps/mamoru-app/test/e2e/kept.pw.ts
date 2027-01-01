@@ -167,6 +167,25 @@ test('the report and the two Max have their place from the first paint, and wait
   await expect(total(page)).toContainText('1,039.16')
 })
 
+test('two ways to take it out in the last visit, and one in this one: one Max, and no way is asked for', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&withdrawtiers&kept')
+  await page.goto('/?dashboard=v7&kept&late=session:3000')
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  await page.getByTestId('withdraw-button').locator('visible=true').first().click()
+  const sheet = page.locator('dialog[open]')
+  await expect(sheet.getByTestId('max-savings')).toBeDisabled()
+  await expect(sheet.getByTestId('max-savings')).toHaveCount(0, { timeout: 10_000 })
+  await expect(sheet.getByRole('button', { name: /^Max/ })).toHaveCount(1)
+  await page.getByPlaceholder('0.00').fill('10')
+  await page.getByPlaceholder('0x… or name.eth').fill(`0x${'5a7e'.repeat(10)}`)
+  await expect(async () => {
+    if (!(await page.getByTestId('review').isVisible())) await page.locator('form button[type=submit]').click({ timeout: 1_000 })
+    await expect(page.getByTestId('review')).toBeVisible({ timeout: 2_000 })
+  }).toPass()
+  const asked = await page.evaluate(() => (window as { transferAsked?: Record<string, unknown> }).transferAsked)
+  expect([asked?.amountUsdc, 'tier' in asked!]).toEqual(['10000000', false])
+})
+
 test('the session cannot be read: what the account could do in the last visit is not offered', async ({ page }) => {
   await visit(page, '/positions?dashboard=v7&strategies=kept&kept')
   await expect(page.getByTestId('strategy-row').getByRole('button')).toBeVisible()

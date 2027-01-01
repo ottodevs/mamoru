@@ -97,6 +97,8 @@ export const lostCopy = {
   meta: (l: Pick<LostSend, 'at' | 'amountUsdc'>): string => [l.amountUsdc ? `${usd(l.amountUsdc)} USDC` : null, clockTime(new Date(l.at).toISOString())].filter(Boolean).join(' · '),
 }
 export const isMove = (kind: LostSend['kind']): kind is MoveKind => Object.hasOwn(MOVE, kind)
+/** otto/mamoru#682: those that the account's history has from the moment they leave. The others have a screen of their own that follows them. */
+export const inHistory = (kind: LostSend['kind']): kind is 'activate' | 'transfer' | 'exit' | 'renew' => kind === 'activate' || kind === 'transfer' || kind === 'exit' || kind === 'renew'
 const sentence = (t: string): string => t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.')
 /** What is said of one that left. "Not sent" is only ever the operator's word. */
 export const lostLine = (l: Pick<LostSend, 'kind' | 'state' | 'amountUsdc' | 'why'>): string =>
@@ -171,8 +173,8 @@ function rows(): [string, string][] {
   for (const [k, v] of pageOnly) all.set(k, v)
   return [...all].sort(([a], [b]) => (a < b ? -1 : 1))
 }
-type Snapshot = { raw: string; until: number; all: readonly LostSend[]; by: Map<string, readonly LostSend[]> }
-let snap: Snapshot = { raw: '[]', until: Infinity, all: [], by: new Map() }
+type Snapshot = { raw: string; until: number; all: readonly LostSend[]; by: Map<string, readonly LostSend[]>; way: Map<string, readonly LostSend[]> }
+let snap: Snapshot = { raw: '[]', until: Infinity, all: [], by: new Map(), way: new Map() }
 /** What is kept now: read each time, as another tab writes too, and each goes after seven days. */
 function kept(): Snapshot {
   const now = Date.now()
@@ -180,7 +182,7 @@ function kept(): Snapshot {
   const raw = JSON.stringify([found, [...here]])
   if (raw !== snap.raw || now >= snap.until) {
     const all = found.map(([k, v]) => parse(k, v, now)).filter((l): l is LostSend => !!l && now - l.at < KEEP_MS).sort((a, b) => a.at - b.at)
-    snap = { raw, until: Math.min(...all.map((l) => l.at + KEEP_MS)), all, by: new Map() }
+    snap = { raw, until: Math.min(...all.map((l) => l.at + KEEP_MS)), all, by: new Map(), way: new Map() }
   }
   return snap
 }
@@ -233,6 +235,13 @@ export const lostSends = {
     const s = kept()
     let mine = s.by.get(accountKey)
     if (!mine) s.by.set(accountKey, (mine = s.all.filter((l) => l.accountKey === accountKey && !here.has(l.id))))
+    return mine
+  },
+  /** By account, those that left and nobody knows yet what came of them, also the ones that a screen of this page is sending. */
+  onTheWay(accountKey: string): readonly LostSend[] {
+    const s = kept()
+    let mine = s.way.get(accountKey)
+    if (!mine) s.way.set(accountKey, (mine = s.all.filter((l) => l.accountKey === accountKey && (l.state === 'sent' || l.state === 'lost'))))
     return mine
   },
   /** The one of this kind that left, from here or from another tab, while nobody knows what came of it: nothing of it is approved meanwhile. */
@@ -333,6 +342,7 @@ async function pause(ms: number, clock: Clock): Promise<void> {
   await Promise.race([clock.wait(ms), woken])
   sleeping.delete(wake)
 }
+const withOp = (v: { ops: OpView[] }, op: OpView): { ops: OpView[] } => ({ ...v, ops: [...v.ops.filter((o) => o.opId !== op.opId), op] })
 function stop(): void {
   epoch++
   shutAll()
@@ -356,9 +366,9 @@ async function shown(api: ApiClient, qc: QueryClient, l: LostSend, said: Extract
     const queryKey = queryKeys.ops(k)
     const read = { queryKey, queryFn: () => api.ops(k) }
     // The lines of an earlier visit (otto/mamoru#682) are not the history that it is added to.
-    const had = await (fromKept('ops', qc.getQueryState(queryKey)?.dataUpdatedAt ?? 0) ? qc.fetchQuery(read) : qc.ensureQueryData(read)).catch(() => null)
+    const had = await (fromKept('ops', qc.getQueryState(queryKey)?.dataUpdatedAt ?? 0) ? qc.fetchQuery({ ...read, staleTime: 0 }) : qc.ensureQueryData(read)).catch(() => null)
     if (mine !== epoch) return null
-    if (had) qc.setQueryData<{ ops: OpView[] }>(queryKey, (v = had) => ({ ...v, ops: [...v.ops.filter((o) => o.opId !== said.op.opId), said.op] }))
+    if (had) qc.setQueryData<{ ops: OpView[] }>(queryKey, (v = had) => withOp(v, said.op))
     again(queryKeys.ops(k), queryKeys.funding(k), ...(l.kind === 'strategy' ? [queryKeys.strategy(k)] : []))
     return said.op
   }
@@ -610,7 +620,11 @@ export async function approveOnce<S, T>(d: {
     put(l)
     d.onSend?.()
     try {
-      return await d.send(signed)
+      const answer = await d.send(signed)
+      // The operation is in the history before what stood for it goes: the page never goes back in between.
+      const had = inHistory(kind) ? d.qc.getQueryState<{ ops: OpView[] }>(queryKeys.ops(accountKey)) : undefined
+      if (had?.data) d.qc.setQueryData(queryKeys.ops(accountKey), withOp(had.data, answer as unknown as OpView), { updatedAt: had.dataUpdatedAt })
+      return answer
     } catch (e) {
       // From here on it stays until it is known. Signed out or locked meanwhile: the next sign-in asks.
       keep = true
@@ -664,6 +678,10 @@ export async function approveOnce<S, T>(d: {
 
 // ---- on screen -------------------------------------------------------------------------------------------------------
 
+const NONE: readonly LostSend[] = []
+/** What is on its way in this account, from this page or another. */
+export const useOnTheWay = (accountKey: string): readonly LostSend[] => useSyncExternalStore(lostSends.subscribe, () => lostSends.onTheWay(accountKey), () => NONE)
+
 /** The prompts of a screen: `next` is the signal of one, and all of them close with the screen, or with `close`. */
 export function usePrompt(): { next: () => AbortSignal; close: () => void } {
   const [prompt] = useState(() => {
@@ -674,7 +692,6 @@ export function usePrompt(): { next: () => AbortSignal; close: () => void } {
   return prompt
 }
 
-const NONE: readonly LostSend[] = []
 export function useLostSends(accountKey: string | undefined): readonly LostSend[] {
   const read = () => (accountKey ? lostSends.get(accountKey) : NONE)
   return useSyncExternalStore(lostSends.subscribe, read, () => NONE)

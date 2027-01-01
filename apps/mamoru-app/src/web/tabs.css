@@ -87,7 +87,24 @@
 }
 
 /* The frame's notices (gate of PR 475): funds, signature or an action waiting, on every tab, above the header. */
-.frame-notes { margin: 4px 0 0; }
+.frame-notes { margin: 4px 0 32px; }
+@media (max-width: 759px) { .frame-notes { margin-bottom: 24px; } }
+/* otto/mamoru#682: a line that comes and goes by itself (components/soft.tsx), for as long as a sheet takes to leave (sheet.css). */
+.soft { display: grid; grid-template-rows: 1fr; transition: grid-template-rows 160ms cubic-bezier(0.32, 0.72, 0, 1); }
+.soft > div { min-height: 0; overflow: hidden; }
+.soft.goes { grid-template-rows: 0fr; }
+@starting-style { .soft.is-soft { grid-template-rows: 0fr; } }
+/* Its margins are its own here, where the title's would have gone into them. */
+.soft .frame-notes { margin-bottom: 12px; }
+.soft:has(+ .frame-notes) .frame-notes { margin-bottom: 4px; }
+/* On a phone the status line is under the fold: what was just asked for is said on top, and only there. */
+.soft .pf-pulse { margin: 0; }
+@media (min-width: 760px) { .on-phone, .soft:has(> div > .on-phone) { display: none; } }
+@media (max-width: 759px) {
+  .soft { transition-duration: 260ms; }
+  .soft .frame-notes { margin-bottom: 16px; }
+  .page.home .off-phone { display: none; }
+}
 
 /* otto/mamoru#517 (6, mock v26): one loading look on every tab, the same skeleton and shimmer; the content then fades in
    the same way on each (Stats' .sx-body included). */

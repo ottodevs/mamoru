@@ -437,7 +437,9 @@ describe('helpers', () => {
     const { html } = render(<History ops={[op({ txHash: `0x${'b'.repeat(64)}`, updatedAt: new Date().toISOString() })]} />)
     expect(html).toContain('class="op-row hist-row')
     expect(html).not.toContain('data-testid="op-tx"')
-    expect(opLine(op({ opId: 'own-3-transfer', kind: 'transfer', amountUsdc: '1500000', to: `0x${'c'.repeat(40)}` }))).toBe('Withdrew 1.50 USDC to 0xcccc…cccc')
+    const out = { opId: 'own-3-transfer', kind: 'transfer', amountUsdc: '1500000', to: `0x${'c'.repeat(40)}` } as const
+    expect(opLine(op(out))).toBe('Withdrew 1.50 USDC to 0xcccc…cccc')
+    expect(opLine(op({ ...out, state: 'submitted' }))).toBe('Withdrawal of 1.50 USDC')
   })
   test('history hides internal attempts and superseded failures', () => {
     const at = (i: number) => `2026-09-26T21:0${i}:00.000Z`
@@ -1037,7 +1039,7 @@ describe('live balance down', () => {
   })
   test('never loaded and no snapshot: the error says the money stays on-chain', async () => {
     const { text, html } = await renderHome(fixtureSession, undefined, { fundingDown: true })
-    expect(text).toContain('Could not load your balance. Your money stays in your account on-chain.')
+    expect(text).toContain('Could not load your balance. Your money stays in your account.')
     // Review round 4: Add is off too, past reading or not; its dialog needs the live read.
     expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })

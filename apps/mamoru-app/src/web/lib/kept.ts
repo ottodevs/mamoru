@@ -6,6 +6,7 @@
 // ended, any of them in another tab, and each read by itself after 7 days, also on a page that stays open.
 import { SESSION_MARK, type FundingView, type OpView, type SessionView } from '@mamoru/domain'
 import type { QueryClient } from '@tanstack/react-query'
+import type { Reading } from './at-once.ts'
 import { envelopeOf, queryKeys, vsIdleQuery, type VsIdleEnvelope } from '../api/queries.ts'
 import { shortHex } from './format.ts'
 import { readLock } from './lock.ts'
@@ -20,7 +21,7 @@ export const KEEP_MS = 7 * 86_400_000
 export const SAY_AGE_MS = 15 * 60_000
 
 type Read<T> = { at: number; data: T }
-type Kept = { v: typeof VERSION; accountKey: string; /** SessionView.mark of the session it was read in. */ mark: string; session?: Read<SessionView>; funding?: Read<FundingView>; ops?: Read<{ ops: OpView[] }>; vsIdle?: Read<VsIdleEnvelope> }
+type Kept = { v: typeof VERSION; accountKey: string; /** SessionView.mark of the session it was read in. */ mark: string; session?: Read<SessionView>; funding?: Read<FundingView> & { before?: { total: string; block: number; at: number } }; ops?: Read<{ ops: OpView[] }>; vsIdle?: Read<VsIdleEnvelope> }
 export type KeptRead = 'session' | 'funding' | 'ops' | 'vsIdle'
 
 // The demo data has one account for every scene: kept only where the address asks for it.
@@ -71,6 +72,16 @@ export function forgetMark(): void {
   }
 }
 
+/**
+ * The last reading of each account that what is on its way cannot have touched (lib/at-once.ts lastClear): what the next ones are compared
+ * with, to say whether the money has left. Kept beside the balance, so a page that is loaded again in the middle still can.
+ */
+const clear = new Map<string, Reading>()
+export const clearOf = (accountKey: string): Reading | null => clear.get(accountKey) ?? null
+export function setClear(accountKey: string, r: Reading | null): void {
+  if (r) clear.set(accountKey, r)
+}
+
 /** What the page was opened with: where each read is in the cache, and when it was made. */
 let opened: Partial<Record<KeptRead, { at: number; queryKey: readonly unknown[] }>> = {}
 /** The read on screen is still the one of an earlier visit. */
@@ -90,11 +101,15 @@ const readKept = (): Kept | null => parse(get(KEPT_KEY))
 
 export const forgetKept = (): void => drop(KEPT_KEY)
 
-/** One read of the copy is over: it alone goes from it, unless another tab has kept a newer one. */
+/** One read of the copy is over: it alone goes from it, unless another tab has kept a newer one, also while this one was making its own. */
 function forgetRead(read: 'ops' | 'vsIdle', at: number | undefined): void {
-  const k = readKept()
+  const text = get(KEPT_KEY)
+  const k = parse(text)
   if (!k?.[read] || k[read].at !== at) return
-  if (!set(KEPT_KEY, JSON.stringify({ ...k, [read]: undefined }))) forgetKept()
+  const rest = JSON.stringify({ ...k, [read]: undefined })
+  if (get(KEPT_KEY) !== text) return forgetRead(read, at)
+  // Where it cannot be written it stays, and is never painted: an opening looks at its age. To take the whole copy away is a sign-out for the other tabs.
+  set(KEPT_KEY, rest)
 }
 
 /** There is something to open with: the account's page is worth loading at once. */
@@ -125,6 +140,8 @@ export function openKept(qc: QueryClient, now: number = Date.now()): boolean {
   }
   put('session', queryKeys.session, k.session!)
   put('funding', queryKeys.funding(k.accountKey), k.funding)
+  const b = k.funding.before
+  if (b && /^\d+$/.test(b.total)) setClear(k.accountKey, { ...b, total: BigInt(b.total) })
   if (good(k.ops)) put('ops', queryKeys.ops(k.accountKey), k.ops!)
   else forgetRead('ops', k.ops?.at)
   if (good(k.vsIdle)) put('vsIdle', vsIdleKey(k.accountKey, k.session!.data), k.vsIdle!)
@@ -215,6 +232,7 @@ export function keepAccount(qc: QueryClient, accountKey: string, lines: ((ops: r
   const funding = qc.getQueryState<FundingView>(queryKeys.funding(accountKey))
   // A reading straight from the chain knows less than the one before it.
   if (!funding?.data || funding.data.source === 'chain' || fromKept('funding', funding.dataUpdatedAt)) return
+  const was = clearOf(accountKey)
   const ops = qc.getQueryState<{ ops: OpView[] }>(queryKeys.ops(accountKey))
   const vs = qc.getQueryState<VsIdleEnvelope>(vsIdleKey(accountKey, session.data))
   const env = envelopeOf(vs?.data)
@@ -227,7 +245,7 @@ export function keepAccount(qc: QueryClient, accountKey: string, lines: ((ops: r
     ...(lines
       ? {
           session: { at: session.dataUpdatedAt, data: sessionKept(session.data) },
-          funding: { at: funding.dataUpdatedAt, data: funding.data },
+          funding: { at: funding.dataUpdatedAt, data: funding.data, ...(was && was.at !== funding.dataUpdatedAt ? { before: { ...was, total: was.total.toString() } } : {}) },
           ...(ops?.data ? { ops: { at: ops.dataUpdatedAt, data: { ops: lines(ops.data.ops) } } } : {}),
           ...(earned ? { vsIdle: { at: earned.at, data: { answer: earned.data, whole: earned } } } : {}),
         }

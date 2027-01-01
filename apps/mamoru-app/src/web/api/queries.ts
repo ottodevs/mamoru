@@ -29,6 +29,20 @@ export const queryKeys = {
   strategy: (accountKey: string) => ['strategy', accountKey] as const,
 }
 
+/**
+ * Reads again what the page shows, and says whether a read that left after this call is in. The page asks for the same by itself when the account
+ * changes, and drops the one on its way: the one in its place counts (after a second time the first one is told that it was dropped).
+ */
+export async function readNow(qc: QueryClient, queryKey: readonly unknown[]): Promise<boolean> {
+  const since = Date.now()
+  for (let first = true; ; first = false) {
+    await qc.refetchQueries({ queryKey, exact: true }, { cancelRefetch: first })
+    const q = qc.getQueryState(queryKey)
+    if ((q?.dataUpdatedAt ?? 0) >= since) return true
+    if (q?.fetchStatus !== 'fetching') return false
+  }
+}
+
 const TERMINAL = new Set(['confirmed', 'failed'])
 
 /** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. */

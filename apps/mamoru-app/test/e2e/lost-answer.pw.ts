@@ -181,11 +181,11 @@ test('approved in two tabs: the second closes its prompt, sends nothing, and say
   await fill(second, '/?dashboard=v7')
   const dialog = second.getByRole('dialog')
   await expect(dialog).toContainText('Finish it in the other tab.')
-  await expect(dialog).not.toContainText('Sent.')
+  await expect(dialog).not.toContainText('on its way')
   // That tab is closed: nothing had left it, and this one goes on at the next tap.
   await page.close()
   await dialog.getByRole('button', { name: 'Withdraw with passkey' }).click()
-  await expect(dialog).toContainText('Sent.')
+  await expect(dialog).toContainText('10.00 USDC on its way.')
   expect(await prompts(second)).toBe(2)
 })
 
@@ -268,27 +268,27 @@ test('it was taken and did not go through: one line says so, and it can be appro
   await page.clock.fastForward(12_000)
   await expect(note(page)).toHaveCount(0)
   await expect(page.getByTestId('retry-note')).toHaveCount(1)
-  await expect(page.getByTestId('retry-note')).toContainText('Withdrawal needs another approval')
+  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal did not go through. Your 10.00 USDC are still in your account.')
   await expect(button(page)).toBeEnabled()
 })
 
-test('the same with the dialog open, or answered at once: never "Sent"', async ({ page }) => {
+test('the same with the dialog open, or answered at once: it is not said to be done', async ({ page }) => {
   await lose(page, '/?dashboard=v7&lost=failed')
   await page.clock.fastForward(12_000)
   const dialog = page.getByRole('dialog')
-  await expect(dialog).toContainText('Withdrawal needs another approval')
-  await expect(dialog).not.toContainText(/sent/i)
+  await expect(dialog).toContainText('Your withdrawal did not go through.')
+  await expect(dialog).not.toContainText(/withdrew|on its way|sent/i)
   await expect(page.getByPlaceholder('0.00')).toHaveValue('10')
   // Said once: by the dialog, and by Home once it is closed.
   await expect(page.getByTestId('retry-note')).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('retry-note')).toHaveCount(1)
   await withdraw(page, '/?dashboard=v7&sent=failed')
-  await expect(dialog).toContainText('Withdrawal needs another approval')
-  await expect(dialog).not.toContainText(/sent/i)
+  await expect(dialog).toContainText('Your withdrawal did not go through.')
+  await expect(dialog).not.toContainText(/withdrew|on its way|sent/i)
 })
 
-test('a renewal that did not go through is said where it is approved again, and nowhere else', async ({ page }) => {
+test('a renewal that did not go through: its screen is closed by then, and Home says it once', async ({ page }) => {
   await passkey(page)
   await page.goto('/?security=l2&renewdue&sent=failed')
   // It opens by itself when it is due.
@@ -296,9 +296,8 @@ test('a renewal that did not go through is said where it is approved again, and 
   await dialog.locator('button.cta').click()
   await expect(dialog.locator('button.cta')).toHaveText('Approve with passkey')
   await dialog.locator('button.cta').click()
-  await expect(dialog).toContainText('Renewal needs another approval')
-  await expect(page.getByTestId('retry-note')).toHaveCount(0)
-  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByTestId('retry-note')).toHaveCount(1)
   await expect(page.getByTestId('retry-note')).toContainText('Renewal needs another approval')
 })
 

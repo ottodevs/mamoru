@@ -108,7 +108,7 @@ describe('the notice area', () => {
   const now = Date.parse(at(0))
   test('shows a tiered withdrawal while it settles', () => {
     expect(withdrawInFlight([withdrawal()], now)?.opId).toBe('own-3-transfer')
-    expect(withdrawNoteLine(withdrawal())).toBe('Withdrawing 120.00 USDC to 0xcccc…cccc · 5 steps, one transaction · waiting for the network')
+    expect(withdrawNoteLine(withdrawal())).toBe('120.00 USDC to 0xcccc…cccc · 5 steps')
   })
   test('keeps it for two minutes after it confirms, then leaves it to History', () => {
     const done = withdrawal({ state: 'confirmed', txHash: TX })

@@ -226,7 +226,7 @@ export function OpDetail({ op }: { op: OpView }) {
               </li>
             ))}
           </ol>
-          <p className="m-0 text-[0.8rem] text-muted">{tierCopy.oneTx}</p>
+          <p className="m-0 text-[0.8rem] text-muted">{tierCopy.together}</p>
         </section>
       ) : null}
       <dl className="drawer-facts">

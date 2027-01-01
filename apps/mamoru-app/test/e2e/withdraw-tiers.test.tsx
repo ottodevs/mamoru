@@ -53,7 +53,7 @@ describe('withdraw progress in the notice area (otto/mamoru#202)', () => {
   test('flag on: the note, its line and its steps, with the transaction', async () => {
     const { html, text } = await home({ ...fixtureSession, withdrawTiers: true }, [inFlight])
     expect(html).toContain('data-testid="withdraw-note"')
-    expect(text).toContain('Withdrawing 120.00 USDC to 0xcccc…cccc · 4 steps, one transaction · waiting for the network')
+    expect(text).toContain('120.00 USDC to 0xcccc…cccc · 4 steps')
     expect(text).toContain('Unwind 35% of your USDC / WETH position')
     expect(html).toContain(`/tx/${TX}`)
   })

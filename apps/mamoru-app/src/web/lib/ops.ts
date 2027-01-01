@@ -23,14 +23,31 @@ export function needsRetry(op: OpView): boolean {
   return owner(op) && op.state === 'failed' && !overCapRefusal(op)
 }
 
-function withdrewLine(op: OpView, done: boolean): string {
-  const verb = done ? 'Withdrew' : 'Withdrawing'
-  if (!op.amountUsdc) return `${verb} USDC`
-  const to = op.to ? ` to ${shortHex(op.to)}` : ''
+/** otto/mamoru#682: what is said of a withdrawal until it is confirmed. */
+export const ON_ITS_WAY = 'On its way'
+/** What Home and the dialog say of one that went out and did not go through: where the money is. */
+export const failedLine = (op: OpView): string =>
+  op.kind === 'transfer' ? `Your withdrawal did not go through. Your ${op.amountUsdc ? `${usd(op.amountUsdc)} USDC are` : 'money is'} still in your account.` : opLine(op)
+
+/** What a withdrawal takes out: "50.00 USDC". */
+export const takenOut = (op: Pick<OpView, 'amountUsdc' | 'asset'>): string =>
+  !op.amountUsdc ? 'USDC' : op.asset && op.asset !== 'USDC' ? `$${usd(op.amountUsdc)} as ${op.asset}` : `${usd(op.amountUsdc)} USDC`
+
+function withdrewLine(op: OpView): string {
+  const to = op.amountUsdc && op.to ? ` to ${shortHex(op.to)}` : ''
   // otto/mamoru#371: Mamoru's yield fee paid in the same withdrawal, on top of what was sent.
-  const fee = op.feeUsdc && BigInt(op.feeUsdc) > 0n ? ` · Mamoru fee ${usd(op.feeUsdc)} USDC` : ''
-  return op.asset && op.asset !== 'USDC' ? `${verb} $${usd(op.amountUsdc)} as ${op.asset}${to}${fee}` : `${verb} ${usd(op.amountUsdc)} USDC${to}${fee}`
+  const fee = op.amountUsdc && op.feeUsdc && BigInt(op.feeUsdc) > 0n ? ` · Mamoru fee ${usd(op.feeUsdc)} USDC` : ''
+  return `Withdrew ${takenOut(op)}${to}${fee}`
 }
+
+/** What the sheet of a withdrawal says from its signature on. */
+export const withdrawalLine = (op: OpView): string => (op.state === 'failed' ? failedLine(op) : op.state === 'confirmed' ? `Withdrew ${takenOut(op)}.` : `${takenOut(op)} on its way.`)
+
+/**
+ * An approval that was prepared and that nobody signed, as the operator once kept them. One that names its approval was signed (otto/mamoru#680): the
+ * operator keeps it from before it sends it, and for a second or two with no transaction.
+ */
+export const neverSigned = (o: OpView): boolean => o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash && o.prepareId === undefined
 
 /** One plain line per operation: what happened to the money. */
 export function opLine(op: OpView): string {
@@ -56,7 +73,7 @@ export function opLine(op: OpView): string {
       return done ? 'Mamoru updated to one approval' : 'Updating Mamoru'
     case 'transfer':
       if (failed) return 'Withdrawal needs another approval'
-      return withdrewLine(op, done)
+      return done ? withdrewLine(op) : `Withdrawal of ${takenOut(op)}`
     // otto/mamoru#340: USDC sent to the account from outside Mamoru. Arriving ('submitted') until its block is about
     // 10 minutes deep: on chain and counted in the balance, not yet final.
     case 'deposit': {
@@ -162,8 +179,7 @@ export const TERMINAL = new Set<OpView['state']>(['confirmed', 'failed'])
 
 /** True when the latest activation is armed or running (not failed). */
 export function activationLive(ops: OpView[]): boolean {
-  // Unsigned prepares (proposed, not armed, no tx) do not count.
-  const last = [...ops].filter((o) => o.kind === 'activate' && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+  const last = [...ops].filter((o) => o.kind === 'activate' && !neverSigned(o)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
   return last !== undefined && last.state !== 'failed'
 }
 

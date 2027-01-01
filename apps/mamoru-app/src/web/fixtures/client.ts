@@ -615,12 +615,13 @@ if (wtop === 'flight' || wtop === 'done') {
 // ?lost=landed|failed|never|unchecked (dev only, otto/mamoru#680): the answer to what the owner approved never comes, and for 6 s it is
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
 // through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute.
-// ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left; &slowsend=<ms>: that takes so long.
+// ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left. ?slowsend=<ms>: the answer takes so long.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
 const LATER_MS = 6_000
 const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
-const refused = answerAs?.get('sent') === 'refused' ? <T>(): Promise<T> => later(null, Number(answerAs.get('slowsend') ?? 0)).then(() => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))) : null
+const SEND_MS = Number(answerAs?.get('slowsend') ?? 0)
+const refused = answerAs?.get('sent') === 'refused' ? <T>(): Promise<T> => later(null, SEND_MS).then(() => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))) : null
 function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, prepareId, kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }
@@ -638,13 +639,13 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   const amount = kind === 'transfer' ? String(liveState.transferUsdc) : undefined
   leftAt.set(id, Date.now())
   if (refused) return refused()
-  if (answerAs?.get('sent') === 'failed') return delay(didNot(kind, id, amount))
+  if (answerAs?.get('sent') === 'failed') return later(null, SEND_MS).then(() => delay(didNot(kind, id, amount)))
   const taken = () => {
-    const op = Object.assign(take(), { prepareId: id })
+    const op = Object.assign(take(), { prepareId: id, ...(amount ? { amountUsdc: amount } : {}) })
     if (ops !== liveState.ops) ops.push(liveState.ops.pop()!)
     return op
   }
-  if (!lostAs) return delay(taken())
+  if (!lostAs) return SEND_MS ? later(null, SEND_MS).then(() => delay(taken())) : delay(taken())
   if (lostAs === 'landed' || lostAs === 'failed') setTimeout(() => (lostAs === 'failed' ? didNot(kind, id, amount) : taken()), LATER_MS)
   const then = answerAs?.get('then')
   if (then === 'sent' || then === 'failed') thenOf.set(id, () => (then === 'failed' ? didNot(kind, id, amount) : taken()))
@@ -899,6 +900,7 @@ export const fixtureClient: ApiClient = {
       ],
     }),
   transferPrepare: (_k, body) => {
+    if (typeof window !== 'undefined') (window as { transferAsked?: TransferRequest }).transferAsked = body
     liveState.transferUsdc = BigInt(body.amountUsdc)
     liveState.transferBody = body
     // otto/mamoru#202: with a path, the savings figure decides (the operator's rule); a savings path never unwinds.

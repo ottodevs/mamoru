@@ -3,8 +3,9 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { sentRow } from './at-once.ts'
 import { approveOnce, beforeNext, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
-import { opLine } from './ops.ts'
+import { failedLine } from './ops.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
 import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
@@ -114,8 +115,9 @@ export class RequestGate {
 /**
  * One owner action: the API prepares a Safe transaction, the passkey signs its safeTxHash, the API submits it.
  * Preparing and signing are two taps, so the passkey prompt always runs inside a user gesture.
+ * otto/mamoru#682: the result is there as soon as what the passkey signed leaves. One that was refused goes back to where it came from.
  */
-export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string; /** False: its screen is closed, and says nothing of it. */ open?: boolean } = {}) {
+export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string; /** False: its screen is closed, and says nothing of it. */ open?: boolean; /** What comes next needs Mamoru's answer, so the result waits for it. */ needsAnswer?: boolean } = {}) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<Prepared | null>(null)
@@ -218,6 +220,11 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
           signal: prompt.next(),
           sign: (signal) => signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)), signal),
           send: (sig) => SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept)),
+          onSend: () => {
+            if (opts.needsAnswer || !shown()) return
+            setResult(sentRow({ id: prepared.tx.prepareId, kind: SENT_AS[kind], at: Date.now(), state: 'sent', ...(body ? { amountUsdc: body.amountUsdc } : {}) }))
+            setBusy(null)
+          },
           onLost: () => {
             if (!shown()) return
             setLostId(prepared.tx.prepareId)
@@ -226,8 +233,8 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         })
         if (shown()) {
           setPrepared(null)
+          setResult(op.state === 'failed' ? null : op)
           if (op.state === 'failed') setFailed(op)
-          else setResult(op)
         }
         await Promise.all([
           qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) }),
@@ -248,6 +255,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         }
         // Closed meanwhile: Home says what came of it.
         if (!shown()) return null
+        setResult(null)
         const no = e instanceof SearchOver ? e.refusal : undefined
         if (e instanceof SearchOver) {
           // It is spent. What is said of it is why it was refused, or what is kept of it for as long as it is so.
@@ -272,7 +280,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         if (shown()) setBusy(null)
       }
     },
-    [accountKey, api, kind, prepare, prepared, prompt, qc, report, opts.lead],
+    [accountKey, api, kind, prepare, prepared, prompt, qc, report, opts.lead, opts.needsAnswer],
   )
 
   const approveRef = useRef<typeof approve | null>(null)
@@ -292,7 +300,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
     setBusy(null)
   }, [prompt])
 
-  const why = error ?? (failed ? opLine(failed) : lost && isOver(lost) ? lostLine(lost) : null)
+  const why = error ?? (failed ? failedLine(failed) : lost && isOver(lost) ? lostLine(lost) : null)
   return { prepared, busy, error: why, stopped: stopped || why !== null, result, prepare, approve, reset }
 }
 

@@ -194,7 +194,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
     void qc.invalidateQueries({ queryKey: queryKeys.session })
   }
   // The account exists by now: the dialog for this step says so, not "nothing changed".
-  const act = useOwnerAction(created?.accountKey, 'activate', { lead: passkeyProblemCopy.authorizeStopped })
+  const act = useOwnerAction(created?.accountKey, 'activate', { lead: passkeyProblemCopy.authorizeStopped, needsAnswer: true })
   const { prepare, approve, prepared, busy, error, stopped, result } = act
   // Once the account exists, the authorization follows on its own: prepare it, then the passkey signs it. A failed or
   // closed step stops here with its error; the retry button resumes from this step and never makes another passkey.

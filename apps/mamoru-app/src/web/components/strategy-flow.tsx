@@ -6,7 +6,7 @@ import type { FundingView, OpView, StrategyView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys } from '../api/queries.ts'
+import { queryKeys, readNow } from '../api/queries.ts'
 import { askNow, beforeNext, isOver, lostLine, lostSends, useLostSends, useSaidHere, type LostSend } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { errorText } from '../lib/owner-flow.ts'
@@ -128,10 +128,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
 
   /** The account and its history, read after this call began. False when one of them was not. */
   const readAccount = async (): Promise<boolean> => {
-    const since = Date.now()
-    const keys = [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]
-    await Promise.allSettled(keys.map((queryKey) => qc.refetchQueries({ queryKey, exact: true })))
-    return keys.every((k) => (qc.getQueryState(k)?.dataUpdatedAt ?? 0) >= since)
+    const read = await Promise.all([readNow(qc, queryKeys.funding(accountKey)), readNow(qc, queryKeys.ops(accountKey))])
+    return read.every(Boolean)
   }
 
   const retry = async () => {
