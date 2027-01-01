@@ -482,11 +482,21 @@ describe('#594: removing a signer (Worker)', () => {
       expect(await says({ home: [], there: [two.address], env: team })).toBe(LAST)
       expect(await says({ home: [FILE], there: [two.address, FILE], env: team })).toBe('sign')
       // Not read by two, on either network, or not at the nonce it spends: nobody knows, and nothing is asked of the operator.
-      for (const wrong of [{ down: 'home' }, { down: 'there' }, { moved: 1n }, { moved: -1n }] as const) {
+      const log = spyOn(console, 'error').mockImplementation(() => {})
+      const lines = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.includes('signer removal on ')).map((l) => l.replace(/for \S+ /, ''))
+      const unread = 'the ways in there could not be read'
+      for (const [wrong, why] of [[{ down: 'home' }, unread], [{ down: 'there' }, unread], [{ moved: 1n }, 'it spends nonce 7, the Safe is at 8'], [{ moved: -1n }, 'it spends nonce 7, the Safe is at 6']] as const) {
         const f = await followed({ home: [FILE], there: [FILE] })
         Object.assign(f.w.there, wrong)
+        log.mockClear()
         expect([wrong, (await f.ask()).says, f.asked()]).toEqual([wrong, UNREAD, []])
+        expect(lines()).toEqual([`signer removal on ${chainId} held: ${why}`])
       }
+      // Base let it go by the same count, so one that is refused is for somebody to look at.
+      log.mockClear()
+      expect(await says({ home: [FILE], there: [] })).toBe(LAST)
+      expect(lines()).toEqual([`[alert] signer removal on ${chainId} refused: the last way in there, and not on Base`])
+      log.mockRestore()
     })
 
     test(`#671: and on ${name} it is asked again when the approval is sent`, async () => {
@@ -518,7 +528,7 @@ describe('#594: removing a signer (Worker)', () => {
       w.answer((c) => (c.path === '/backup-owner/prepare' ? { status: 200, body: removalPrepared(o.address, 8453, wallet, [wallet2, wallet, SIGNER], nonce, 'late') } : null))
       return code(await o.post('/signers/remove/prepare', { owner: wallet }))
     }
-    for (const nonce of [2n, 4n, 5n]) expect([nonce, await asked(nonce)]).toEqual([nonce, [503, 'CHAIN_UNREADABLE']])
+    for (const nonce of [2n, 4n, 5n]) expect([nonce, await asked(nonce)]).toEqual([nonce, [502, 'BUILD_MISMATCH']])
     for (const second of [1n, -1n]) {
       w.off.second = second
       expect([second, await asked(3n)]).toEqual([second, [503, 'CHAIN_UNREADABLE']])
@@ -550,9 +560,10 @@ describe('#594: removing a signer (Worker)', () => {
     const two = await asked(false)
     const three = await asked(true)
     log.mockRestore()
-    const say = (nothing: string) => [503, `Mamoru could not read your account just now. Nothing was ${nothing}. Try again in a minute.`]
+    // Of the second nobody knows here whether an approval was given already.
+    const not = [503, 'Mamoru could not read your account just now. Nothing was changed. Try again in a minute.']
     expect([two, three]).toEqual([
-      [say('signed'), say('prepared')],
+      [not, not],
       [[200, undefined], [200, undefined]],
     ])
   })
@@ -643,7 +654,7 @@ describe('#594: removing a signer (Worker)', () => {
     // One for later would still be good after a new file went on; one behind goes nowhere. And with the home not read alike, nobody knows.
     for (const by of [1n, 2n, -1n]) {
       w.off.prepared = by
-      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [503, 'CHAIN_UNREADABLE']])
+      expect([by, await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))]).toEqual([by, [502, 'BUILD_MISMATCH']])
     }
     Object.assign(w.off, { prepared: 0n, second: -1n })
     expect(await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))).toEqual([503, 'CHAIN_UNREADABLE'])

@@ -199,19 +199,19 @@ describe('a set-up on another Safe of the account (#613)', () => {
 
   test('only at the nonce that Safe is at: one for later would bring a file back after it was taken off, one behind goes nowhere', async () => {
     const w = await world()
-    // Not now, and not "never": the two providers can be a block behind. The line is in the log all the same.
+    // The two providers can be a block behind, so it can be asked again; an operator that does it twice is one to look at.
     const said = spyOn(console, 'error').mockImplementation(() => {})
     try {
-      for (const by of [1, 2, -1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'CHAIN_UNREADABLE'])
+      for (const by of [1, 2, -1]) expect([by, await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), by))]).toEqual([by, 'BUILD_MISMATCH'])
       // Another test file can write a line of its own meanwhile.
-      expect(said.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('guardian setup on'))).toEqual(Array(3).fill(`guardian setup on 1 refused for ${w.key}: another nonce`))
+      expect(said.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('guardian setup on'))).toEqual(Array(3).fill(`[alert] guardian setup on 1 refused for ${w.key}: another nonce`))
     } finally {
       said.mockRestore()
     }
     const r = await w.post('/prepare', { chainId: 1 })
-    expect([r.status, r.body.error]).toEqual([503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.'])
+    expect([r.status, r.body.error]).toEqual([502, 'Mamoru could not confirm what you are about to approve. Nothing was signed. Try again in a minute.'])
     w.nonces[1] = 4n
-    expect(await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))).toBe('CHAIN_UNREADABLE')
+    expect(await w.prepared({ chainId: 1 }, setup(w.home, 1, [FILE]))).toBe('BUILD_MISMATCH')
     expect(await w.prepared({ chainId: 1 }, shifted(setup(w.home, 1, [FILE]), 1))).toBe(200)
     // Not said is no nonce zero.
     w.nonces[1] = null
@@ -474,9 +474,9 @@ describe('a removal on another Safe of the account (#613)', () => {
     const ask = { chainId: 1, guardian: FILE }
     w.chain[1] = on(FILE)
     const good = removal(w.home, 1, SENTINEL, FILE, 0n)
-    for (const by of [1, 2, -1]) expect([by, await w.prepared(ask, shifted(good, by), '/remove/prepare')]).toEqual([by, 'CHAIN_UNREADABLE'])
+    for (const by of [1, 2, -1]) expect([by, await w.prepared(ask, shifted(good, by), '/remove/prepare')]).toEqual([by, 'BUILD_MISMATCH'])
     w.nonces[1] = 4n
-    expect([await w.prepared(ask, good, '/remove/prepare'), await w.prepared(ask, shifted(good, 1), '/remove/prepare')]).toEqual(['CHAIN_UNREADABLE', 200])
+    expect([await w.prepared(ask, good, '/remove/prepare'), await w.prepared(ask, shifted(good, 1), '/remove/prepare')]).toEqual(['BUILD_MISMATCH', 200])
     const n = w.seen.length
     w.behind.add(1)
     expect([await w.prepared(ask, shifted(good, 1), '/remove/prepare'), w.seen.length]).toEqual(['SIGNER_NOT_READ', n])
@@ -993,7 +993,7 @@ describe('the Safe on Monad that is not created yet (#613)', () => {
     const there = (by: number) =>
       w.prepared({}, (c: Ctx) => ({ ...shifted(setup(follower(c), 143, [FILE]), by), remote: follower(c), step: 'setup', offer: { chainId: 143, address: follower(c), spec: specOf(c.address) } }), '/remote/prepare')
     w.signers[143] = { owners: [SHARED] }
-    expect([await there(0), await there(1), await there(2), await there(-1)]).toEqual([200, 'CHAIN_UNREADABLE', 'CHAIN_UNREADABLE', 'CHAIN_UNREADABLE'])
+    expect([await there(0), await there(1), await there(2), await there(-1)]).toEqual([200, 'BUILD_MISMATCH', 'BUILD_MISMATCH', 'BUILD_MISMATCH'])
     w.behind.add(143)
     expect(await there(0)).toBe('CHAIN_UNREADABLE')
     w.behind.clear()

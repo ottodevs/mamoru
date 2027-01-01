@@ -75,9 +75,9 @@ async function ethCall(fetcher: ChainFetch, url: string, to: Address, data: stri
 
 /**
  * The provider pool from ETHEREUM_RPC_URLS: https URLs separated by commas or white space, tried in the order
- * written. Anything that is not an https URL is dropped, and only the first MAX_PROVIDERS are used.
+ * written. Anything that is not an https URL is dropped, and only the first `most` are used.
  */
-export function providerUrls(raw: string | undefined): string[] {
+export function providerUrls(raw: string | undefined, most = MAX_PROVIDERS): string[] {
   const urls = (raw ?? '').split(/[\s,]+/).filter((u) => {
     try {
       return new URL(u).protocol === 'https:'
@@ -85,7 +85,7 @@ export function providerUrls(raw: string | undefined): string[] {
       return false
     }
   })
-  return [...new Set(urls)].slice(0, MAX_PROVIDERS)
+  return [...new Set(urls)].slice(0, most)
 }
 
 type Balances = { block: number; usdc: string; eth: string }

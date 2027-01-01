@@ -28,6 +28,21 @@ import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain
 
 export type OperatorFetch = (input: string, init: RequestInit) => Promise<Response>
 
+/**
+ * otto/mamoru#670: what an operator answers, as every route reads it. Each of its routes answers 200 or refuses (400 and up), and what it
+ * prepared is checked on a 200: with any other answer under 400 it would reach the page, which takes every 2xx, unchecked. That one is a
+ * 502 with no code of an operator's: for a prepare there is nothing to sign, and a send is one that may have arrived.
+ */
+export const onlyOk =
+  (fetcher: OperatorFetch): OperatorFetch =>
+  async (input, init) => {
+    const res = await fetcher(input, init)
+    if (res.status === 200 || res.status >= 400) return res
+    console.error(`[alert] an operator answered ${res.status} to ${init.method ?? 'GET'} ${new URL(input).pathname}: not passed on`)
+    await res.body?.cancel().catch(() => {})
+    return Response.json({ error: 'Mamoru could not confirm what happened. Look at your account again in a minute.' }, { status: 502 })
+  }
+
 export const MAX_BODY_BYTES = 8 * 1024
 export const OPERATOR_TIMEOUT_MS = 90_000
 /**

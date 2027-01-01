@@ -287,6 +287,42 @@ describe('RC-07: a passkey that cannot approve on another network is passed over
     expect(await nextOfAdd(gone, K2.credentialId)).toEqual([[1, [K2.credentialId]]])
   })
 
+  test('otto/mamoru#671: the signer that Base let go is let go on every other network, with the second passkeys switched off in between too', async () => {
+    const other = `0x5a7e${'2d'.repeat(18)}` as Address
+    const asked: string[] = []
+    // The passkey factory is not on Monad, so there a second passkey is an owner that signs nothing.
+    for (const more of [[WALLET], [WALLET, other], [WALLET, K2.proxy], [K2.proxy, K3.proxy], [WALLET, K2.proxy, K3.proxy]])
+      for (const gone of more)
+        for (const at of [[143, 1], [1]])
+          for (const [before, after] of [[true, true], [true, false], [false, true], [false, false]] as const) {
+            const owners = [...more, SHARED]
+            const w = world()
+            w.noFactory.add(143)
+            await w.open(owners)
+            for (const k of [K2, K3]) if (owners.includes(k.proxy)) (w.h.db.raw.exec('DELETE FROM account_owner_sets'), w.second(k))
+            w.h.db.raw.query("INSERT OR IGNORE INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'wallet', 'x', 'x', ?)").run(w.id.accountKey, WALLET, JSON.stringify(owners))
+            for (const o of [WALLET, other]) if (owners.includes(o)) w.h.db.raw.query("INSERT INTO account_signer_kinds (account_key, signer, kind, proven_at) VALUES (?, ?, 'wallet', 'x')").run(w.id.accountKey, o.toLowerCase())
+            w.flag('second_passkey_live')
+            w.flag('approve_any_passkey', before)
+            for (const id of at) id === 143 ? w.monad(owners) : (w.chain[id] = { owners, nonce: 0n })
+            const p = await w.post('/signers/remove/prepare', { owner: gone })
+            if (p.status === 409) continue
+            expect((await w.post('/signers/remove', approval(K1, p.body))).status).toBe(200)
+            w.flag('approve_any_passkey', after)
+            // Another sign-in, for the passkey that went took the sessions with it.
+            const cookie = (await w.signIn(K1)).cookie!
+            for (const chainId of at) {
+              const f = await w.post('/backup-owner/follow', { chainId }, { cookie })
+              const s = f.body.prepared ? await w.post('/backup-owner/follow/submit', { chainId, ...approval(K1, f.body.prepared as object) }, { cookie }) : f
+              asked.push([owners.length, owners.indexOf(gone), at.length, before, after, chainId].join())
+              expect([asked.at(-1), s.body.state ?? s.body.code, w.chain[chainId]!.owners]).toEqual([asked.at(-1), 'done', w.chain[8453]!.owners])
+            }
+          }
+    // Base lets go of one only where two ways to sign are left on every network, so these are fewer than there are.
+    expect(asked.length).toBeGreaterThan(40)
+    expect(asked.filter((a) => a.endsWith('143')).length).toBeGreaterThan(10)
+  })
+
   test('no hint, or one that is no owner: the signer that asks a removal is one the Safe has', () => {
     const row = { chain_id: 8453 } as AccountRow
     const pass = (k: typeof K2, kind: 'creation' | 'second') => ({ kind, credentialId: k.credentialId, x: k.x, y: k.y })

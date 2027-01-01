@@ -75,7 +75,7 @@ function world(o: { v4Remote?: boolean } = {}) {
     const chainId = who === 'monad' ? 143 : body.chainId === 1 ? 1 : 8453
     const s = chainId === 143 ? chain.monad : chainId === 1 ? chain.ethereum : { owners: chain.base, nonce: 0n }
     if (path === '/backup-owner/prepare') {
-      const p = prepared(call.safe, chainId, getAddress(String(body.backup)) as Address, s?.owners ?? [], s?.nonce ?? 0n, `p${++prepares}`)
+      const p = prepared(call.safe, chainId, getAddress(String(body.backup)) as Address, s?.owners ?? [], (s?.nonce ?? 0n) + (again.prepared ?? 0n), `p${++prepares}`)
       open[chainId] = { id: p.prepareId, hash: p.safeTxHash }
       return Response.json({ ...p, ...beside })
     }
@@ -98,8 +98,8 @@ function world(o: { v4Remote?: boolean } = {}) {
   const final: { monad?: Safe; ethereum?: Safe } = {}
   /** The second Monad provider answering otherwise. */
   const monad2: { safe?: Safe } = {}
-  /** How far the read before the prepare is passed on is from the first one; `on`: on that network alone. */
-  const again: { behind: bigint; on?: number } = { behind: 0n }
+  /** How far the read before the prepare is passed on is from the first one; `on`: on that network alone; `prepared`: and what the operator prepares. */
+  const again: { behind: bigint; on?: number; prepared?: bigint } = { behind: 0n }
   /** Every follower read: provider, method, block it asked at. */
   const asked: { url: string; method: string; block: string }[] = []
   // Quantities as providers send them: no leading zeros, so an odd count of digits (0x10a, 0x100, Ethereum's 0x1).
@@ -385,12 +385,12 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     expect(await code(await o.post('/follow/submit', { chainId: 143, ...signed(first.prepared.prepareId, first.prepared.safeTxHash) }))).toEqual([409, 'BACKUP_NOT_NAMED'])
   })
 
-  test('a submit answered with a status that is neither 200 nor a refusal is 502, and the hold stays sent', async () => {
+  test('a submit answered with a status that is neither 200 nor a refusal may have arrived: it is waited for, and the hold stays sent', async () => {
     const w = world()
     const o = await w.owner()
     const id = await approvalFor(await o.post('/follow', { chainId: 143 }))
     w.answer((c) => (c.path === '/backup-owner' ? { status: 202, body: { state: 'done' } } : null))
-    expect(await code(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual([502, 'BUILD_MISMATCH'])
+    expect(await json(await o.post('/follow/submit', { chainId: 143, ...id }))).toEqual({ state: 'pending', chainId: 143, unsure: true })
     expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', state: 'sent' }])
   })
 
@@ -517,12 +517,19 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
       const w = world()
       w.chain[key] = { owners: [SIGNER], nonce: 7n }
       const o = await w.owner({ monad: chainId === 143 })
+      const log = spyOn(console, 'error').mockImplementation(() => {})
       for (const behind of [1n, -1n]) {
         w.again.behind = behind
-        expect([chainId, behind, await code(await o.post('/follow', { chainId }))]).toEqual([chainId, behind, [503, 'CHAIN_UNREADABLE']])
+        expect([chainId, behind, await code(await o.post('/follow', { chainId }))]).toEqual([chainId, behind, [502, 'BUILD_MISMATCH']])
       }
+      const alerts = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.startsWith('[alert]')).map((l) => l.replace(/for \S+ /, ''))
+      expect(alerts()).toEqual([8, 6].map((n) => `[alert] backup-owner follow on ${chainId} refused: the operator prepared nonce 7, the Safe is at ${n}`))
+      // The Safe moved between the two reads, and the operator has it where it is now: the hold would be of the nonce from before.
+      Object.assign(w.again, { behind: 1n, prepared: 1n })
+      expect(await code(await o.post('/follow', { chainId }))).toEqual([502, 'BUILD_MISMATCH'])
       expect(w.holds()).toEqual([])
-      w.again.behind = 0n
+      Object.assign(w.again, { behind: 0n, prepared: 0n })
+      log.mockRestore()
       // One provider alone is not two.
       if (chainId === 143) {
         w.h.env.MONAD_RPC_URLS = 'https://monad-rpc.test'
@@ -856,7 +863,11 @@ describe('#676: approvals given in a row', () => {
         w.chain.ethereum = { owners: BEFORE, nonce: 3n }
         const a = await w.owner()
         Object.assign(w.again, { behind, on })
+        const log = spyOn(console, 'error').mockImplementation(() => {})
         const r = await a.addOnBase()
+        // It is this side's own read, so no operator is blamed for it.
+        expect(log.mock.calls.filter(([l]) => String(l).startsWith('[alert]'))).toEqual([])
+        log.mockRestore()
         expect([on, behind, r.status, ((await json(r)) as unknown as Prepared).next?.map((n) => n.chainId)] as unknown[]).toEqual([on, behind, 200, others])
       }
   })

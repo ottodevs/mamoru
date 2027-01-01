@@ -259,15 +259,16 @@ export async function statusForRules(env: Env, row: Pick<AccountRow, 'account_ke
 /**
  * otto/mamoru#613 (spec 018 RC-14), #671: a Safe of the account on another network as the rules read it (`statusThere`), from what two
  * providers of each network say of it and of the home now, with the owners Mamoru cannot sign with there left out of the count. `there`:
- * what was read of it, its nonce too. `going`: the guardian that is being taken off, if one is. Null: not read, or whose its guardians
- * are cannot be told.
+ * what was read of it, its nonce too. `going`: the guardian that is being taken off. With none it is a signer that the home let go already,
+ * and the second passkeys that the home counted then count here with their flag off since: that Safe is left as the home is, and not
+ * stuck behind it (#671). Null: not read, or whose its guardians are cannot be told.
  */
 export async function waysInThere(c: Context<AppEnv>, row: AccountRow, at: { chainId: ChainThere; safe: Address }, going?: Address): Promise<{ status: DeployedStatus; there: WaysInAnswer } | null> {
   const teams = teamSafes(c.env)
   if (teams === 'unread') return null
   const [home, read] = await Promise.all([readGuardiansTwice(c.var.chainFetch, ownerRpcUrls(c.env, BASE), BASE, row.address), readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, at.chainId), at.chainId, at.safe)])
   if (home.kind !== 'safe' || read.kind !== 'safe') return null
-  const counted = await approvingThere(c.env.DB, row, read)
+  const counted = await approvingThere(c.env.DB, row, read, !going)
   if (!counted) return null
   const said = statusThere({ safe: at.safe, chainId: at.chainId, read, onHome: home.guardians, teams, ...(going ? { going } : {}) })
   const status = await statusForRules(c.env, row, { status: 200, type: 'application/json', text: JSON.stringify(said) }, counted)
@@ -440,13 +441,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return { ...r, text: JSON.stringify(told) }
   }
 
-  /**
-   * The answer to a prepare that is not what was asked for: nothing of it passes. Of the nonce alone it is no more than "not now", since
-   * the providers it is held against can be a block behind. The line is there for that too: one that repeats is an operator to look at.
-   */
+  /** The answer to a prepare that is not what was asked for: nothing of it passes. For the nonce alone, `anotherNonce` says why it can be asked again. */
   const unconfirmed = (c: Context<AppEnv>, row: AccountRow, what: string, why: string) => {
-    console.error(`guardian ${what} refused for ${row.account_key}: ${why}`)
-    return why === ANOTHER_NONCE ? apiError(c, 503, NOT_READ, 'CHAIN_UNREADABLE') : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    const again = why === ANOTHER_NONCE
+    console.error(`${again ? '[alert] ' : ''}guardian ${what} refused for ${row.account_key}: ${why}`)
+    return apiError(c, 502, `Mamoru could not confirm what you are about to approve. Nothing was signed.${again ? ' Try again in a minute.' : ''}`, 'BUILD_MISMATCH')
   }
 
   /**

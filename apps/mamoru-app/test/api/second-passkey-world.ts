@@ -176,7 +176,8 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     const call = { method: init?.method ?? 'GET', path, body, ctx, headers }
     calls.push(call)
     const over = await answer?.(call)
-    if (over) return Response.json(over.body, { status: over.status })
+    // A 204 has no body.
+    if (over) return over.status === 204 ? new Response(null, { status: 204 }) : Response.json(over.body, { status: over.status })
     if (path === '/guardian' && init?.method === 'GET') return Response.json(status(ctx))
     const at = url.includes('operator-monad') ? 143 : body.chainId === 1 ? 1 : 8453
     const safe = chain[at]
@@ -379,7 +380,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
         h.env,
       )
       const text = await res.text()
-      return { status: res.status, text, body: JSON.parse(text) as Record<string, unknown>, cookie: res.headers.get('set-cookie') ? sessionCookie(res) : null }
+      return { status: res.status, text, body: JSON.parse(text || '{}') as Record<string, unknown>, cookie: res.headers.get('set-cookie') ? sessionCookie(res) : null }
     },
     async guardian(cookie = id.cookie) {
       const res = await h.request(`/api/accounts/${id.accountKey}/guardian`, { cookie })

@@ -136,11 +136,12 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect(await asked(4n, [4n, 4n])).toEqual([200, undefined, null, 1])
     const log = spyOn(console, 'error').mockImplementation(() => {})
     // Refused: nothing is named either.
-    for (const [signed, nonces] of [[3n, [4n, 4n]], [5n, [4n, 4n]], [6n, [4n, 4n]], [4n, [4n, 5n]], [4n, [5n, 4n]]] as [bigint, [bigint, bigint]][]) expect([signed, nonces, await asked(signed, nonces)]).toEqual([signed, nonces, [503, 'CHAIN_UNREADABLE', null, 0]])
-    // Which nonce it was is for the log: one that repeats is an operator to look at.
-    const said = log.mock.calls.map(([line]) => String(line)).filter((l) => l.startsWith('backup-owner prepare for ')).map((l) => l.slice(l.indexOf('refused: ')))
+    for (const signed of [3n, 5n, 6n]) expect([signed, await asked(signed, [4n, 4n])]).toEqual([signed, [502, 'BUILD_MISMATCH', null, 0]])
+    for (const nonces of [[4n, 5n], [5n, 4n]] as [bigint, bigint][]) expect([nonces, await asked(4n, nonces)]).toEqual([nonces, [503, 'CHAIN_UNREADABLE', null, 0]])
+    // An operator that prepares another nonce is one to look at; one that nobody could check is not.
+    const said = log.mock.calls.map(([line]) => String(line)).filter((l) => l.includes('backup-owner prepare for ')).map((l) => l.replace(/for [0-9a-f-]{36} /, 'for it '))
     log.mockRestore()
-    expect(said).toEqual([...[3, 5, 6].map((n) => `refused: it was prepared at nonce ${n}, the Safe on 8453 is at 4`), ...[4, 4].map((n) => `refused: it was prepared at nonce ${n}, the Safe on 8453 could not be read`)])
+    expect(said).toEqual([...[3, 5, 6].map((n) => `[alert] backup-owner prepare for it refused: the operator prepared nonce ${n}, the Safe is at 4`), ...[4, 4].map(() => 'backup-owner prepare for it held: the nonce of the Safe on 8453 could not be read')])
   })
 
   test('otto/mamoru#670: one provider that is down stops an add only while there are two: with a third one nobody notices', async () => {
@@ -153,7 +154,7 @@ describe('backup owner relay, Worker side (#507)', () => {
       const res = await o.post('/prepare', await proofBody(await challenge(o)))
       return [res.status, ((await res.json()) as { error?: string }).error]
     }
-    for (const down of ['base-rpc.test', 'base-rpc2']) expect([down, await asked(false, down), await asked(true, down)]).toEqual([down, [503, 'Mamoru could not read your account just now. Nothing was signed. Try again in a minute.'], [200, undefined]])
+    for (const down of ['base-rpc.test', 'base-rpc2']) expect([down, await asked(false, down), await asked(true, down)]).toEqual([down, [503, 'Mamoru could not read your account just now. Nothing was changed. Try again in a minute.'], [200, undefined]])
     log.mockRestore()
   })
 

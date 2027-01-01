@@ -61,7 +61,7 @@ async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boole
   }
   const says = { holds: {}, there: 'none' as const, ...opts }
   const chainFetch = async (url: string, init: RequestInit) => {
-    const [node, network] = new URL(url).hostname.split('.') as [string, Network]
+    const [network, node] = new URL(url).hostname.split('.') as [Network, string]
     const which = network === 'home' ? 'holds' : 'there'
     const on = network === 'monad' ? {} : (node === 'two' ? opts.second?.[which] : undefined) ?? says[which]
     seen.push(`read ${network}`)
@@ -69,8 +69,8 @@ async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boole
     const { id, params } = JSON.parse(String(init.body)) as { id: number; params: [{ data: `0x${string}` }] }
     return Response.json({ jsonrpc: '2.0', id, result: modulesAnswer(params[0].data, on, { home: 8453, ethereum: 1, monad: 143 }[network], opts.nonces?.[network]?.[node === 'two' ? 1 : 0]) })
   }
-  const urls = (network: string) => ['one', 'two'].map((node) => `https://${node}.${network}.test/rpc`).join(',')
-  const h = harness(undefined, { chainFetch, env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET, BASE_RPC_URLS: urls('home'), MONAD_RPC_URLS: urls('monad'), ETHEREUM_RPC_URLS: urls('ethereum'), ETH_RPC_URL: 'https://two.ethereum.test/rpc' }, operatorFetch, remoteRegistry: () => withPinnedV3() })
+  const urls = (network: string) => ['one', 'two'].map((node) => `https://${network}.${node}.test/rpc`).join(',')
+  const h = harness(undefined, { chainFetch, env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET, BASE_RPC_URLS: urls('home'), MONAD_RPC_URLS: urls('monad'), ETHEREUM_RPC_URLS: urls('ethereum'), ETH_RPC_URL: 'https://ethereum.two.test/rpc' }, operatorFetch, remoteRegistry: () => withPinnedV3() })
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
   const { accountKey } = (await res.json()) as { accountKey: string }
@@ -372,7 +372,7 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
         return [r.status, ((await r.json()) as { code?: string }).code]
       }
       expect([path, await at(4n, [4n, 4n])]).toEqual([path, [200, undefined]])
-      for (const signed of [3n, 5n, 6n]) expect([path, signed, await at(signed, [4n, 4n])]).toEqual([path, signed, [503, 'CHAIN_UNREADABLE']])
+      for (const signed of [3n, 5n, 6n]) expect([path, signed, await at(signed, [4n, 4n])]).toEqual([path, signed, [502, 'BUILD_MISMATCH']])
       // Two that do not say the same: nobody knows, whichever of them it is.
       for (const nonces of [[4n, 5n], [5n, 4n]] as [bigint, bigint][]) expect([path, nonces, await at(4n, nonces)]).toEqual([path, nonces, [503, 'CHAIN_UNREADABLE']])
     }
