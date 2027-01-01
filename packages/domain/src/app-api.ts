@@ -572,6 +572,8 @@ export type TransferPlan = {
   // otto/mamoru#371: Mamoru's yield fee this withdrawal pays to the relayer (USDC base units), the amount the owner asked
   // for and the amount sent: equal, unless the Safe could not free both and the fee comes out of it. Absent: no fee.
   fee?: { feeUsdc: string; requestedUsdc: string; sentUsdc: string }
+  // otto/mamoru#326: the network fees Mamoru advanced that this withdrawal pays back, same amounts as `fee`. Absent: none.
+  gasPayback?: { usdc: string; requestedUsdc: string; sentUsdc: string }
   // otto/mamoru#618 (spec 020 HB-14): what this withdrawal sells of the token the account holds (`70 / 30`), base units.
   // Empty: it sells none. Absent: the account holds none.
   held?: { token: string; amount: string; minimumUsdc: string }[]
@@ -731,6 +733,8 @@ export type OpView = {
   amountUsdc?: string
   /** transfer (otto/mamoru#371): Mamoru's yield fee this withdrawal pays to the relayer, USDC base units, on top of amountUsdc. */
   feeUsdc?: string
+  /** transfer (otto/mamoru#326): network fees Mamoru had advanced, paid back to the relayer, USDC base units, on top of amountUsdc. */
+  gasPaybackUsdc?: string
   asset?: string
   to?: Hex0x
   /** deposit: the address that sent it. */

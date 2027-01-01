@@ -97,6 +97,8 @@ describe('the account and what stays hidden', () => {
     ])
     expect(r.map((x) => x.txHash)).toEqual([TX(7)])
     expect(r[0]!.usdc).toEqual({ amount: '100000000', sign: '-' })
+    // otto/mamoru#326: network fees paid back go beside the fee, never in the line.
+    expect(rows([{ ...w, gasPaybackUsdc: '700000' }]).map((x) => [x.text, x.detail])).toEqual([['Withdrew 100.00 USDC to 0x7a7a…7a7a', 'Mamoru fee 0.88 USDC · Network fees 0.70 USDC · took 100.00 USDC out of Morpho vault']])
     expect(rows([{ ...w, state: 'failed', code: 'OWNER_TX_FAILED' }]).map((x) => x.bucket)).toEqual(['account'])
   })
 

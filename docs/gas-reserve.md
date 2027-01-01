@@ -86,3 +86,22 @@ A self-funded Safe starts at the same target as a topped-up one (the swap's mini
 `gasReserveWei + TOP_UP_MARGIN_WEI`, any surplus stays in the Safe), so the alert threshold in `gas-reserve.ts`
 (`gasReserveWei` + two engine prefunds, 412.2e12 wei at Base's minimum fee) holds for both: a freshly started
 account is never low.
+
+## Refills, and who pays them (otto/mamoru#262, otto/mamoru#326)
+
+A running Safe under that threshold gets ETH from the relayer, up to the threshold plus the margin, before the engine
+stops acting for lack of gas (`refillReserve`). The limits are in `sponsorship.ts`: `RESERVE_REFILLS_PER_DAY` for each
+account and `REFILL_BUDGET_BPS` of the daily activation budget for all of them. The threshold follows the network fee, so
+a fee spike can ask for many refills at once.
+
+With the scoped flag `gas_payback`, off by default, a refill is an advance and not a gift:
+
+- **What is kept.** Each refill mined while the account is in scope, in `AccountState.gasAdvances`: the ETH sent plus the
+  gas of sending it, in USDC at the lower of the pool's spot and its TWAP. Refills from before are never charged.
+- **When it is paid.** In the owner's next withdrawal, in USDC, to the relayer, on its own line of the summary the owner
+  signs: "Pay back network fees: 0.70 USDC to Mamoru's relayer ..., for the ETH it sent to your Safe". The engine's
+  sessions cannot pay anyone but the account, so nothing is taken without that signature.
+- **When the Safe cannot free both,** it comes out of the amount, and the summary says so.
+- **It never stops a withdrawal.** One no larger than what is owed (with the yield fee) goes in full and pays no gas: it
+  stays owed. So does anything that cannot be read, or has no price.
+- **A Stop charges nothing**, and neither does a Safe on another chain.

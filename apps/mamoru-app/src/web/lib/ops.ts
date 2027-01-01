@@ -29,7 +29,9 @@ function withdrewLine(op: OpView, done: boolean): string {
   const to = op.to ? ` to ${shortHex(op.to)}` : ''
   // otto/mamoru#371: Mamoru's yield fee paid in the same withdrawal, on top of what was sent.
   const fee = op.feeUsdc && BigInt(op.feeUsdc) > 0n ? ` · Mamoru fee ${usd(op.feeUsdc)} USDC` : ''
-  return op.asset && op.asset !== 'USDC' ? `${verb} $${usd(op.amountUsdc)} as ${op.asset}${to}${fee}` : `${verb} ${usd(op.amountUsdc)} USDC${to}${fee}`
+  // otto/mamoru#326: network fees Mamoru had advanced, paid back in the same withdrawal.
+  const gas = op.gasPaybackUsdc && BigInt(op.gasPaybackUsdc) > 0n ? ` · Network fees ${usd(op.gasPaybackUsdc)} USDC` : ''
+  return op.asset && op.asset !== 'USDC' ? `${verb} $${usd(op.amountUsdc)} as ${op.asset}${to}${fee}${gas}` : `${verb} ${usd(op.amountUsdc)} USDC${to}${fee}${gas}`
 }
 
 /** One plain line per operation: what happened to the money. */
