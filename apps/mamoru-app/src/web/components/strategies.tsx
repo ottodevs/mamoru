@@ -143,10 +143,15 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     return () => clearTimeout(t)
   }, [leaving, scene])
 
-  // Each scene starts at its title: a screen reader reads it, and Enter approves nothing by accident.
+  // Each scene starts at its title: a screen reader reads it, and Enter approves nothing by accident. A review that is back from its close
+  // starts at why.
+  const before = useRef(scene)
   useEffect(() => {
     title.current?.closest('.sg-scene')?.scrollTo(0, 0)
-    title.current?.focus({ preventScroll: true })
+    const back = before.current === 'done' ? alert.current : null
+    before.current = scene
+    if (back) back.focus()
+    else title.current?.focus({ preventScroll: true })
   }, [scene])
 
   const leave = useCallback(() => {

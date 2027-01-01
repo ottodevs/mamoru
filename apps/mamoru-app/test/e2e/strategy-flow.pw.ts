@@ -375,6 +375,7 @@ for (const [s, query] of [['vault', 'slowno'], ['mix', 'slowno&lost=never']] as 
     await approved(page, query, s)
     await expect(stage(page)).toHaveAttribute('data-scene', 'review', { timeout: 10_000 })
     await expect(stage(page).getByRole('alert')).toContainText('USDC is on its way between your networks. Choose once it lands.')
+    await expect(stage(page).getByRole('alert')).toBeFocused()
     await hold(page)
     await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
     expect(await prompts(page)).toHaveLength(2)
