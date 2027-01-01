@@ -100,7 +100,7 @@ With the scoped flag `gas_payback`, off by default, a refill is an advance and n
   gas of sending it, in USDC at the pool's 30-minute TWAP. At most 0.0005 ETH of each, what a new Safe buys for itself:
   what a fee spike adds on top is Mamoru's cost. Refills from before are never charged.
 - **When it is paid.** In the owner's next withdrawal, in USDC, to the relayer, on its own line of the summary the owner
-  signs, with what was advanced, since when, what is already paid and what stays. The engine's sessions cannot pay anyone
+  signs, with what was advanced, since when, what is in earlier withdrawals and what stays. The engine's sessions cannot pay anyone
   but the account, so nothing is taken without that signature.
 - **How much at once.** At most a tenth of the amount asked for (`GAS_PAYBACK_MAX_BPS`). The rest stays owed.
 - **When the Safe cannot free both,** it comes out of the amount, and the summary says so.

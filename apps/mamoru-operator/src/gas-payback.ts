@@ -3,7 +3,6 @@
 // and paid back in the owner's next withdrawal, on its own line of the summary the owner signs (the engine cannot pay
 // anyone but the account). Only refills made while the account is in the `gas_payback` scope are kept, so nothing from
 // before is ever charged. When in doubt the owner is not charged, and a withdrawal never waits for this.
-import { takenNonces } from './hold-book.ts'
 import type { StoredOp } from './state.ts'
 
 /** One refill the relayer sent: the part of its cost that is charged (Operator.noteGasAdvance), and that in raw USDC then. */
@@ -26,17 +25,17 @@ const OUTCOME_UNKNOWN = new Set(['OWNER_TX_ERROR', 'OWNER_TX_UNTRACEABLE'])
  * What a withdrawal of `amount` pays back: every advance less what withdrawals already paid, at most GAS_PAYBACK_MAX_BPS
  * of the amount; null when that is under GAS_PAYBACK_MIN. A withdrawal counts as paid from the moment it is signed until
  * it is known not to have paid, so the same advance is never in two of them: a proven failure, or an unknown outcome
- * whose Safe nonce another operation is known to have taken. An advance that cannot be read is left out; a payment that
- * cannot be read stops the charge.
+ * (nobody saw it land) whose Safe nonce a confirmed operation used. An advance that cannot be read is left out; a payment
+ * that cannot be read stops the charge.
  */
 export function gasPayback(advances: readonly GasAdvance[] | undefined, ops: readonly StoredOp[], amount: bigint): GasPayback | null {
-  const kept = (advances ?? []).filter((a) => uint(a?.usdc))
+  const kept = (advances ?? []).filter((a) => uint(a?.usdc) && typeof a.at === 'string')
   const advanced = kept.reduce((n, a) => n + BigInt(a.usdc), 0n)
-  const paying = ops.filter((op) => op.kind === 'transfer' && op.gasPaybackUsdc !== undefined)
-  const taken = paying.some((op) => op.state === 'failed') ? takenNonces(ops) : new Set<string>()
+  const used = new Set(ops.flatMap((op) => (op.opId.startsWith('own-') && op.state === 'confirmed' && op.safeNonce !== undefined ? [op.safeNonce] : [])))
+  const unpaid = (op: StoredOp) => op.state === 'failed' && (!OUTCOME_UNKNOWN.has(op.code ?? '') || (op.safeNonce !== undefined && used.has(op.safeNonce)))
   let paid = 0n
-  for (const op of paying) {
-    if (op.state === 'failed' && !(OUTCOME_UNKNOWN.has(op.code ?? '') && !(op.safeNonce !== undefined && taken.has(op.safeNonce)))) continue
+  for (const op of ops) {
+    if (op.kind !== 'transfer' || op.gasPaybackUsdc === undefined || unpaid(op)) continue
     if (!uint(op.gasPaybackUsdc)) return null
     paid += BigInt(op.gasPaybackUsdc)
   }

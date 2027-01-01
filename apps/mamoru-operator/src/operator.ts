@@ -9663,7 +9663,7 @@ export class Operator {
         : []),
       ...(gas > 0n
         ? [
-            `Pay back network fees: ${fmtUsdc(gas)} USDC to Mamoru's relayer ${this.relayer.address}. It advanced ${fmtUsdc(back!.advanced)} USDC of gas to your Safe since ${back!.since.slice(0, 10)}, in ${back!.refills} ${back!.refills === 1 ? 'top-up' : 'top-ups'}${back!.paid > 0n ? `; ${fmtUsdc(back!.paid)} USDC is already paid` : ''}${back!.left > 0n ? `; ${fmtUsdc(back!.left)} USDC stays for your next withdrawal` : ''}`,
+            `Pay back network fees: ${fmtUsdc(gas)} USDC to Mamoru's relayer ${this.relayer.address}. It advanced ${fmtUsdc(back!.advanced)} USDC of gas to your Safe since ${back!.since.slice(0, 10)}, in ${back!.refills} ${back!.refills === 1 ? 'top-up' : 'top-ups'}${back!.paid > 0n ? `; ${fmtUsdc(back!.paid)} USDC is in earlier withdrawals` : ''}${back!.left > 0n ? `; ${fmtUsdc(back!.left)} USDC stays for your next withdrawal` : ''}`,
             ...(pay < amount ? [`${fee > 0n ? 'Both come' : 'It comes'} out of this withdrawal: your Safe cannot free ${fmtUsdc(amount + fee + gas)} USDC, so ${fmtUsdc(pay)} USDC is sent`] : []),
           ]
         : []),

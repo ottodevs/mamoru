@@ -25,13 +25,16 @@ describe('gasPayback', () => {
     for (const s of ['proposed', 'submitted', 'confirmed'] as const) expect(owed([advance('700000')], [paid(s, '700000')])).toBe(0n)
     expect(owed([advance('700000'), advance('300000', 2)], [paid('confirmed', '700000'), paid('confirmed')])).toBe(300_000n)
   })
-  test('a withdrawal nobody knows the outcome of counts as paid, until something else is known to have taken its nonce', () => {
+  test('a withdrawal nobody knows the outcome of counts as paid, until a confirmed operation used its nonce', () => {
     for (const code of ['OWNER_TX_ERROR', 'OWNER_TX_UNTRACEABLE']) {
       const unread = { ...paid('failed', '700000'), code, safeNonce: '4' } as StoredOp
       const other = (safeNonce: string) => ({ ...paid('confirmed'), opId: 'own-other', safeNonce, block: 9 }) as StoredOp
       expect(owed([advance('700000')], [unread])).toBe(0n)
       expect(owed([advance('700000')], [unread, other('5')])).toBe(0n)
       expect(owed([advance('700000')], [unread, other('4')])).toBe(700_000n)
+      // Found on chain later, or another that failed at that nonce: neither proves that it did not pay.
+      expect(owed([advance('700000')], [{ ...unread, block: 9, lateIncluded: true }])).toBe(0n)
+      expect(owed([advance('700000')], [unread, { ...other('4'), state: 'failed', code: 'OWNER_TX_FAILED', nonceSpent: true } as StoredOp])).toBe(0n)
       const { safeNonce: _, ...noNonce } = unread
       expect(owed([advance('700000')], [noNonce as StoredOp, other('4')])).toBe(0n)
     }
@@ -50,7 +53,7 @@ describe('gasPayback', () => {
     expect(gasPayback(a, [], GAS_PAYBACK_MIN * 10n - 1n)).toBeNull()
   })
   test('an advance that cannot be read is left out; a payment that cannot be read stops the charge', () => {
-    expect(owed([advance('x'), null as never, advance('700000', 2)], [])).toBe(700_000n)
+    expect(owed([advance('x'), null as never, { usdc: '700000' } as never, advance('700000', 2)], [])).toBe(700_000n)
     expect(owed([advance('700000')], [paid('confirmed', 'x')])).toBe(0n)
   })
 })
@@ -96,7 +99,7 @@ describe('a withdrawal pays back the gas advanced (#326)', () => {
     acc.gasAdvances!.push(advance('100000', 2))
     const next = (await quiet(() => w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '10000000' }))).out
     expect(backLine(next)[0]).toContain('Pay back network fees: 0.40 USDC')
-    expect(backLine(next)[0]).toEndWith('It advanced 0.80 USDC of gas to your Safe since 2027-01-02, in 2 top-ups; 0.40 USDC is already paid')
+    expect(backLine(next)[0]).toEndWith('It advanced 0.80 USDC of gas to your Safe since 2027-01-02, in 2 top-ups; 0.40 USDC is in earlier withdrawals')
   })
   test('the Safe cannot free both: it comes out of the amount, and the owner is told', async () => {
     const { plan, sent } = await withdraw(10_000_000n, '10000000', ['gas_payback'])
@@ -123,7 +126,7 @@ describe('a withdrawal pays back the gas advanced (#326)', () => {
     expect(backLine(await prepare())).toHaveLength(1)
   })
   test('books that cannot be read never stop a withdrawal', async () => {
-    for (const gasAdvances of [5, 'x', [{}], {}] as never[]) {
+    for (const gasAdvances of [5, 'x', [{}], {}, [{ usdc: '700000' }], [{ usdc: '700000', at: 5 }]] as never[]) {
       const { sent } = await withdraw(20_000_000n, '10000000', ['gas_payback'], '0', { gasAdvances })
       expect(sent).toEqual([to(10_000_000n)])
     }
