@@ -150,7 +150,7 @@ async function start({ account, file, password, newPasskey }: Parameters<Recover
 /** One Safe that was left behind. What this device saved stays: it is the same attempt that is asked about. */
 async function one({ account, ...o }: Parameters<RecoveryClient['one']>[0]): Promise<RecoveryStart> {
   try {
-    return await recoverOneSafe({ ...o, account, challenge: await challengeOf(account), preparing: () => void early.delete(account) })
+    return await recoverOneSafe({ ...o, account, challenge: () => challengeOf(account), preparing: () => void early.delete(account) })
   } catch (e) {
     // There is no new passkey to keep, and how it stands is on this same page.
     if ((e as { code?: unknown } | null)?.code === 'RECOVERY_UNKNOWN') throw new RecoveryRequestError('RECOVERY_ONE_UNKNOWN', 'The recovery may have started.')

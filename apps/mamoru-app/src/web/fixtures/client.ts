@@ -430,7 +430,7 @@ const noSend = () => Promise.reject(new ApiRequestError(503, { error: 'Fixture d
 // state (fixtures/recovery.ts lists the cases). With the four tabs of &visitor, open SIGN IN; `?signin=true` opens the card.
 const recoverParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recover') : null
 const recoverCase: RecoveryCase = (RECOVERY_CASES as readonly string[]).includes(recoverParam ?? '') ? (recoverParam as RecoveryCase) : 'flow'
-const recoveryScreens = recoveryScreensFixture(recoverCase, delay, param('nopasskey'))
+const recoveryScreens = recoveryScreensFixture(recoverCase, delay, param('nopasskey'), param('two'))
 const reportFail = userReport && param('reportfail')
 // ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from

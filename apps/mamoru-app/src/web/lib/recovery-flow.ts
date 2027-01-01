@@ -17,7 +17,7 @@ export type RecoveryTarget = {
   waitSeconds: number
   /** A signer cancelled it (`waiting`) or closed it (`open`) a moment ago, and that is not final yet. */
   confirming?: true
-  /** It waits, and Mamoru does not finish it: the account has had other owners since it was asked for, or a signer closed it. */
+  /** Only of one that waits, and Mamoru does not finish it: the account has had other owners since it was asked for, or a signer closed it. */
   held?: 'home-changed' | 'closed'
 }
 
@@ -46,7 +46,7 @@ export type RecoveryClient = {
   start: (o: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; leaveOut: (safes: LeftOutSafe[]) => Promise<boolean> }) => Promise<RecoveryStart>
   /**
    * One Safe left behind, alone: no new passkey, the home's owners. It answers with the whole recovery, under the same attempt.
-   * `owners`: asked with those owners, as the browser read them from Base, before the file is opened; false stops it.
+   * `owners`: asked with those owners, as the browser read them from Base, before anything is asked of Mamoru or the file is opened; false stops it.
    */
   one: (o: { account: Address; target: { chainId: number; safe: Address }; file: unknown; password: string; owners: (set: OwnerSet) => Promise<boolean> }) => Promise<RecoveryStart>
   progress: (account: Address, attempt: string) => Promise<RecoveryProgress | null>
@@ -98,6 +98,7 @@ export const recoveryCopy = {
   passkeyWhy: 'It opens your account when the wait is over.',
   passkeyBody: 'This device will ask you to save it.',
   create: 'Create new passkey',
+  createOther: 'Create another passkey',
   creating: 'Waiting for passkey',
   made: 'Your new passkey is saved. Use it once to start the recovery. Your file is opened in this browser, to sign the request.',
   start: 'Start the recovery',
@@ -116,8 +117,9 @@ export const recoveryCopy = {
   leaveStop: 'Stop here',
 
   ownersTitle: (network: string, one: boolean) => `${network} will have ${one ? 'this signer' : 'these signers'}`,
-  ownersWhy: (sign: number) => `The same as your account has on Base, read from Base itself.${sign > 1 ? ` ${sign} of them sign together.` : ''} After the wait, the ones it has now stop signing there.`,
-  ownersGo: 'Recover with them',
+  ownersWhy: (of: number, sign: number) => `The same as your account has on Base, read from Base itself.${of < 2 ? '' : sign > 1 ? ` ${sign} of them sign together.` : ' Any one of them signs alone.'} After the wait, only ${of < 2 ? 'this one signs' : 'these sign'} there.`,
+  yourPasskey: 'Your new passkey',
+  ownersGo: (network: string) => `Recover ${network}`,
 
   sending: 'Sending the request',
   sendingWhy: 'The wait starts when it is on every network. Stay on this page for the minute or two it takes.',
@@ -145,7 +147,8 @@ export const recoveryCopy = {
   confirmingText: 'The network is confirming it, which can take half an hour. Nothing else to do here.',
   openText: 'The signed request stays valid until a signer closes it. Closing it also cancels a recovery that another recovery method of the account started there.',
   held: 'On hold',
-  heldText: 'Your account changed its signers after this was asked, so Mamoru does not finish it. Cancel it, then recover this network again.',
+  heldText: (network: string) =>
+    `Your account changed its signers after this was asked, so Mamoru does not finish it. A signer that ${network} has now can cancel it. Until then anyone can finish it after its wait, and ${network} gets the signers that were asked then. Once it is cancelled or finished, you can recover ${network} again. If no signer is left there, contact support.`,
   taken: 'Other signers',
   takenWhy: 'The account has signers this recovery did not ask for.',
   support: 'Contact support',
@@ -160,8 +163,8 @@ export const recoveryCopy = {
   gone: 'Mamoru has no record of the recovery this device started. It may still arrive, so keep your new passkey.',
 }
 
-/** What went wrong, and which screen can fix it. `anew`: only with another passkey, so this one is let go. */
-export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string; anew?: true }
+/** What went wrong, and which screen can fix it. `anew`: only with another passkey, so this one is let go. `signsIn`: this one opens the account already. */
+export type RecoveryProblem = { at: 'account' | 'file' | 'password' | 'passkey'; text: string; anew?: true; signsIn?: true }
 
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && 'code' in e && typeof e.code === 'string' ? e.code : '')
 
@@ -181,7 +184,7 @@ export function recoveryProblem(e: unknown, made: boolean, out = mayArrive(e)): 
   if (code === 'RECOVERY_ON_ITS_WAY') return { at: 'passkey', text: recoveryCopy.onItsWay }
   const p = problemOf(code, made, (nothing, why) => (out ? why : nothing))
   const kept = made && ['file', 'password'].includes(p.at)
-  if (out) return { at: p.at, text: `${p.text} ${recoveryCopy.stillOut}` }
+  if (out) return { at: p.at, text: `${p.text} ${recoveryCopy.stillOut}`, ...(p.signsIn ? { signsIn: true } : {}) }
   return { ...p, text: `${p.text}${kept ? ` ${recoveryCopy.kept}` : ''}` }
 }
 
@@ -202,7 +205,7 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'RECOVERY_STALE') return { at: 'passkey', text: say('The account changed meanwhile, so nothing was sent. Try again.', 'The account changed meanwhile. Try again.') }
   if (code === 'RECOVERY_PENDING') return { at: 'passkey', text: `${say('A recovery of this account already waits, with another passkey.', 'A recovery of this account already waits, and it may be with another passkey.')} ${recoveryCopy.notYours}` }
   if (code === 'RECOVERY_NOT_OFFERED_MULTICHAIN') return { at: 'passkey', text: say('This account is on another network too, and Mamoru cannot recover all of it yet. Nothing was sent.', 'This account is on another network too, and Mamoru cannot recover all of it yet.') }
-  if (code === 'RECOVERY_ALREADY_OWNER') return { at: 'passkey', anew: true, text: say('This passkey already signs for your account, so nothing was sent. Create a new one.', 'This passkey already signs for your account.') }
+  if (code === 'RECOVERY_ALREADY_OWNER') return { at: 'passkey', signsIn: true, text: say('This passkey already signs for your account, so nothing was sent. Sign in with it. If you cannot, create another one.', 'This passkey already signs for your account. Sign in with it.') }
   if (code === 'RECOVERY_PASSKEY_REFUSED') return { at: 'passkey', anew: true, text: say('Mamoru cannot use this passkey for a recovery, so nothing was sent. Create a new one.', 'Mamoru cannot use this passkey for another request.') }
   if (code === 'RECOVERY_UNBOUND') return { at: 'passkey', text: 'This account was just recovered with a new passkey. Sign in with that one in a few minutes.' }
   if (code === 'RECOVERY_BUSY') return { at: 'passkey', text: say('The account is being updated, so nothing was sent. Try again in a few minutes.', 'The account is being updated. Try again in a few minutes.') }
@@ -211,7 +214,8 @@ function problemOf(code: string, made: boolean, say: (nothing: string, why: stri
   if (code === 'RECOVERY_ONE_UNKNOWN') return { at: 'passkey', text: 'The answer was lost, so the request may have arrived. If it did, this page shows it in a few minutes.' }
   if (code === 'RECOVERY_HOME_FIRST') return { at: 'passkey', text: 'Your account on Base is not recovered yet, so nothing was sent. Try again when it is.' }
   if (code === 'RECOVERY_NOT_BEHIND') return { at: 'passkey', text: 'This account has the new owners already, or a recovery of it runs. Nothing was sent.' }
-  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', text: 'Mamoru named other owners than your account has, so the request was not signed. Try again in a few minutes, and contact support if it happens again.' }
+  if (code === 'RECOVERY_OWNERS_DIFFER') return { at: 'passkey', text: 'Mamoru named other signers than your account has now, so the request was not signed. If they were changed just now, try again in half an hour. If it happens again, contact support.' }
+  if (code === 'RECOVERY_TOO_MANY_OWNERS') return { at: 'passkey', text: 'Your account has more than 10 signers on Base, and one network alone can be given 10 at most, so nothing was sent. Remove some of them on Base first.' }
   // Never the message of an error: it may carry what it was given, the password included.
   return { at: 'passkey', text: say('The recovery could not be started. Try again.', 'This try failed. Try again.') }
 }
@@ -236,7 +240,7 @@ export function accountOfKit(json: unknown): Address | 'recovery-file' | null {
 export function networkSays(t: RecoveryTarget, ended: boolean): { state?: string; text: string; risk: boolean } | null {
   if (t.confirming) return { state: t.state === 'open' ? recoveryCopy.closed : recoveryCopy.net.cancelled, text: recoveryCopy.confirmingText, risk: false }
   if ((ended && t.state === 'waiting') || t.held === 'closed') return { state: recoveryCopy.stillWaiting, text: recoveryCopy.stillWaitingText, risk: true }
-  if (t.held) return { state: recoveryCopy.held, text: recoveryCopy.heldText, risk: true }
+  if (t.held) return { state: recoveryCopy.held, text: recoveryCopy.heldText(t.network), risk: true }
   if (t.state === 'open') return { text: recoveryCopy.openText, risk: false }
   return t.state === 'left-behind' ? { text: recoveryCopy.behind(Math.round(t.waitSeconds / 86_400)), risk: true } : null
 }

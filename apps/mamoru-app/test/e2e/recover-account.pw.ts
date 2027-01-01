@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { FIXTURE_PASSKEY } from '../../src/web/fixtures/recovery.ts'
 
 // otto/mamoru#497: "Recover your account" in a browser, against the fixture dev server: no server, no chain and no passkey
 // (fixtures/recovery.ts). What each state of an attempt says is in recovery-flow.test.ts.
@@ -104,6 +105,10 @@ test('a network left behind is recovered alone: a wrong password stays, and Back
   // RC-37: whose it will be, before the file signs. No is no: nothing is sent, and what was typed is still there.
   await expect(page.getByTestId('recover-owners')).toContainText('Monad will have this signer')
   await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveCount(1)
+  // Nothing on this device made that passkey, so it is an address.
+  await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveText(/^0x\w{40}$/)
+  await expect(page.getByTestId('recover-owners')).toContainText('only this one signs there')
+  await expect(page.getByTestId('recover-owners-go')).toHaveText('Recover Monad')
   await expect(page.getByTestId('recover-back')).toHaveCount(0)
   await page.getByTestId('recover-owners-stop').click()
   await expect(page.getByTestId('recover-error')).toContainText('Nothing was sent.')
@@ -116,6 +121,19 @@ test('a network left behind is recovered alone: a wrong password stays, and Back
   await expect(sheet(page)).toContainText('The other networks are finishing.')
 })
 
+test('of the signers that one network will have, the passkey that this device made is told by its name', async ({ page }) => {
+  await page.goto('/?fresh&signin=true&recover=split&two')
+  await page.evaluate(([account, passkey]) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture', passkey })), [ACCOUNT, FIXTURE_PASSKEY] as const)
+  await page.reload()
+  await page.getByRole('button', { name: 'See your recovery' }).click()
+  await page.getByTestId('recover-one').click()
+  await page.getByTestId('recover-file').setInputFiles(FILE)
+  await page.getByTestId('recover-password').fill('the right one')
+  await page.getByTestId('recover-use-file').click()
+  await expect(page.getByTestId('recover-owners')).toContainText('2 of them sign together.')
+  await expect(page.getByTestId('recover-owners').getByRole('listitem')).toHaveText([/^Your new passkey0x\w{40}$/, /^0x\w{40}$/])
+})
+
 test('one that Mamoru does not finish, since the account has other signers now, says so and what to do', async ({ page }) => {
   await page.goto('/?fresh&signin=true&recover=held')
   await page.evaluate((account) => localStorage.setItem('mamoru.recovery', JSON.stringify({ account, attempt: 'fixture' })), ACCOUNT)
@@ -123,8 +141,12 @@ test('one that Mamoru does not finish, since the account has other signers now, 
   await page.getByRole('button', { name: 'See your recovery' }).click()
   const monad = page.getByTestId('recover-net-143')
   await expect(monad).toContainText('On hold')
-  await expect(monad).toContainText('Cancel it, then recover this network again.')
-  await expect(monad).not.toContainText('Until')
+  await expect(monad).toContainText('A signer that Monad has now can cancel it.')
+  await expect(monad).toContainText('If no signer is left there, contact support.')
+  await expect(sheet(page)).toContainText('The rest still needs you.')
+  await expect(sheet(page).getByRole('link', { name: 'Contact support' })).toBeVisible()
+  // No date: nothing comes by itself.
+  await expect(monad).not.toContainText('Ready')
   await expect(page.getByTestId('recover-net-1')).not.toContainText('On hold')
 })
 
@@ -167,6 +189,31 @@ test('a network that stays behind is asked about; no sends nothing', async ({ pa
   await page.getByTestId('recover-start').click()
   await page.getByTestId('recover-leave-go').click()
   await expect(sheet(page)).toHaveAttribute('data-state', 'waiting', { timeout: 15_000 })
+})
+
+test('a passkey that signs already is kept: sign in with it, or make another one', async ({ page }) => {
+  await open(page)
+  await toPasskey(page, 'signer')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-error')).toContainText('already signs for your account')
+  await expect(sheet(page)).toContainText('Your new passkey is kept.')
+  await page.getByTestId('recover-create-other').click()
+  // Made, so the way on is to start with that one.
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-error')).toContainText('already signs for your account')
+  await page.getByTestId('recover-signin').click()
+  await expect(sheet(page)).toHaveCount(0)
+})
+
+test('a passkey that cannot be used is let go, and the way on is a new one', async ({ page }) => {
+  await open(page)
+  await toPasskey(page, 'refused')
+  await page.getByTestId('recover-create').click()
+  await page.getByTestId('recover-start').click()
+  await expect(page.getByTestId('recover-error')).toContainText('Create a new one.')
+  await expect(page.getByTestId('recover-create')).toBeVisible()
+  await expect(page.getByTestId('recover-signin')).toHaveCount(0)
 })
 
 test('another account starts clean, and the first one finds its passkey again', async ({ page }) => {

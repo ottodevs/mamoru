@@ -1,6 +1,7 @@
 import type { Context } from 'hono'
 import { getAddress, isAddressEqual } from 'viem'
 import { longestWaitSeconds } from '@mamoru/account/guardian'
+import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { recoveryTargetsOf, type RecoveryTarget, type RecoveryTargets } from '@mamoru/account/guardian/recovery-every'
 import { registryFor } from '@mamoru/registry'
 import type { Address } from '@mamoru/domain'
@@ -10,7 +11,7 @@ import { missingSchema } from '../ops-flags.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { fundingRpcUrls } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
-import { ownerRpcUrls, readGuardiansTwice, readOwnersTwice, readRequestableTwice } from '../accounts/safe-owners.ts'
+import { ownerRpcUrls, readGuardiansTwice, readOwnersTwice, readRequestableTwice, readWaysInTwice } from '../accounts/safe-owners.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
 import type { AssertionBody, SigningKey } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
@@ -212,6 +213,12 @@ export async function targetsKept(db: Db, nonce: string, account: Address): Prom
 export async function homeOwners(c: Context<AppEnv>, row: Pick<AccountRow, 'chain_id' | 'address'>): Promise<readonly Address[] | null> {
   const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
   return read.kind === 'safe' ? read.owners : null
+}
+
+/** The same with how many of them sign, of the same block. */
+export async function homeOwnerSet(c: Context<AppEnv>, row: Pick<AccountRow, 'chain_id' | 'address'>): Promise<OwnerSet | null> {
+  const read = await readWaysInTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, getAddress(row.address) as Address)
+  return read.kind === 'safe' ? { owners: read.owners, threshold: Number(read.threshold) } : null
 }
 
 /** Whether `owner` is one of them; null while that is not known. */

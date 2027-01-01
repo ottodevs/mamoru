@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { getAddress, recoverAddress, recoverMessageAddress, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { aloneRecoveryMessage, aloneRequestHash, type AloneRecovery, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
+import { aloneRecoveryMessage, aloneRequestHash, MOST_OWNERS, type AloneRecovery, type OwnerSet } from '@mamoru/account/guardian/recovery-alone'
+import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
 import { fileProofMessage } from '@mamoru/account/guardian/recovery-every'
 import { recoverOneSafe, RecoveryRequestError, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
 import { homeOwners } from '../../src/web/lib/home-owners.ts'
 import { recoveryClient } from '../../src/web/lib/recovery-client.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 import { recoveryProblem, savedAttempt, saveAttempt } from '../../src/web/lib/recovery-flow.ts'
+import { knownOwners } from '../../src/web/lib/recovery-owners.ts'
 
 // otto/mamoru#613 (spec 018 RC-37): the browser side of one Safe recovered alone. What is signed is for the owners that the browser read
 // from Base itself (RCS-59): with any other, nothing is.
@@ -56,7 +58,13 @@ describe('one Safe recovered alone, browser (#613)', () => {
         ...over,
       })
     expect(await go()).toEqual({ attempt: 'f'.repeat(43), progress } as never)
-    expect(steps).toEqual(['challenge', 'read true', 'owners?', 'used', 'alone', 'alone/start'])
+    // The time of the challenge does not run while somebody reads the owners.
+    const order = ['read true', 'owners?', 'challenge', 'used', 'alone', 'alone/start']
+    expect(steps).toEqual(order)
+    // Nor of one that the page brings.
+    steps.length = asked.length = 0
+    await go({ challenge: async () => (steps.push('challenge'), c) })
+    expect(steps).toEqual(order)
     expect(asked).toEqual([{ owners: [NEW, K2], threshold: 1 }])
     const text = { domain: c.domain, account: SAFE, guardian: f.address, nonce: c.nonce, issuedAt: c.issuedAt }
     const signer = (p: unknown) => recoverMessageAddress(p as { message: string; signature: Hex })
@@ -81,9 +89,11 @@ describe('one Safe recovered alone, browser (#613)', () => {
       home = other
       expect(await again()).toEqual(['RECOVERY_OWNERS_DIFFER', 'alone'])
     }
-    // Base is not read: the file is not opened.
-    home = new Error('down')
-    expect(await again()).toEqual(['CHAIN_UNREADABLE', 'read true'])
+    // Base is not read, or there are too many of them: the file is not opened, and Mamoru is asked nothing.
+    for (const [e, want] of [[new Error('down'), 'CHAIN_UNREADABLE'], [Object.assign(new Error('11 owners'), { code: 'RECOVERY_TOO_MANY_OWNERS' }), 'RECOVERY_TOO_MANY_OWNERS']] as const) {
+      home = e
+      expect([await again(), steps.length]).toEqual([[want, 'read true'], 1])
+    }
     home = { owners: [NEW, K2], threshold: 1 }
     // No is no, and the file was not opened for it: with a password that does not open it, it is the same.
     yes = false
@@ -105,7 +115,7 @@ describe('one Safe recovered alone, browser (#613)', () => {
     // Another site, a Safe that is not one of these, the wrong password.
     expect(await again({ host: 'beta.mamoru.lol' })).toEqual(['BUILD_MISMATCH', 'challenge'])
     expect(await again({ target: { chainId: 8453, safe: SAFE } })).toEqual(['BUILD_MISMATCH', undefined])
-    expect(await again({ password: 'not that one, no' })).toEqual(['wrong-password', 'owners?'])
+    expect(await again({ password: 'not that one, no' })).toEqual(['wrong-password', 'challenge'])
   })
 
   test('the home is read from two nodes that say the same, each in one block that is final; what is not the owners of a Safe is no answer', async () => {
@@ -124,6 +134,12 @@ describe('one Safe recovered alone, browser (#613)', () => {
     const good = client([NEW, K2], 1n)
     for (const [bad, why] of [[client([NEW], 1n), 'the same owners'], [client([NEW, K2], 2n), 'the same owners'], [client([NEW, at('ee')], 1n), 'the same owners'], [down, 'down']] as const) for (const pair of [[good, bad], [bad, good]] as const) await expect(two(...pair)).rejects.toThrow(why)
     await expect(homeOwners(SAFE, [good])).rejects.toThrow('the same owners')
+    // More than one Safe alone is given: said as that when both say it, however they say it.
+    const of = (n: number) => client(Array.from({ length: n }, (_, i) => at((i + 16).toString(16))), 1n)
+    expect(await two(of(10)).then((s) => s.owners.length, String)).toBe(10)
+    expect([await code(two(of(11))), await code(two(of(11), of(12))), await code(two(of(11), of(10))), await code(two(of(10), of(11))), await code(homeOwners(SAFE, [of(11)]))]).toEqual(['RECOVERY_TOO_MANY_OWNERS', 'RECOVERY_TOO_MANY_OWNERS', undefined, undefined, undefined])
+    const { text } = recoveryProblem({ code: 'RECOVERY_TOO_MANY_OWNERS' }, false)
+    expect(text.match(/\d+/g)).toEqual([`${MOST_OWNERS}`, `${MOST_OWNERS}`])
   })
 })
 
@@ -173,5 +189,24 @@ describe('the client of the screens', () => {
     last = () => Response.json({ error: 'no', code: 'RECOVERY_HOME_FIRST' }, { status: 409 })
     const refused = await one().catch((e: unknown) => e)
     expect([(refused as { code: string }).code, recoveryProblem(refused, false).text]).toEqual(['RECOVERY_HOME_FIRST', 'Your account on Base is not recovered yet, so nothing was sent. Try again when it is.'])
+  })
+})
+
+describe('the signers that one Safe recovered alone will have, as the page shows them (#613)', () => {
+  const x = '0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296'
+  const y = '0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5'
+  const mine = recoveryPasskeyOwner(BigInt(x), BigInt(y)).address
+  const passkey = { credentialId: 'id', x, y } as const
+
+  test('the passkey that this device made is known by the address that its key gives, however that is written', () => {
+    expect(knownOwners([K2, mine], passkey)).toEqual([{ address: K2, mine: false }, { address: mine, mine: true }])
+    expect(knownOwners([mine.toLowerCase() as Address], passkey)[0]!.mine).toBe(true)
+  })
+
+  test('with no passkey here, another one, or what is not one, each stays an address', () => {
+    const none = [{ address: K2, mine: false }, { address: mine, mine: false }]
+    // The same x with the other y of the curve is another passkey.
+    const other = { ...passkey, y: `0x${((1n << 256n) - (1n << 224n) + (1n << 192n) + (1n << 96n) - 1n - BigInt(y)).toString(16).padStart(64, '0')}` as Hex }
+    for (const p of [null, other, { ...passkey, y: `0x${'22'.repeat(32)}` as Hex }, { ...passkey, x: 'no' as Hex }]) expect(knownOwners([K2, mine], p)).toEqual(none)
   })
 })

@@ -10,6 +10,7 @@ import type { OwnerSet } from '@mamoru/account/guardian/recovery-alone'
 import { shortAddress } from '../lib/passkey.ts'
 import type { NewPasskey } from '../lib/guardian-recovery.ts'
 import { accountOf, accountOfKit, dayOf, endOf, forgetAttempt, isEnd, isRecoveryFile, keepEnd, keepPasskey, keptPasskey, type LeftOutSafe, listOf, mayArrive, networkSays, type RecoveryClient, recoveryCopy as copy, type RecoveryProblem, recoveryProblem, type RecoveryProgress, type RecoveryTarget, saveAttempt, savedAttempt, strokeOf } from '../lib/recovery-flow.ts'
+import { knownOwners } from '../lib/recovery-owners.ts'
 import { InkHead, type InkStep } from './ink-sheet.tsx'
 import { Modal } from './ui.tsx'
 import '../recover.css'
@@ -397,7 +398,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
                 : progress.state === 'home_ready'
                   ? [copy.someReady(n!.done, n!.of), copy.readyWhy]
                   : progress.state === 'split'
-                    ? [copy.someReady(n!.done, n!.of), progress.targets.some((t) => t.state === 'left-behind') ? copy.splitWhy : copy.readyWhy]
+                    ? [copy.someReady(n!.done, n!.of), progress.targets.some((t) => t.state === 'left-behind' || t.held) ? copy.splitWhy : copy.readyWhy]
                     : progress.state === 'bound'
                       ? [copy.recovered, progress.leftOut.length ? copy.recoveredSomeWhy(progress.leftOut.map((s) => s.network)) : copy.recoveredWhy]
                       : progress.state === 'taken'
@@ -486,18 +487,19 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
     ) : leave && 'set' in leave ? (
       <div data-testid="recover-owners">
         <h3 tabIndex={-1}>{copy.ownersTitle(leave.network, leave.set.owners.length === 1)}</h3>
-        <p className="ink-sub">{copy.ownersWhy(leave.set.threshold)}</p>
+        <p className="ink-sub">{copy.ownersWhy(leave.set.owners.length, leave.set.threshold)}</p>
         <ul className="rc-nets" aria-label="Signers">
-          {leave.set.owners.map((o) => (
-            <li key={o} title={o}>
-              <b>{shortAddress(o)}</b>
+          {knownOwners(leave.set.owners, kept).map((o) => (
+            <li key={o.address}>
+              {o.mine ? <b>{copy.yourPasskey}</b> : null}
+              <code>{o.address}</code>
             </li>
           ))}
         </ul>
         <div className="ink-flow">
           <div className="ink-acts">
             <button type="button" className="ink-act" onClick={() => leave.answer(true)} data-testid="recover-owners-go">
-              {copy.ownersGo}
+              {copy.ownersGo(leave.network)}
             </button>
             <button type="button" className="ink-alt" onClick={() => leave.answer(false)} data-testid="recover-owners-stop">
               {copy.leaveStop}
@@ -580,12 +582,26 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
         </div>
       ) : (
         <div className="rc-form">
-          <p className="ink-sub">{made ? copy.made : copy.passkeyBody}</p>
+          <p className="ink-sub">{problem?.signsIn ? copy.kept : made ? copy.made : copy.passkeyBody}</p>
           <Alarm>{problem?.text}</Alarm>
           <div className="ink-acts">
-            <button type="button" className="ink-act" disabled={busy !== null} aria-busy={busy !== null || undefined} onClick={() => void (made ? start() : create())} data-testid={made ? 'recover-start' : 'recover-create'}>
-              {busy ? copy[busy] : problem && !problem.anew ? copy.tryAgain : made ? copy.start : copy.create}
-            </button>
+            {problem?.signsIn && !busy ? (
+              <>
+                <button type="button" className="ink-act" onClick={onSignIn} data-testid="recover-signin">
+                  {copy.signIn}
+                </button>
+                {/* A request with this one can still arrive: it is the one to keep. */}
+                {out ? null : (
+                  <button type="button" className="ink-alt" onClick={() => void create()} data-testid="recover-create-other">
+                    {copy.createOther}
+                  </button>
+                )}
+              </>
+            ) : (
+              <button type="button" className="ink-act" disabled={busy !== null} aria-busy={busy !== null || undefined} onClick={() => void (made ? start() : create())} data-testid={made ? 'recover-start' : 'recover-create'}>
+                {busy ? copy[busy] : problem && !problem.anew ? copy.tryAgain : made ? copy.start : copy.create}
+              </button>
+            )}
           </div>
         </div>
       )
@@ -607,7 +623,7 @@ export function RecoverAccount({ client, offered, onClose, onSignIn, onSaved }: 
         {progress.state === 'waiting' && progress.readyAt ? <p className="rc-rest">{copy.waitNote}</p> : null}
         {unread ? <p className="ink-note">{copy[unread]}</p> : null}
         {canSignIn ? <div className="ink-flow">{signInButton}</div> : null}
-        {progress.state === 'taken' ? (
+        {progress.state === 'taken' || progress.targets.some((t) => t.held === 'home-changed') ? (
           <div className="ink-flow">
             <a className="ink-lk" href="/help">
               {copy.support}

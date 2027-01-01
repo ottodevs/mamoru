@@ -34,14 +34,25 @@ describe('what went wrong', () => {
     for (const c of ['PASSKEY_CANCELLED', 'RECOVERY_LEFT_OUT', 'RECOVERY_RATE_LIMITED', 'RECOVERY_UNAVAILABLE', 'RECOVERY_EXPIRED']) expect(recoveryProblem(coded(c), false).at).toBe('passkey')
   })
   test('a passkey that cannot be used is let go, and the way on is another one', () => {
-    for (const c of ['RECOVERY_ALREADY_OWNER', 'RECOVERY_PASSKEY_REFUSED']) {
-      expect(recoveryProblem(coded(c), false)).toMatchObject({ at: 'passkey', anew: true })
-      expect(recoveryProblem(coded(c), false).text).toEndWith('nothing was sent. Create a new one.')
-      // With an earlier request that can still arrive, which that passkey may open the account with: it stays.
-      expect(recoveryProblem(coded(c), true, true).anew).toBeUndefined()
-      expect(recoveryProblem(coded(c), true, true).text).toEndWith(recoveryCopy.stillOut)
-    }
+    const c = 'RECOVERY_PASSKEY_REFUSED'
+    expect(recoveryProblem(coded(c), false)).toMatchObject({ at: 'passkey', anew: true })
+    expect(recoveryProblem(coded(c), false).text).toEndWith('nothing was sent. Create a new one.')
+    // With an earlier request that can still arrive, which that passkey may open the account with: it stays.
+    expect(recoveryProblem(coded(c), true, true).anew).toBeUndefined()
+    expect(recoveryProblem(coded(c), true, true).text).toEndWith(recoveryCopy.stillOut)
     for (const c of ['PASSKEY_CANCELLED', 'RECOVERY_STALE', 'RECOVERY_UNKNOWN', 'RECOVERY_BUSY']) expect(recoveryProblem(coded(c), true).anew).toBeUndefined()
+  })
+  test('a passkey that signs already is kept, and the way on is to sign in with it', () => {
+    const [now, out] = [false, true].map((o) => recoveryProblem(coded('RECOVERY_ALREADY_OWNER'), true, o))
+    expect([now!.signsIn, now!.anew, out!.signsIn, out!.anew]).toEqual([true, undefined, true, undefined])
+    expect(now!.text).toBe('This passkey already signs for your account, so nothing was sent. Sign in with it. If you cannot, create another one.')
+    // The one from before can be what made it a signer: no other one is spoken of.
+    expect(out!.text).toBe(`This passkey already signs for your account. Sign in with it. ${recoveryCopy.stillOut}`)
+    for (const c of ['RECOVERY_PASSKEY_REFUSED', 'RECOVERY_PENDING', 'RECOVERY_UNBOUND']) expect(recoveryProblem(coded(c), true).signsIn).toBeUndefined()
+  })
+  test('the signers that Mamoru names are others: nothing was signed, and when to try again after a change', () => {
+    const { at, text } = recoveryProblem(coded('RECOVERY_OWNERS_DIFFER'), false)
+    expect([at, text]).toEqual(['passkey', 'Mamoru named other signers than your account has now, so the request was not signed. If they were changed just now, try again in half an hour. If it happens again, contact support.'])
   })
   test('with a passkey made, it says that one is kept, never that none was made', () => {
     expect(recoveryProblem(coded('wrong-password'), true).text).toEndWith(recoveryCopy.kept)
@@ -191,12 +202,21 @@ describe('the wait', () => {
     for (const state of ['done', 'cancelled', 'taken', 'sending'] as const) expect(says(state, true)).toBeNull()
     // One that Mamoru does not finish: until it is cancelled, or the attempt is over.
     const held = { ...t!, held: 'home-changed' } as const
-    expect([networkSays(held, false), networkSays({ ...held, confirming: true }, false)?.state, networkSays(held, true)?.state]).toEqual([{ state: 'On hold', text: recoveryCopy.heldText, risk: true }, 'Cancelled', 'Still waiting'])
+    expect([networkSays(held, false), networkSays({ ...held, confirming: true }, false)?.state, networkSays(held, true)?.state]).toEqual([{ state: 'On hold', text: recoveryCopy.heldText(t!.network), risk: true }, 'Cancelled', 'Still waiting'])
     // One that a signer closed, of a recovery that goes on: the same as of one that is over.
     const closed = { ...t!, held: 'closed' } as const
     expect([networkSays(closed, false), networkSays({ ...closed, confirming: true }, false)?.state]).toEqual([{ state: 'Still waiting', text: recoveryCopy.stillWaitingText, risk: true }, 'Cancelled'])
     // What it says is for who cancelled, and it is not over yet: the page goes on asking.
     expect(isEnd({ ...progressFixture('ended', NOW), targets: [{ ...t!, confirming: true }] })).toBe(false)
+  })
+  test('the signers that one network will have: who signs, and that no other one does after the wait', () => {
+    const said = (of: number, sign: number) => recoveryCopy.ownersWhy(of, sign).replace('The same as your account has on Base, read from Base itself. ', '')
+    expect([said(1, 1), said(2, 1), said(2, 2), said(3, 2)]).toEqual([
+      'After the wait, only this one signs there.',
+      'Any one of them signs alone. After the wait, only these sign there.',
+      '2 of them sign together. After the wait, only these sign there.',
+      '2 of them sign together. After the wait, only these sign there.',
+    ])
   })
   test('the networks in a sentence', () => {
     expect(listOf(['Monad'])).toBe('Monad')

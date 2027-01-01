@@ -187,13 +187,14 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     }
     // One provider alone, or two that do not say the same.
     w.chain.there[1] = holds()
-    for (const other of [null, holds({ nonce: 1n }), 'none'] as const) {
+    for (const other of [null, holds({ nonce: 1n }), holds({ threshold: 2n }), 'none'] as const) {
       w.chain.otherThere[1] = other
       expect(await ask(alone)).toEqual([503, 'CHAIN_UNREADABLE', false, 0])
     }
-    // Another Safe holds the same file: it is of the account only when its row says so.
+    // Another Safe holds the same file: it is of the account only when its row says so, and until then the operator is not asked of it.
     w.chain.there[143] = onMonad()
-    expect(await ask(monad)).toEqual([502, 'BUILD_MISMATCH', false, 1])
+    const before = w.seen.length
+    expect([...(await ask(monad)), w.seen.length - before]).toEqual([502, 'BUILD_MISMATCH', false, 1, 0])
     monadRow(w, MONAD)
     expect(await ask(monad)).toEqual([200, undefined, true, 0])
     w.chain.there[143] = onMonad({ nonce: 3n })
@@ -204,6 +205,28 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
       monadRow(w, safe, policy)
       expect(await ask(monad)).toEqual([502, 'BUILD_MISMATCH', false, 1])
     }
+  })
+
+  test('the owners that the operator names are those of the home now, and as many to sign, by two providers; until then nothing is kept to sign', async () => {
+    const { w, alone } = await split()
+    const ask = async (a: AloneRecovery = alone) => {
+      w.answers.alone = () => ({ status: 200, body: a })
+      const c = await challenge(w)
+      const r = [...(await answer(await w.post('/alone', await shown(c)))), rowOf(w, c.nonce).targets_json !== null]
+      gone(w, c.nonce)
+      return r
+    }
+    // In any order.
+    expect(await ask({ ...alone, owners: [K2, owner] })).toEqual([200, undefined, true])
+    for (const other of [{ owners: [owner] }, { owners: [owner, NOBODY] }, { threshold: 2 }]) expect(await ask({ ...alone, ...other })).toEqual([503, 'RECOVERY_OWNERS_DIFFER', false])
+    // The home changed since the final block that the operator read, and then that one has it too.
+    w.chain.needs = 2
+    expect(await ask()).toEqual([503, 'RECOVERY_OWNERS_DIFFER', false])
+    expect(await ask({ ...alone, threshold: 2 })).toEqual([200, undefined, true])
+    // The two of them differ on how many sign, and on nothing else.
+    w.chain.otherNeeds = 1
+    const asked = w.seen.length
+    expect([...(await ask({ ...alone, threshold: 2 })), w.seen.length - asked]).toEqual([503, 'CHAIN_UNREADABLE', false, 0])
   })
 
   test('the passkeys that go with it are the owners of the home by two providers; while they do not say it, nothing is asked', async () => {
@@ -337,6 +360,9 @@ describe('one Safe that was left behind, recovered alone (#613)', () => {
     expect((await w.post('/targets', await shown(all))).status).toBe(200)
     expect(await answer(await w.post('/alone/start', await asked(all, alone)))).toEqual([404, 'RECOVERY_CHALLENGE_NOT_FOUND'])
     expect(w.seen.map((s) => s.path.split('/').at(-1))).toEqual(['alone', 'targets'])
+    // Neither is used up by it: each is still good for its own.
+    expect([one, all].map((c) => rowOf(w, c.nonce).used_at)).toEqual([null, null])
+    expect((await w.post('/alone/start', await asked(one, alone))).status).toBe(200)
   })
 
   test('the file is out of the home since it was shown, or the home is not read: nothing is asked for', async () => {

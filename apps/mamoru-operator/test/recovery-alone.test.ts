@@ -630,6 +630,31 @@ describe('one Safe recovered alone, operator (RC-37)', () => {
     expect([recOf(w, 'eth').state, await code(asked(w, 'eth'))]).toEqual(['done', '409 RECOVERY_NOT_BEHIND'])
   })
 
+  // The only way on for who has no signer left there: nobody can cancel it, and the file alone does not take its place.
+  for (const at of ['eth', 'monad'] as const)
+    test(`one on hold at ${at}, finished by somebody after its wait: the file recovers that Safe again, with the next nonce and the signers of now`, async () => {
+      const { w } = await split(at)
+      await started(w, at)
+      await pass(w)
+      w.base.n.bare = w[at].n.bare = [WALLET]
+      await homeHas(w, { owners: [K3, WALLET] })
+      after(LOST_AGAIN_MS)
+      await pass(w)
+      await pass(w)
+      expect([recOf(w, at).held, await code(asked(w, at))]).toEqual(['home-changed', '409 RECOVERY_PENDING'])
+      later(w, WEEK + 60)
+      // Mamoru does not finish it, however long it waits.
+      const left = w[at].n.txs.length
+      for (let i = 0; i < 3; i++) (after(READY_AGAIN_MS), await pass(w))
+      expect([w[at].n.txs.length - left, w[at].n.request !== null]).toEqual([0, true])
+      w[at].mine({ owners: w[at].n.request!.newOwners, request: null })
+      expect(w[at].n.owners).toEqual(TWO.owners)
+      await goesFinal(w)
+      await goesFinal(w)
+      const { body } = await started(w, at)
+      expect([(body as { target: { recoveryNonce: string } }).target.recoveryNonce, w[at].n.request?.newOwners]).toEqual(['2', [K3, WALLET]])
+    })
+
   test('its operator says that it is done and no final block does yet, and the home changed again: the file can ask once more when it is final', async () => {
     const { w } = await split('monad')
     await started(w, 'monad')

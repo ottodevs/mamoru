@@ -96,6 +96,14 @@ describe('which Safes a recovery is about (RC-22)', () => {
       seen.add(`${what.includes('own') || what === 'another module'} ${[...said.targets, ...said.leftOut].some((x) => x.chainId === 143)}`)
     }
     expect([...seen].sort()).toEqual(['false false', 'true true'])
+    // The Worker takes no Safe where the file alone is not enough. Nothing is listed then, of the other ones neither.
+    for (const net of ['base', 'eth', 'monad'] as const) {
+      for (const two of [{ threshold: 2n }, { guardians: [FILE, other.address] }, { guardians: [FILE, other.address], threshold: 2n }]) {
+        const w = world()
+        Object.assign(w[net].n, two)
+        expect([net, await code(list(w))]).toEqual([net, '409 RECOVERY_TARGET_REFUSED'])
+      }
+    }
   })
 
   test('nothing is listed while one is not read, whichever it is', async () => {

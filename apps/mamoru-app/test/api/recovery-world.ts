@@ -1,6 +1,6 @@
 import { expect } from 'bun:test'
 import { privateKeyToAccount } from 'viem/accounts'
-import { encodeFunctionResult, getAddress, type Hex } from 'viem'
+import { encodeFunctionResult, getAddress, toFunctionSelector, type Hex } from 'viem'
 import type { Address, SignInChallenge } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash } from '@mamoru/account/guardian'
 import { RECOVERY_STATE_PATH, recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
@@ -49,7 +49,7 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
   // `otherOwners`: what the second provider says of them, when it is another thing. `modules`: what the recovery modules hold for it, as each provider says (`other`: the second one, when it says another thing). Null: down.
   const seven = RECOVERY_MODULE.toLowerCase()
-  const chain: { owners: Address[] | null; otherOwners?: Address[] | null; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number; code: (url: string, module: Address) => Hex | null; codes: string[]; /** The same on the account's other networks, by chain. Null: down. */ there: Partial<Record<number, OnModules | 'none' | null>>; /** What the second provider of one says, when it is another thing. */ otherThere: Partial<Record<number, OnModules | 'none' | null>> } = { there: {}, otherThere: {}, owners: null, modules: { [seven]: { guardians: [file.address] } }, reads: 0, code: (_, module) => recoveryModuleCode(module) ?? null, codes: [] }
+  const chain: { owners: Address[] | null; otherOwners?: Address[] | null; /** How many of them sign. */ needs: number; otherNeeds?: number; modules: OnModules | 'none' | null; other?: OnModules | 'none' | null; reads: number; code: (url: string, module: Address) => Hex | null; codes: string[]; /** The same on the account's other networks, by chain. Null: down. */ there: Partial<Record<number, OnModules | 'none' | null>>; /** What the second provider of one says, when it is another thing. */ otherThere: Partial<Record<number, OnModules | 'none' | null>> } = { there: {}, otherThere: {}, owners: null, needs: 1, modules: { [seven]: { guardians: [file.address] } }, reads: 0, code: (_, module) => recoveryModuleCode(module) ?? null, codes: [] }
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: Hex }] }
     if (req.method === 'eth_getCode') {
@@ -71,7 +71,10 @@ export async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardi
     const owned = ownersAnswer(req.params[0].data, owners ?? [])
     if (owned) return owners ? Response.json({ jsonrpc: '2.0', id: req.id, result: owned }) : new Response('down', { status: 503 })
     const said = url.includes('two') && chain.other !== undefined ? chain.other : chain.modules
-    const modules = modulesAnswer(req.params[0].data, said ?? {})
+    // Who signs is asked with what the modules hold, in one call.
+    const whole = req.params[0].data.includes(toFunctionSelector('getThreshold()').slice(2))
+    if (whole && !owners) return new Response('down', { status: 503 })
+    const modules = modulesAnswer(req.params[0].data, said ?? {}, 8453, 0n, whole ? { owners: owners!, threshold: (url.includes('two') ? chain.otherNeeds : undefined) ?? chain.needs } : undefined)
     if (modules) {
       chain.reads++
       return said ? Response.json({ jsonrpc: '2.0', id: req.id, result: modules }) : new Response('down', { status: 503 })

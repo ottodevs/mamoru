@@ -223,10 +223,11 @@ async function started(send: Post, path: string, body: unknown, refusals: readon
   return { attempt: r.attempt, progress: r.progress }
 }
 
-export type AloneOptions = Pick<StartOptions, 'challenge' | 'preparing' | 'account' | 'file' | 'password' | 'host' | 'post'> &
+export type AloneOptions = Pick<StartOptions, 'preparing' | 'account' | 'file' | 'password' | 'host' | 'post'> &
   Progress & {
     target: { chainId: number; safe: Address }
-    /** Asked with the owners that Safe will have, before the file is opened. False stops it. */
+    challenge?: () => Promise<RecoveryChallenge>
+    /** Asked with the owners that Safe will have, before the challenge is asked for and the file is opened. False stops it. */
     owners: (set: OwnerSet) => Promise<boolean>
     /** The home's owners as its chain says. */
     read?: (account: Address) => Promise<OwnerSet>
@@ -239,12 +240,14 @@ export type AloneOptions = Pick<StartOptions, 'challenge' | 'preparing' | 'accou
 export async function recoverOneSafe(opts: AloneOptions): Promise<RecoveryStart> {
   const asked = askedAloneOf(opts.target, opts.account)
   if (!asked) throw new RecoveryRequestError('BUILD_MISMATCH', 'That is not an account a recovery can leave behind.')
-  const { send, guardian, c } = await opening(opts)
-  // Before the file is opened: without them there is nothing to sign.
-  const home = await (opts.read ?? (async (a: Address) => (await import('./home-owners.ts')).homeOwners(a)))(c.account).catch(() => {
+  // First of all: without them there is nothing to sign, and the time of a challenge does not run while somebody reads.
+  const home = await (opts.read ?? (async (a: Address) => (await import('./home-owners.ts')).homeOwners(a)))(opts.account).catch((e: unknown) => {
+    if ((e as { code?: unknown } | null)?.code === 'RECOVERY_TOO_MANY_OWNERS') throw new RecoveryRequestError('RECOVERY_TOO_MANY_OWNERS', 'Your account has more owners than one Safe alone can be given. Nothing was sent.')
     throw new RecoveryRequestError('CHAIN_UNREADABLE', 'The owners of your account could not be read. Nothing was sent.')
   })
   if (!(await opts.owners(home))) throw new RecoveryRequestError('RECOVERY_LEFT_OUT', 'The recovery was not started.')
+  const { challenge, ...rest } = opts
+  const { send, guardian, c } = await opening({ ...rest, ...(challenge ? { challenge: await challenge() } : {}) })
   const signed = await withDecryptedKey(
     opts.file,
     opts.password,

@@ -383,6 +383,12 @@ describe('a recovery of every Safe of the account (#613)', () => {
       const { targets } = (await (await w.post('/progress', { account: c.account, attempt: c.nonce })).json()) as { targets: object[] }
       expect(targets.map((t) => ('held' in t ? { held: t.held } : {}))).toEqual([{}, told])
     }
+    // Of one that waits no more there is nothing to hold.
+    for (const state of ['done', 'left-behind', 'open', 'sending']) {
+      w.answers.progress = () => ({ status: 200, body: { ...stands(list, 'split'), targets: stands(list).targets.map((t, i) => (i ? { ...t, state, held: 'home-changed' } : t)) } })
+      const { targets } = (await (await w.post('/progress', { account: c.account, attempt: c.nonce })).json()) as { targets: { state: string }[] }
+      expect([targets[1]!.state, 'held' in targets[1]!]).toEqual([state, false])
+    }
     w.answers.progress = () => ({ status: 200, body: null })
     // A later recovery opened the account.
     w.h.db.raw.query("INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y, bound_at) SELECT ?, account_key, 'x', 0, used_at + 1, ?, 'a-later-passkey', '0x01', '0x02', 'x' FROM guardian_recovery_challenges WHERE nonce = ?").run('k'.repeat(43), stranger.address, c.nonce)
@@ -502,6 +508,13 @@ describe('a recovery of every Safe of the account (#613)', () => {
     w.chain.owners = [stranger.address, owner]
     const [c, ...told] = await start()
     expect([told, rowOf(w, c.nonce), sent()]).toMatchObject([[409, 'RECOVERY_ALREADY_OWNER'], { new_owner: null, credential_id: null }, 0])
+    // In the words of the page, which shows its own. Named at run time: its types are of the browser's project.
+    const page = '../../src/web/lib/recovery-flow.ts'
+    const { recoveryProblem } = (await import(page)) as { recoveryProblem: (e: unknown, made: boolean) => { text: string } }
+    for (const [o, code] of [[{}, 'RECOVERY_ALREADY_OWNER'], [{ assertion: await newAssertion('x'.repeat(43)) }, 'RECOVERY_PASSKEY_REFUSED']] as const) {
+      const t = (await (await w.post('/start', await asked(await listed(w), list, o))).json()) as { code: string; error: string }
+      expect([t.code, t.error]).toEqual([code, recoveryProblem(t, true).text])
+    }
     expect(RECOVERY_START_REFUSALS).toContain('RECOVERY_ALREADY_OWNER')
     // Two providers say it, or nobody is asked.
     for (const other of [null, [stranger.address]]) {

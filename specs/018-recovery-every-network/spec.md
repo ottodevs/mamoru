@@ -151,9 +151,10 @@ which can then do everything the first passkey did.
 
 ### Starting a recovery
 
-- **RC-20** The file is opened once. In that opening it signs, first, a short proof of the account; then, once the list
-  of Safes is back, the request text and one module request per Safe, all for the same new owner. The key leaves memory
-  after that. The new passkey is made before the password opens the file (none is made in RC-37). It signs only for the
+- **RC-20** The file is opened once to sign. Before that it is opened when it is chosen, only to tell whether the
+  password is right: nothing is signed then, and the key leaves memory at once. In the opening that signs, it signs,
+  first, a short proof of the account; then, once the list of Safes is back, the request text and one module request
+  per Safe, all for the same new owner. The key leaves memory after that. The new passkey is made before the password opens the file (none is made in RC-37). It signs only for the
   Safes where it is a guardian at that moment: a signature for one that does not have it yet would become good the day
   it is set up there, and the list of RC-14 would not refuse it.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
