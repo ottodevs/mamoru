@@ -9,7 +9,7 @@ import { LIVE_CAP_USDC } from '@mamoru/account/live'
 import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, type PolicyVersion } from '@mamoru/policy'
 import { monadV6Deployed } from '@mamoru/account/remote'
 import { teamSafesFromEnv, type TeamSafeIds } from '@mamoru/account/team-safe'
-import { PAGE_NODES_READ_MS, pageNodesFor } from './page-nodes.ts'
+import { pageNodesFor } from './page-nodes.ts'
 import { TEAM_SAFE_READ_MS, TeamSafeReads, teamSafesDiffer, teamSafesLost } from './team-safe.ts'
 import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
@@ -1227,8 +1227,7 @@ export async function bootOperator(o: BootOptions) {
   setTimeout(runEthereumWatch, 45_000).unref?.()
   setInterval(runEthereumWatch, recoveryWatchMs).unref?.()
   // otto/mamoru#642: the public nodes that the page asks when somebody recovers an account.
-  const pageNodes = pageNodesFor({ home: chainId === BASE_CHAIN_ID, live, shadow: !!o.shadow, forked, settingsUrl: o.settingsUrl }, () => operator.pageSafes())
-  if (pageNodes) setInterval(() => void pageNodes.read(), PAGE_NODES_READ_MS).unref?.()
+  pageNodesFor({ home: chainId === BASE_CHAIN_ID, live, shadow: !!o.shadow, forked, settingsUrl: o.settingsUrl }, () => operator.pageNetworks(), (text) => operator.trustedText(text))?.start()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {

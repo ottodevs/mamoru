@@ -185,14 +185,21 @@ change it is to deploy the app, and then the operator of Base, which watches the
   not answer our probe of 28 December and does now. Not `rpc`, `rpc1` or `rpc-mainnet.monadinfra.com`: Monad runs the
   three and says that they are not for production.
 - Tenderly is in the three rows. While it is down, the other two of each network have to be well.
-- The operator of Base asks them every 30 minutes, as the page does, about one Safe of an account that can recover.
-  Nobody is asked while `guardian_recovery` is on for no account. It reads nothing of an account from them.
-- `[alert] recovery page, Monad: rpc2.monad.xyz does not answer: 2 of 3 are well`: recoveries go on. Look again in an
-  hour, and change it if it is not back within a day. `differs on nonce, guardians`: it is behind, or wrong; the same.
-- `… 1 of 3 are well, no recovery starts there`: nobody can start a recovery that signs for a Safe of that network. Of
-  one that only stays behind the person is asked. Change the list now.
-- `… is well again, 3 of 3 are` closes it. After a restart of the operator a node that is still down is told again,
-  within an hour, and one that came back meanwhile is not.
+- The operator of Base asks them two minutes after it starts and then every 30 minutes, as the page does, on each network
+  where an account that can recover has a Safe. It asks about Safe's own contract, whose state nobody can change, and
+  never about a Safe of a person. Nobody is asked while `guardian_recovery` is on for no account.
+- A node is told when it was of no use in two of the last three passes, and a network when fewer than two of its nodes
+  were well in two of the last three. Two good passes in a row end either.
+- `[alert] recovery page: no recovery starts on Monad, 1 of 3 nodes are well: not …`: nobody can start a recovery that
+  signs for a Safe of that network. Of one that only stays behind the person is asked. Change the list now.
+  `recoveries start on Monad again` ends it.
+- `[alert] recovery page, Monad: rpc2.monad.xyz does not answer in 10 s: 2 of 3 are well`: recoveries go on. Look again in
+  an hour, and change it if it is not back within a day. `is wrong about guardians, nonce`: it runs, and does not have the
+  state; the same. The line comes again when the reason is another one. `is well again` ends it.
+- `nobody can recover there now, so its nodes are not asked any more`: the flag was turned off with an alert open. It says
+  nothing of the nodes.
+- After a restart of the operator a node that is still down is told again, within about half an hour, and one that came
+  back meanwhile is not.
 
 ## App Worker: `ETHEREUM_RPC_URLS`
 

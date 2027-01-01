@@ -108,7 +108,6 @@ import { endedStands, neverLeft, recoveryStands, withOthers, type EndedRecovery,
 import { RecoveryAttempts, type AttemptDecision, type StoppedOn } from './recovery-attempt.ts'
 import type { NetReader } from './recovery-ready.ts'
 import type { WatchNodes } from './recovery-watch-nodes.ts'
-import type { PageSafe } from './page-nodes.ts'
 import { askWitnesses, GUARDIANS_NOW_MAX_AGE_S, guardiansNow, namesSetting, opinions, within, witnessProblem, WITNESSES_NEEDED, type RecoveryWitnesses } from './recovery-witnesses.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
@@ -4833,7 +4832,7 @@ export class Operator {
   // ---- otto/mamoru#613 (spec 018 RC-20 to RC-28): a recovery of every Safe of the account (recovery-attempt.ts) ---------
 
   /** RC-22: by this operator's records, the home first, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35). */
-  private recoverySafes(acc: AccountState): { own: PageSafe[]; elsewhere: (PageSafe & { ctx: AccountContext | null })[] } {
+  private recoverySafes(acc: AccountState) {
     const safe = getAddress(acc.ctx.address) as Address
     return {
       own: [{ chainId: this.cfg.chainId as SafeChainId, safe }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe }] : [])],
@@ -5728,15 +5727,15 @@ export class Operator {
     })
   }
 
-  /** otto/mamoru#642: a Safe of an account that can recover now, one for each network that the page would ask about in a recovery. */
-  pageSafes(): PageSafe[] {
-    const one = new Map<SafeChainId, PageSafe>()
+  /** otto/mamoru#642: the networks that the page would ask its nodes about now, in a recovery of some account. */
+  pageNetworks(): SafeChainId[] {
+    const on = new Set<SafeChainId>()
     for (const acc of Object.values(this.store.state.accounts)) {
       if (!this.inScope(acc, 'guardian_recovery')) continue
       const { own, elsewhere } = this.recoverySafes(acc)
-      for (const { chainId, safe } of this.everySafe ? [...own, ...elsewhere] : own.slice(0, 1)) if (!one.has(chainId)) one.set(chainId, { chainId, safe })
+      for (const { chainId } of this.everySafe ? [...own, ...elsewhere] : own.slice(0, 1)) on.add(chainId)
     }
-    return [...one.values()]
+    return [...on]
   }
 
   /** One pass over the Safes on Ethereum (`tickRecoveryWatch`). Nothing where they are not watched from here. */
@@ -11018,7 +11017,7 @@ export class Operator {
    * <key>.host`, `host/v2/<key>`, a body echoing the key): the boot's scrubber removes the secret parts of the trusted URLs
    * wherever they appear, after any URL-shaped word.
    */
-  private trustedText(m: string): string {
+  trustedText(m: string): string {
     // Bounded before any pattern runs; the URL shapes are found by splitting, not by backtracking patterns.
     const out = scrubUrlShapes(m.slice(0, 4096))
     return (this.cfg.trustedScrub ? this.cfg.trustedScrub(out) : out).slice(0, 160)

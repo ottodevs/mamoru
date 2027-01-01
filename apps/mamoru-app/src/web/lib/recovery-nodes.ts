@@ -15,8 +15,8 @@ import { address, registryFor, safeAbi } from '@mamoru/registry'
 const CHAINS = { 8453: base, 1: mainnet, 143: monad } satisfies Record<SafeChainId, unknown>
 
 export type Node = Pick<PublicClient, 'getBlock' | 'getCode' | 'multicall' | 'readContract'>
-/** Asked again once: a person waits, and the file can be tried again. */
-export const nodesOf = (chainId: SafeChainId): Node[] => PAGE_NODES[chainId].map((u) => createPublicClient({ chain: CHAINS[chainId], transport: http(u, { timeout: 10_000, retryCount: 1 }) }) as unknown as PublicClient)
+/** Asked again once: a person waits, and the file can be tried again. And nobody else than the node is asked, if it sends us there. */
+export const nodesOf = (chainId: SafeChainId): Node[] => PAGE_NODES[chainId].map((u) => createPublicClient({ chain: CHAINS[chainId], transport: http(u, { timeout: 10_000, retryCount: 1, fetchOptions: { redirect: 'error' } }) }) as unknown as PublicClient)
 
 /** How long the nodes of a network have to say one thing: a person waits, and one that never answers would be waited for without end. */
 export const SAY_MS = 20_000
