@@ -23,6 +23,7 @@
     "./guardian/recovery": "./guardian/recovery.ts",
     "./guardian/recovery-every": "./guardian/recovery-every.ts",
     "./guardian/recovery-alone": "./guardian/recovery-alone.ts",
+    "./guardian/page-nodes": "./guardian/page-nodes.ts",
     "./passkey-owner": "./passkey-owner/index.ts",
     "./security": "./security/index.ts",
     "./team-safe": "./team-safe/index.ts",

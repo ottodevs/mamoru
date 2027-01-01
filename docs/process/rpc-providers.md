@@ -164,6 +164,46 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 - `/metrics` `rpc.providers`: each provider of each proxy (`chain`, `monad`, `l1`) as `ok`, `burst_limited`,
   `failing` or `exhausted`, with `until`. `rpc.budget`: use, budget, percentage, cycle, reset and forecast by domain.
 
+## The recovery page: public nodes
+
+Before a recovery file signs, the browser asks three public nodes of each network itself, and two have to say the
+same (spec 018 RC-20). The list is `packages/account/guardian/page-nodes.ts`. It holds no key and is no setting: to
+change it is to deploy the app, and then the operator of Base, which watches the same list.
+
+| Network | Nodes | Who runs them |
+|---|---|---|
+| Base | `mainnet.base.org`, `base-rpc.publicnode.com`, `gateway.tenderly.co` | Base (Coinbase), PublicNode (Allnodes), Tenderly |
+| Ethereum | `ethereum-rpc.publicnode.com`, `cloudflare-eth.com`, `gateway.tenderly.co` | PublicNode (Allnodes), Cloudflare, Tenderly |
+| Monad | `rpc2.monad.xyz`, `monad-mainnet.drpc.org`, `gateway.tenderly.co` | Goldsky, dRPC, Tenderly |
+
+- A new one has to be of an operator that is not in that row, answer our page (CORS, the request before it too), and
+  hold `eth_call` of Multicall3.
+- Monad: three operators, and the names say less than they seem to. `rpc2.monad.xyz` is a name of Monad's, and
+  [its docs](https://docs.monad.xyz/developer-essentials/network-information) say that Goldsky answers there. Goldsky and
+  dRPC both pass a request on to nodes of others, so one node can be behind the two: dRPC says which one answered in
+  `x-drpc-provider-id`, Goldsky does not. Tenderly is neither. The next one to try is `rpc3.monad.xyz` (Ankr), which did
+  not answer our probe of 28 December and does now. Not `rpc`, `rpc1` or `rpc-mainnet.monadinfra.com`: Monad runs the
+  three and says that they are not for production.
+- Tenderly is in the three rows. While it is down, the other two of each network have to be well.
+- The operator of Base asks them two minutes after it starts and then every 30 minutes, as the page does. While the
+  recovery is of the Safe on Base alone (`RECOVERS_EVERY_SAFE` false) only the nodes of Base are watched, for the page
+  asks no other; after it, those of each network where an account that can recover has a Safe. It asks about Safe's own
+  contract, whose state nobody can change, and never about a Safe of a person. Nobody is asked while `guardian_recovery`
+  is on for no account.
+- A node is told when it was of no use in two of the last three passes, and a network when fewer than two of its nodes
+  were well in two of the last three. Two good passes in a row end either.
+- `[alert] recovery page: no recovery starts on Monad, 1 of 3 nodes are well: not …`: nobody can start a recovery that
+  signs for a Safe of that network. Of one that only stays behind the person is asked. Change the list now.
+  `recoveries start on Monad again` ends it.
+- `[alert] recovery page, Monad: rpc2.monad.xyz does not answer in 10 s: 2 of 3 are well`: recoveries go on. Look again in
+  an hour, and change it if it is not back within a day. `is wrong about guardians, nonce`: it runs, and does not have the
+  state; the same. The line comes again when the reason is another one. `is well again` ends it.
+- `answers 502, 503 or 504`: what is before the node says that it is not there.
+- `nobody can recover there now, so its nodes are not asked any more`: the flag was turned off with an alert open. It says
+  nothing of the nodes.
+- After a restart of the operator a node that is still down is told again, within about half an hour, and one that came
+  back meanwhile is not.
+
 ## App Worker: `ETHEREUM_RPC_URLS`
 
 - A list of `https` URLs separated by commas, tried in the order written. At most three are used; anything

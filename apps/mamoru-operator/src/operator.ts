@@ -4831,6 +4831,15 @@ export class Operator {
 
   // ---- otto/mamoru#613 (spec 018 RC-20 to RC-28): a recovery of every Safe of the account (recovery-attempt.ts) ---------
 
+  /** RC-22: by this operator's records, the home first, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35). */
+  private recoverySafes(acc: AccountState) {
+    const safe = getAddress(acc.ctx.address) as Address
+    return {
+      own: [{ chainId: this.cfg.chainId as SafeChainId, safe }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe }] : [])],
+      elsewhere: this.monadSafes(acc).flatMap(({ role, safe, ctx }) => (role === 'remote' ? [{ chainId: BRIDGE_MONAD_CHAIN_ID as SafeChainId, safe, ctx }] : [])),
+    }
+  }
+
   private recoveryAttempts(): RecoveryAttempts {
     const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
     return (this.attemptsHeld ??= new RecoveryAttempts({
@@ -4848,11 +4857,7 @@ export class Operator {
       },
       relay: (chainId) => this.recoveryRelayOf(chainId),
       peer: peer?.recoverySafe && peer.recoveryStage && peer.recoveryAlone && peer.recoveryDecide && peer.recoveryStands ? (peer as RemotePeer) : null,
-      // RC-22: by this operator's records, and never what the Worker says. A V4 remote follows the owners of its home by itself (RC-35).
-      safes: (acc) => ({
-        own: [{ chainId: this.cfg.chainId as SafeChainId, safe: getAddress(acc.ctx.address) as Address }, ...(this.siblingKnown(acc) ? [{ chainId: ETHEREUM_CHAIN_ID as SafeChainId, safe: getAddress(acc.ctx.address) as Address }] : [])],
-        elsewhere: this.monadSafes(acc).flatMap(({ role, safe, ctx }) => (role === 'remote' ? [{ chainId: BRIDGE_MONAD_CHAIN_ID as SafeChainId, safe, ctx }] : [])),
-      }),
+      safes: (acc) => this.recoverySafes(acc),
       reader: (chainId) => this.recoveryReader(chainId),
       scrub: (text) => this.trustedText(text),
       hold: (accountKey) => this.recoveryRetryHold(accountKey),
@@ -5720,6 +5725,17 @@ export class Operator {
       alone: false,
       nodes,
     })
+  }
+
+  /** otto/mamoru#642: the networks that the page would ask its nodes about now, in a recovery of some account. */
+  pageNetworks(): SafeChainId[] {
+    const on = new Set<SafeChainId>()
+    for (const acc of Object.values(this.store.state.accounts)) {
+      if (!this.inScope(acc, 'guardian_recovery')) continue
+      const { own, elsewhere } = this.recoverySafes(acc)
+      for (const { chainId } of this.everySafe ? [...own, ...elsewhere] : own.slice(0, 1)) on.add(chainId)
+    }
+    return [...on]
   }
 
   /** One pass over the Safes on Ethereum (`tickRecoveryWatch`). Nothing where they are not watched from here. */
@@ -11001,7 +11017,7 @@ export class Operator {
    * <key>.host`, `host/v2/<key>`, a body echoing the key): the boot's scrubber removes the secret parts of the trusted URLs
    * wherever they appear, after any URL-shaped word.
    */
-  private trustedText(m: string): string {
+  trustedText(m: string): string {
     // Bounded before any pattern runs; the URL shapes are found by splitting, not by backtracking patterns.
     const out = scrubUrlShapes(m.slice(0, 4096))
     return (this.cfg.trustedScrub ? this.cfg.trustedScrub(out) : out).slice(0, 160)

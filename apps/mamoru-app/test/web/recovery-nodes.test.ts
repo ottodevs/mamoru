@@ -205,9 +205,11 @@ describe('each network says itself what the file is about to sign for, and what 
 
   test('the three nodes of a network are of that network, of three names, and answer in one call through the contract that the registry pins', async () => {
     for (const chainId of [8453, 1, 143] as const) {
-      const nodes = nodesOf(chainId) as unknown as { chain: { id: number }; transport: { url: string } }[]
+      const nodes = nodesOf(chainId) as unknown as { chain: { id: number }; transport: { url: string; fetchOptions?: RequestInit } }[]
       const names = nodes.map((n) => new URL(n.transport.url).hostname.split('.').slice(-2).join('.'))
       expect([chainId, nodes.map((n) => n.chain.id), new Set(names).size]).toEqual([chainId, [chainId, chainId, chainId], 3])
+      // One that sends us to somebody else did not answer.
+      expect(nodes.map((n) => n.transport.fetchOptions?.redirect)).toEqual(['error', 'error', 'error'])
     }
     await asNamed({ targets: [{ ...SIBLING, module: LONG, recoveryNonce: '0' }] }, FILE, (chainId) => [node(chainId), node(chainId)])
     const how = (chainId: number, allowFailure: boolean) => JSON.stringify([chainId, { multicallAddress: address('Multicall3', registryFor(chainId)!), batchSize: 0, allowFailure }])

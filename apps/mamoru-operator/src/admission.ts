@@ -58,7 +58,7 @@ export function authFraming(limits: AdmissionLimits, header: string | null, sig:
  * The body as text, at most `max` bytes. A declared Content-Length over it is refused without reading; a body
  * that turns out longer than declared (or than `max`, when nothing was declared) is cut off and refused.
  */
-export async function boundedText(req: Request, max: number, timeoutMs = DEFAULT_ADMISSION.bodyTimeoutMs): Promise<string | null> {
+export async function boundedText(req: Pick<Request | Response, 'headers' | 'body'>, max: number, timeoutMs = DEFAULT_ADMISSION.bodyTimeoutMs): Promise<string | null> {
   const declared = req.headers.get('content-length')
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) return null
   if (!req.body) return ''

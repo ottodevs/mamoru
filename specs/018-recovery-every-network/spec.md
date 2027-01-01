@@ -163,7 +163,10 @@ which can then do everything the first passkey did.
   no two of them say the same within 20 seconds, or when they say other than the list: by the Worker's word alone the
   file could sign for a later nonce, good long after this recovery is over. Either side can be the one that is wrong or
   behind, so the page says that the two differ and not which one, and how to reach support. When the person was asked
-  about a Safe that stays behind (RC-22), the nodes are asked again after the answer.
+  about a Safe that stays behind (RC-22), the nodes are asked again after the answer. While somebody can recover, the
+  operator of the home asks the same nodes every half an hour, as the page would and about no account, and tells ops of
+  one that is of no use, and of a network where fewer than two are well, so that no recovery starts there: nobody else
+  would see it but the person who recovers. A node that sends the page, or the operator, to another address did not answer.
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
