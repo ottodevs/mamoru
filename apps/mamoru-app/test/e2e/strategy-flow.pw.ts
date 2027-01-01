@@ -322,13 +322,14 @@ test('100% vault while it is being sent: its name and the change, nothing else t
   await expect(approve(page)).toBeDisabled()
   expect((await calls(page)).at(-1)).toBe('choose:vault')
   await page.keyboard.press('Escape')
-  await expect.poll(() => calls(page), { timeout: 20_000 }).toContain('strategy')
+  // Answered, and read again.
+  await expect.poll(async () => (await calls(page)).at(-1), { timeout: 20_000 }).toBe('strategy')
   await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled()
   await page.waitForTimeout(1_500)
   expect(await rowSaid(page)).toHaveLength(1)
   expect(await prompts(page)).toHaveLength(1)
-  // It went as it was shown: there is nothing to tell.
-  await expect(page.getByTestId('toast')).toBeEmpty()
+  // It went as it was shown: there is nothing to tell. Looked at once, as a notice goes by itself.
+  expect(await page.getByTestId('toast').textContent()).toBe('')
 })
 
 test('the first 70 / 30 while it is being sent: it waits to confirm, and the notice and Withdraw go with it', async ({ page }) => {
@@ -348,7 +349,7 @@ test('the first 70 / 30 while it is being sent: it waits to confirm, and the not
   await watchRow(page)
   await expect(row(page)).toContainText('70 / 30')
   await expect(row(page)).toContainText('Waiting for your approval to confirm')
-  await expect.poll(() => calls(page), { timeout: 10_000 }).toContain('strategy')
+  await expect.poll(async () => (await calls(page)).at(-1), { timeout: 10_000 }).toBe('strategy')
   await page.waitForTimeout(1_500)
   // Once it is confirmed the engine goes on, and no earlier strategy, or none, was there in between.
   expect((await rowSaid(page)).filter((t) => !t.includes('70 / 30'))).toEqual([])
@@ -389,6 +390,29 @@ test('the first 70 / 30, its answer lost with the stage closed: the earlier one 
   await expect(page.getByTestId('lost-note')).toHaveCount(1)
   await expect(page.getByTestId('lost-note')).toContainText('Mamoru is checking your new strategy.')
   await expect(row(page)).toContainText('Your pools')
+})
+
+test('sent by a page that is gone, and found with the stage open: it is done, and the review is back when the choice does not show', async ({ page }) => {
+  await scripted(page)
+  await page.addInitScript((accountKey) => {
+    localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey, kind: 'strategy', at: Date.now() - 60_000, state: 'lost' }))
+    const scenes = ((window as unknown as { scenes: string[] }).scenes = [] as string[])
+    const look = () => {
+      const s = document.querySelector('.sg-stage')?.getAttribute('data-scene')
+      if (s && scenes.at(-1) !== s) scenes.push(s)
+      requestAnimationFrame(look)
+    }
+    look()
+  }, FIXTURE_ACCOUNT_KEY)
+  // Six seconds after the page opens the history has it. Its choice never comes.
+  await page.goto('/?strategies=offered&lost=landed')
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await pick(page, 'mix')
+  await expect(stage(page).getByRole('alert')).toHaveText('Your approval went through, but your choice does not show yet.', { timeout: 20_000 })
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+  expect((await page.evaluate(() => (window as unknown as { scenes: string[] }).scenes)).slice(-3)).toEqual(['review', 'done', 'review'])
+  expect(await prompts(page)).toHaveLength(0)
 })
 
 // Stop is there while a strategy is being sent. That one got there first, so the Stop has to be approved again: Mamoru runs, and the page says so.
