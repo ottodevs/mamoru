@@ -38,6 +38,9 @@ describe('a signed action', () => {
     ['an answer that stops half way', () => new Response('{"opId":"own-', { status: 200 })],
     ['an error of the Worker with no word of its own', () => Response.json({ error: 'Something failed on our side. Try again.' }, { status: 500 })],
     ['an error the operator did not expect', () => Response.json({ error: 'x', code: 'OPERATOR_ERROR' }, { status: 500 })],
+    ['the same, as it was going down', () => Response.json({ error: 'x', code: 'OPERATOR_ERROR' }, { status: 503 })],
+    ['a failure while it was being sent', () => Response.json({ error: 'The move did not go through.', code: 'BRIDGE_FAILED' }, { status: 502 })],
+    ['a page of a proxy that says 503', () => new Response('<html>', { status: 503 })],
   ]
   for (const [what, reply] of unknown) {
     test(`${what}: unknown, and never sent again by itself`, async () => {
@@ -51,7 +54,7 @@ describe('a signed action', () => {
   }
 
   test('a refusal keeps its own words', async () => {
-    for (const [status, body] of [[409, { error: 'no', code: 'INSUFFICIENT_FUNDS' }], [502, { error: 'no', code: 'BRIDGE_FAILED' }], [503, { error: 'no', code: 'OPERATOR_UNAVAILABLE' }], [404, { error: 'Account not found.' }]] as const) {
+    for (const [status, body] of [[409, { error: 'no', code: 'INSUFFICIENT_FUNDS' }], [503, { error: 'no', code: 'OPERATOR_UNAVAILABLE' }], [404, { error: 'Account not found.' }]] as const) {
       answer(() => Response.json(body, { status }))
       const e = await errorOf(httpClient.transfer(K, SIG))
       expect([e.status, e.message]).toEqual([status, 'no' === body.error ? 'no' : 'Account not found.'])
@@ -66,6 +69,11 @@ describe('a signed action', () => {
     // A browser that is wrong about it still sends.
     answer((path) => Response.json(path === '/api/config' ? {} : { opId: 'own-1-transfer' }))
     expect(await httpClient.transfer(K, SIG)).toMatchObject({ opId: 'own-1-transfer' })
+    // Nor is an answer that is an error, or no JSON, a cut connection.
+    for (const config of [() => Response.json({ error: 'x' }, { status: 500 }), () => new Response('<html>')]) {
+      answer((path) => (path === '/api/config' ? config() : Response.json({ opId: 'own-1-transfer' })))
+      expect(await httpClient.transfer(K, SIG)).toMatchObject({ opId: 'own-1-transfer' })
+    }
   })
 })
 

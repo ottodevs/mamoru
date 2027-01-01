@@ -1,7 +1,9 @@
 // otto/mamoru#617 (spec 019 ST-03): one approval of a strategy, from what the Worker asks to be signed to what the account
 // runs afterwards. No screen here: components/strategy-flow.tsx shows what comes back.
 import type { OwnerTxToSign, SignInRequest, StrategyChallenge, StrategyView } from '@mamoru/domain'
+import type { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
+import { answerLost, historyBefore, lostCopy, sendKept } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { promptProblemOf, type PasskeyProblem } from './passkey-problem.ts'
 import { askedFor, assertPasskey, base64urlDecode, hexToBytes, storedCredential } from './passkey-sign.ts'
@@ -12,8 +14,9 @@ type Move = OwnerTxToSign & { strategyMove: NonNullable<OwnerTxToSign['strategyM
 /**
  * What the passkey signs for `strategy`. `of` names what the owner reads before it: an approval begun over one never signs
  * another. `terms`: what the transaction does; `pauseEnds`: also that it ends a guardian's pause, which is said apart.
+ * `gotAt`: when it got here.
  */
-export type Asked = { strategy: StrategyId; of: string; askedAt: number } & ({ challenge: StrategyChallenge } | { tx: Move; terms: readonly string[]; pauseEnds: boolean })
+export type Asked = { strategy: StrategyId; of: string; askedAt: number } & ({ challenge: StrategyChallenge } | { tx: Move; gotAt: number; terms: readonly string[]; pauseEnds: boolean })
 type Proof = Omit<SignInRequest, 'token'>
 
 /**
@@ -41,7 +44,7 @@ export async function askToSign(api: ApiClient, accountKey: string, strategy: St
   const terms = lines.filter((l) => l !== line)
   // One that does not say what it built, what it does, or what it ends, cannot be read before it is signed.
   if (!strategyMove || !terms.length || pauseEnds !== lines.includes(line)) throw new Error(copy.review.failed)
-  return { strategy, of: tx.safeTxHash, askedAt, tx: { ...tx, strategyMove }, terms, pauseEnds }
+  return { strategy, of: tx.safeTxHash, askedAt, gotAt: Date.now(), tx: { ...tx, strategyMove }, terms, pauseEnds }
 }
 
 export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortSignal): Promise<Proof> =>
@@ -57,19 +60,21 @@ export const taken = (v: StrategyView | null, strategy: StrategyId, before: numb
 
 /**
  * `sent`: a signature left the device. `message` null: nothing more to say (the owner closed the stage, or `prompt` tells
- * them). `unsure`: nobody could say what became of it, so nothing else is signed until that is read.
+ * them). `unsure`: nobody could say what became of it, so nothing else is signed until that is read. `lost`: it was a
+ * transaction, and is looked for in the history (lib/lost-answer.ts).
  */
-export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem } | { ok: false; sent: true; message: string; unsure?: true }
+export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem } | { ok: false; sent: true; message: string; unsure?: true; lost?: true }
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what is shown is
  * what it answers, never what was signed. `before`: the newest choice until now. `sign` runs at once, inside the gesture;
  * `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
  */
-export async function approveStrategy(d: { api: ApiClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: () => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
+export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: () => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
   const { api, accountKey, asked } = d
   if (!stillGood(asked)) return { ok: false, sent: false, message: copy.review.expired }
   let proof: Proof
+  const history = 'tx' in asked ? historyBefore(api, d.qc, accountKey) : null
   try {
     proof = await d.sign()
   } catch (e) {
@@ -85,10 +90,13 @@ export async function approveStrategy(d: { api: ApiClient; accountKey: string; a
   let answered = true
   try {
     if ('tx' in asked) {
-      const op = await api.strategyMove(accountKey, { prepareId: asked.tx.prepareId, ...proof, strategyMove: asked.tx.strategyMove })
+      const { prepareId, strategyMove } = asked.tx
+      const what = { id: prepareId, accountKey, kind: 'strategy' as const, preparedAt: asked.gotAt, ...(await history?.()) }
+      const op = await sendKept({ api, qc: d.qc, what, send: () => api.strategyMove(accountKey, { prepareId, ...proof, strategyMove }), waits: false })
       if (op.state === 'failed') no = copy.review.failed
     } else await api.strategyChoose(accountKey, { ...choiceOf(asked.strategy), token: asked.challenge.token, ...proof })
   } catch (e) {
+    if (answerLost(e) && 'tx' in asked) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking.strategy }
     if (saidNo(e)) no = e.message
     else answered = false
   }
@@ -101,8 +109,8 @@ export async function approveStrategy(d: { api: ApiClient; accountKey: string; a
   return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure }
 }
 
-/** An approval that left: on its way, with an answer nobody could read (`move`: it was a transaction), or done and still on screen. */
-export type Pending = { state: 'sending' } | { state: 'done'; strategy: StrategyId } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string; at: number }
+/** An approval that left: on its way, with an answer nobody could read (`move`: it was a transaction), refused, or done and still on screen. */
+export type Pending = { state: 'sending' } | { state: 'refused'; message: string } | { state: 'done'; strategy: StrategyId } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string; at: number }
 /** A transaction that nobody saw in this long did not leave. Whatever comes after it takes the same place in the Safe. */
 const LEFT_MS = 60_000
 /**

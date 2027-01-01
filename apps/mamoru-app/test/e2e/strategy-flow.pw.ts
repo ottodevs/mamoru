@@ -228,11 +228,34 @@ for (const s of ['vault', 'mix'] as const)
     await page.getByTestId('strategy-change').click()
     await pick(page, s)
     await hold(page)
-    // A transaction may not have left, so the history is asked first.
-    if (s === 'mix') await page.getByTestId('strategies-recheck').click()
+    // The choice, or the transaction in the history, is looked for without being asked.
     await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
     expect(await prompts(page)).toHaveLength(1)
   })
+
+test('the first 70 / 30 with no answer: it is looked for, and nothing is approved meanwhile, also once the page is loaded again (#680)', async ({ page }) => {
+  const looking = 'Mamoru is checking your new strategy.'
+  await open(page, 'silent')
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await pick(page, 'mix')
+  await hold(page)
+  await expect(stage(page).getByRole('alert')).toHaveText(looking)
+  await expect(approve(page)).toHaveCount(0)
+  await expect(page.getByTestId('lost-note')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await tab(page, 'Portfolio')
+  await expect(page.getByTestId('lost-note')).toContainText(looking)
+  // The page is lost; the address of a tab does not name the case.
+  await page.goto('/?strategies=silent')
+  await expect(page.getByTestId('lost-note')).toContainText(looking)
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await pick(page, 'mix')
+  await expect(stage(page).getByRole('alert')).toHaveText(looking)
+  await expect(approve(page)).toHaveCount(0)
+  expect((await calls(page)).filter((c) => c.startsWith('move'))).toEqual([])
+})
 
 test('closed while it is sent: it goes on, nothing else can be approved meanwhile, and the owner is told', async ({ page }) => {
   await open(page, 'slow')

@@ -11417,6 +11417,7 @@ export class Operator {
   /** Keeps on the op what a late receipt needs to apply the owner tx (grants, revokes) and what history shows (transfer). */
   private stash(acc: AccountState, op: OpView, p: Prepared): void {
     const o = op as StoredOp
+    o.prepareId = p.prepareId
     if ((p.kind === 'activate' || p.kind === 'renew') && p.grants) o.ownerGrants = p.grants
     if ((p.kind === 'activate' || p.kind === 'renew') && p.remote) o.ownerRemote = p.remote
     if ((p.kind === 'activate' || p.kind === 'renew') && p.capUsdc) o.capUsdc = p.capUsdc

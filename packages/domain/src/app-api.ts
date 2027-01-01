@@ -728,6 +728,11 @@ export type OpView = {
   txHash?: Hex0x
   block?: number
   updatedAt: string
+  /**
+   * otto/mamoru#680, owner ops: the approval it came from (OwnerTxToSign.prepareId), so an app that lost the answer to what it
+   * sent knows its own. Absent on engine ops, deposits and rows stored before it.
+   */
+  prepareId?: string
   /** transfer: amount in USDC base units, the asset received, and the recipient. */
   amountUsdc?: string
   /** transfer (otto/mamoru#371): Mamoru's yield fee this withdrawal pays to the relayer, USDC base units, on top of amountUsdc. */

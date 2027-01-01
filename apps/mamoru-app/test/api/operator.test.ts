@@ -171,12 +171,26 @@ describe('operator proxy', () => {
   }
 
   test("a signed action the operator refuses: its own words, as they came", async () => {
-    for (const [status, code] of [[409, 'INSUFFICIENT_FUNDS'], [410, 'PREPARE_EXPIRED'], [429, 'RATE_LIMITED'], [502, 'BRIDGE_FAILED'], [503, 'REMOTE_UNAVAILABLE']] as const) {
+    for (const [status, code] of [[409, 'INSUFFICIENT_FUNDS'], [410, 'PREPARE_EXPIRED'], [429, 'RATE_LIMITED'], [503, 'REMOTE_UNAVAILABLE']] as const) {
       const op = fakeOperator(() => Response.json({ error: 'no', code }, { status }))
       const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
       const { cookie, owner } = await onboard(h)
       const res = await h.post(`/api/accounts/${owner.accountKey}/transfer`, {}, { cookie })
       expect([res.status, await res.json()]).toEqual([status, { error: 'no', code }])
+    }
+  })
+
+  // Its own word, and it does not say that nothing left: it comes from sending, or from what it did after (otto/mamoru#680).
+  test('a submit that failed along the way: not known, whatever the operator calls it', async () => {
+    for (const [status, code] of [[502, 'BRIDGE_FAILED'], [502, 'CONVERT_FAILED'], [502, 'SIBLING_FAILED'], [502, 'SIGNER_CREATE_FAILED'], [503, 'OPERATOR_ERROR'], [500, 'ANY']] as const) {
+      const op = fakeOperator(() => Response.json({ error: 'no', code }, { status }))
+      const h = harness(undefined, { env: LIVE, operatorFetch: op.fetch })
+      const { cookie, owner } = await onboard(h)
+      const sent = await h.post(`/api/accounts/${owner.accountKey}/bridge-out`, {}, { cookie })
+      expect([code, sent.status, ((await sent.json()) as { code: string }).code]).toEqual([code, 504, 'SEND_UNKNOWN'])
+      // A prepare sends nothing: its own words, as they came.
+      const prepared = await h.post(`/api/accounts/${owner.accountKey}/bridge-out/prepare`, {}, { cookie })
+      expect(await prepared.json()).toEqual({ error: 'no', code })
     }
   })
 

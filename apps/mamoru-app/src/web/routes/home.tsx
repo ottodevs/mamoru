@@ -27,7 +27,7 @@ import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
-import { lostCopy, useLostSends, type LostSend } from '../lib/lost-answer.ts'
+import { isMove, lostCopy, lostLine, lostSends, overtaken, ownSeq, useLostLines, useLostSearch, useLostSends, useSaid, type LostSend } from '../lib/lost-answer.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
@@ -1492,11 +1492,11 @@ function CheckingPane({ accountKey, kind, onClose }: { accountKey: string; kind:
   const l = useLostSends(accountKey).find((x) => x.kind === kind)
   return (
     <div className="grid gap-4" data-testid="checking" role="status">
-      <p className="m-0 text-[1.05rem]">{lostCopy.checking[kind]}</p>
+      <p className="m-0 text-[1.05rem]">{lostLine({ kind })}</p>
       {l ? <p className="m-0 font-mono text-[0.8rem] text-stone">{maskText(lostCopy.meta(l))}</p> : null}
       <div className="sheet-acts flex justify-end">
         <button type="button" className="cta" onClick={onClose}>
-          Close
+          {lostCopy.close}
         </button>
       </div>
     </div>
@@ -1983,7 +1983,7 @@ export function askedBefore(key: string, storageOf: () => AskStorage | null = ta
 }
 
 function RenewDialog({ accountKey, approval, open, onClose, onDone }: { accountKey: string; approval: NonNullable<FundingView['approval']>; open: boolean; onClose: () => void; onDone: (signedKey: string, opId: string) => void }) {
-  const flow = useOwnerAction(accountKey, 'renew')
+  const flow = useOwnerAction(accountKey, 'renew', { open })
   const prepared = useFittingPrepared(approval, flow)
   const done = !!flow.result && flow.result.state !== 'failed'
   const doneOp = done ? flow.result!.opId : null
@@ -2007,7 +2007,7 @@ function RenewDialog({ accountKey, approval, open, onClose, onDone }: { accountK
  * renewal lands; the Worker checks its address against the owner's keys before this dialog ever sees it).
  */
 function MonadUpgradeDialog({ accountKey, approval, open, onClose, onDone }: { accountKey: string; approval: NonNullable<FundingView['approval']>; open: boolean; onClose: () => void; onDone: (signedKey: string, opId: string) => void }) {
-  const flow = useOwnerAction(accountKey, 'renew')
+  const flow = useOwnerAction(accountKey, 'renew', { open })
   const prepared = useFittingPrepared(approval, flow)
   const done = !!flow.result && flow.result.state !== 'failed'
   const doneOp = done ? flow.result!.opId : null
@@ -2089,21 +2089,24 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
   )
 }
 
-const DIALOG_OF: Partial<Record<LostSend['kind'], 'withdraw' | 'stop' | 'start'>> = { transfer: 'withdraw', exit: 'stop', activate: 'start' }
-
-/** otto/mamoru#680: what Home says of an approval whose answer was lost: that it is being looked for, or that it never arrived. */
-export function LostNote({ l, onRetry }: { l: LostSend; onRetry: (kind: LostSend['kind']) => void }) {
+/** otto/mamoru#680: what Home says of an approval whose answer was lost: that it is being looked for, or what came of looking. */
+export function LostNote({ l, onRetry, onClose }: { l: LostSend; onRetry: (kind: 'transfer' | 'exit') => void; onClose: () => void }) {
   const maskText = useMaskText()
   return (
     <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-gone={l.gone}>
-      <span className="text-[0.85rem]">{maskText(l.gone ? lostCopy.gone[l.kind](l.amountUsdc) : lostCopy.checking[l.kind])}</span>
+      <span className="text-[0.85rem]">{maskText(lostLine(l))}</span>
       {l.gone ? (
-        // A start and a renewal are asked for in the band above as well, which is back by now.
-        l.kind === 'transfer' || l.kind === 'exit' ? (
-          <button type="button" className="chipbtn" onClick={() => onRetry(l.kind)}>
-            {homeCopy.retry}
+        <span className="flex gap-2">
+          {/* The rest are asked for in the band above, which is back by now. */}
+          {l.kind === 'transfer' || l.kind === 'exit' ? (
+            <button type="button" className="chipbtn" onClick={() => onRetry(l.kind as 'transfer' | 'exit')}>
+              {homeCopy.retry}
+            </button>
+          ) : null}
+          <button type="button" className="chipbtn" onClick={onClose}>
+            {lostCopy.close}
           </button>
-        ) : null
+        </span>
       ) : (
         <span className="font-mono text-[0.75rem] text-stone">{maskText(lostCopy.meta(l))}</span>
       )}
@@ -2111,11 +2114,6 @@ export function LostNote({ l, onRetry }: { l: LostSend; onRetry: (kind: LostSend
   )
 }
 
-/** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */
-export function ownSeq(opId: string): number | null {
-  const m = /^own-(\d+)-/.exec(opId)
-  return m ? Number(m[1]) : null
-}
 /** A failed owner operation is offered again in the frame for a week; after that it is only a row of History. */
 const RETRY_NOTE_MS = 7 * 86_400_000
 
@@ -2140,7 +2138,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.
   // otto/mamoru#340: an arriving deposit is no op of the owner's: already in the balance, nothing to poll fast for.
   // otto/mamoru#680: an approval whose answer was lost may be one of them.
-  const lost = useLostSends(accountKey)
+  const lost = useLostSends(accountKey).filter((l) => !isMove(l.kind))
   const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !l.gone)
   const inFlight = lost.some((l) => !l.gone) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
@@ -2153,6 +2151,16 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#216: the Monad sleeve's balance, for shares of the whole account against a multichain target.
   const sessionData = useSession().data
   const monadSleeve = (sessionData?.sleeves ?? []).find((x) => x.chainId === 143 && x.accountKey !== accountKey)
+  // otto/mamoru#680: a page that was lost on the way, a reload and another tab go on looking for what was sent, in every account of
+  // whoever is signed in, and say the same of it.
+  useLostSearch(sessionData?.accountKey && !sessionData.readOnly ? [...new Set([sessionData.accountKey, accountKey, ...(sessionData.sleeves ?? []).map((x) => x.accountKey)])] : null)
+  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey])
+  const said = useSaid()
+  const monadLost = useLostSends(monadSleeve?.accountKey)
+  const redone = lost.find((l) => overtaken(opList, l))?.id
+  useEffect(() => {
+    if (redone) lostSends.drop(redone)
+  }, [redone])
   // With the operator's money map Monad is read once, there; the sleeve's own read is for an operator without it.
   const monadFunding = useFunding(monadSleeve?.accountKey, !!monadSleeve && funding.data !== undefined && !funding.data.money, 60_000)
   // otto/mamoru#493, behind the /ops flag account_security: the account's security level, read only while the flag covers
@@ -2236,7 +2244,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const apy = useApy()
   const armed = activationLive(opList)
   // A renewal the owner signed is on its way: the row that asks for it steps aside until it settles.
-  const renewing = checking('renew') || opList.some((o) => o.kind === 'renew' && !TERMINAL.has(o.state))
+  const renewing = checking('renew') || checking('strategy') || opList.some((o) => o.kind === 'renew' && !TERMINAL.has(o.state))
   const renewAsk = renewAskFor(f, renewing)
   useEffect(() => {
     if (renewAsk && !askedBefore(renewAsk)) setRenewAsked(true)
@@ -2432,7 +2440,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   ) : null
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
   const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || !!f.approval.paused || !!f.approval.expired || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
-  const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave
+  // otto/mamoru#680: not while one of its steps is looked for. Its screen, when it is open, says it itself.
+  const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !l.gone)
   // otto/mamoru#516: behind the /ops flag stopped_in_signature_band, a stopped account's restart is a signature in the band, not a frame note.
   const stoppedInBand = !!f && canRestart && sessionData?.stoppedInBand === true
   const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
@@ -2559,10 +2568,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     const prev = lastOwn.get(o.kind)
     if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
   }
+  // Not while the screen where it is approved again is open, or says it itself.
+  const open = dialog === 'withdraw' ? 'transfer' : dialog === 'stop' ? 'exit' : dialog === 'start' ? 'activate' : null
   const retries = histRows.flatMap((r) => {
     if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
     const op = r.entry.op
-    return needsRetry(op) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
+    return needsRetry(op) && op.kind !== open && !said.includes(op.opId) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
   const stuck = f?.progress?.bridge && bridgeStuck(f.progress.bridge) ? f.progress.bridge : null
   // otto/mamoru#202 (withdraw_tiers): the withdrawal the owner signed, in the notice area while it settles.
@@ -2577,7 +2588,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
     // Said in the dialog while it is open, here once it is closed: never in both.
-    ...lost.filter((l) => dialog !== DIALOG_OF[l.kind]).map((l) => note(`lost:${l.kind}`, <LostNote l={l} onRetry={retry} />, 'lost-note')),
+    ...lostLines.filter((l) => l.kind !== open).map((l) => note(`lost:${l.id}`, <LostNote l={l} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.drop(l.id)} />, 'lost-note')),
     ...transfers.map((t) =>
       note(
         `t:${t.id}`,

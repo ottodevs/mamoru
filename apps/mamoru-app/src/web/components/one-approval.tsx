@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import { lostCopy, NotSent } from '../lib/lost-answer.ts'
+import { lostCopy, moveBefore, NotSent, useLostMove } from '../lib/lost-answer.ts'
 import { nextPart, oneApprovalCopy, sendSibling, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
@@ -118,7 +118,8 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
   const preparedAt = useRef(0)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
+  const lost = useLostMove(accountKey, 'sibling')
   const [error, setError] = useState<string | null>(null)
   // otto/mamoru#587: the passkey dialog goes with this notice: unmounted, or its plan moved on.
   const { report, forget } = usePasskeyReporter()
@@ -129,6 +130,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   useEffect(() => forget, [accountKey, prepared, forget])
 
   async function prepare() {
+    lost.clear()
     setError(null)
     setBusy('preparing')
     try {
@@ -150,6 +152,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     }
     setError(null)
     setBusy('signing')
+    const before = moveBefore(api, qc, accountKey, 'sibling')
     try {
       // Only the prompt may open the passkey dialog; the submit has its own error and never offers a second signature.
       let sig: OwnerSignature
@@ -161,12 +164,11 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
         report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
         return
       }
-      const before = qc.getQueryData<EthereumSiblingView>(queryKeys.ethereumSibling(accountKey))
-      qc.setQueryData(queryKeys.ethereumSibling(accountKey), await sendSibling(api, accountKey, sig, before, preparedAt.current, () => setBusy('checking')))
+      await sendSibling({ api, qc, accountKey, tx: prepared, preparedAt: preparedAt.current, sig, before })
       setPrepared(null)
     } catch (e) {
       if (e instanceof NotSent) setPrepared(null)
-      setError(errorText(e))
+      else setError(errorText(e))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.ethereumSibling(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
@@ -183,19 +185,19 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
             ))}
           </ul>
           <span className="flex justify-end">
-            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {label(busy, 'ethereum', ethereumCopy.approve)}
+            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null || lost.checking}>
+              {label(lost.checking ? 'checking' : busy, 'ethereum', ethereumCopy.approve)}
             </button>
           </span>
         </span>
       ) : (
         <span className="flex justify-end">
-          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null}>
-            {busy === 'preparing' ? ethereumCopy.preparing : ethereumCopy.approve}
+          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null || lost.checking}>
+            {lost.checking ? lostCopy.busy : busy === 'preparing' ? ethereumCopy.preparing : ethereumCopy.approve}
           </button>
         </span>
       )}
-      {error ? <span className="err block">{error}</span> : null}
+      {(error ?? lost.said) ? <span className="err block">{error ?? lost.said}</span> : null}
     </span>
   )
 }

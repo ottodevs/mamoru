@@ -285,20 +285,23 @@ const acct = (k: string, rest: string) => `/api/accounts/${encodeURIComponent(k)
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
 
+/** An answer that says that nothing left: a refusal, or Mamoru's own word that it could not (503). The Worker has the same rule (`nothingSent`). */
+const refused = (e: unknown): boolean => e instanceof ApiRequestError && ((e.status >= 400 && e.status < 500) || (e.status === 503 && !!e.code && e.code !== 'OPERATOR_ERROR'))
+
 /**
- * otto/mamoru#680: a signed action, sent once. Only an answer with a word of its own says what came of it. A cut connection, half an
- * answer or a proxy's page do not: it may be on its way, and the flow that sent it looks for it (lib/lost-answer.ts).
+ * otto/mamoru#680: a signed action, sent once. A cut connection, half an answer, a proxy's page or a failure along the way do not say
+ * what came of it: it may be on its way, and the flow that sent it looks for it (lib/lost-answer.ts).
  */
 async function send<T>(path: string, body: unknown): Promise<T> {
-  // The browser may be wrong about being offline, so a small read decides, before anything signed leaves.
+  // The browser may be wrong about being offline, so a small read decides, before anything signed leaves: any answer to it will do.
   if (typeof navigator !== 'undefined' && navigator.onLine === false)
-    await request('/api/config').catch(() => {
-      throw new ApiRequestError(0, { error: 'You are offline. Nothing was sent.', code: 'OFFLINE' })
+    await request('/api/config').catch((e: unknown) => {
+      if (!(e instanceof ApiRequestError || e instanceof SyntaxError)) throw new ApiRequestError(0, { error: 'You are offline. Nothing was sent.', code: 'OFFLINE' })
     })
   try {
     return await post<T>(path, body)
   } catch (e) {
-    if (e instanceof ApiRequestError && (e.status < 500 || (e.code && e.code !== 'OPERATOR_ERROR'))) throw e
+    if (refused(e)) throw e
     throw new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })
   }
 }

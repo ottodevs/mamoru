@@ -11,6 +11,7 @@ import { RECOVERY_CASES, recoveryFixture as recoveryScreensFixture, type Recover
 import { STRATEGY_CASES, strategiesFixture, type StrategyCase } from './strategies.ts'
 import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
+import { ROW } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { savingsMax } from '../lib/withdraw-tiers.ts'
 import { mixSeries, type MixEvent } from '../lib/mix-basket.ts'
@@ -185,13 +186,15 @@ const monadState = {
   ] as OpView[],
 }
 // ?signtwo (dev only, otto/mamoru#470): two signatures waiting: the renewal (due in 10 days) and Leave Monad (its Base
-// step done), so the band says "1 of 2" with the renewal first.
-const signTwo = param('signtwo')
+// step done), so the band says "1 of 2" with the renewal first. ?leavemonad: only Leave Monad.
+const leaveOnly = param('leavemonad')
+const signTwo = param('signtwo') || leaveOnly
 const signTwoApproval = (): Partial<FundingView> => ({
   active: true,
   approval: {
     ...dueApproval().approval!,
     policyId: 'conservador-live-v8',
+    ...(leaveOnly ? { renewDue: false, validUntil: Math.floor(Date.now() / 1000) + 300 * 86_400 } : {}),
     whatsNew: {
       policy: 'base-v8',
       points: ['Your USDC on Monad comes back to your Safe on Base, through Circle (about 15-20 minutes, no fee)', 'Mamoru stops working on Monad: no more money goes there'],
@@ -487,6 +490,7 @@ const liveState = {
       ? movedRange()
       : []) as OpView[],
   n: 0,
+  prepared: '',
   // ?wrongchain: the 150 USDC on Ethereum until the owner moves it (#133).
   ethereumUsdc: '150000000',
   // ?wrongchaineth (#211): 0.05537835 ETH on Ethereum until the owner converts it.
@@ -528,7 +532,7 @@ function fixtureTx(summary: string[]): OwnerTxToSign {
     safeTxHash: `0x${String(liveState.n).padStart(64, 'a')}`,
     summary,
     expiresAt: new Date(Date.now() + 600_000).toISOString(),
-    prepareId: `prep_fixture_${liveState.n}`,
+    prepareId: (liveState.prepared = `prep_fixture_${Date.now().toString(36)}_${liveState.n}`),
   }
 }
 
@@ -551,7 +555,7 @@ function tieredTransfer(): OpView | null {
   const volatile = lp?.amounts?.find((a) => a.token !== 'USDC')?.token
   liveState.n += 1
   const op: OpView = {
-    opId: `own-${liveState.n}-transfer`,
+    opId: `own-${100 + liveState.n}-transfer`,
     kind: 'transfer',
     state: 'submitted',
     updatedAt: new Date().toISOString(),
@@ -587,18 +591,48 @@ if (wtop === 'flight' || wtop === 'done') {
   if (wtop === 'done') Object.assign(op, { state: 'confirmed', txHash: `0x${'b'.repeat(64)}`, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
 }
 
-// ?lost=landed|never (dev only, otto/mamoru#680): the answer to what the owner approved never comes. `landed`: it was taken, and
-// the history has it 6 s later; `never`: it did not arrive.
-const lostAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('lost')
-function answerTo(take: () => OpView): Promise<OpView> {
-  if (!lostAs) return delay(take())
-  if (lostAs === 'landed') setTimeout(take, 6_000)
-  return later(null, 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
+// ?lost=landed|failed|never (dev only, otto/mamoru#680): the answer to what the owner approved never comes. `landed`: it was taken, and
+// the history has it 6 s later, also for a page that is loaded again or another tab; `failed`: so, and it did not go through; `never`:
+// it did not arrive. &olderoperator: its history does not say which approval an operation came from. ?sent=failed: answered, and it did
+// not go through.
+const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
+const lostAs = answerAs?.get('lost') ?? null
+const nameOf = (prepareId: string) => (answerAs?.has('olderoperator') ? {} : { prepareId })
+const LATER_MS = 6_000
+const unanswered = <T>(): Promise<T> => later(null, 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
+function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
+  liveState.n += 1
+  const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, ...nameOf(prepareId), kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }
+  liveState.ops.push(op)
+  return op
 }
-
+function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = liveState.ops): Promise<OpView> {
+  const id = liveState.prepared
+  const amount = kind === 'transfer' ? String(liveState.transferUsdc) : undefined
+  if (answerAs?.get('sent') === 'failed') return delay(didNot(kind, id, amount))
+  const taken = () => {
+    const op = Object.assign(take(), nameOf(id))
+    if (ops !== liveState.ops) ops.push(liveState.ops.pop()!)
+    return op
+  }
+  if (!lostAs) return delay(taken())
+  if (lostAs !== 'never') setTimeout(() => (lostAs === 'failed' ? didNot(kind, id, amount) : taken()), LATER_MS)
+  return unanswered()
+}
+// A page loaded again, or another tab: what was sent before it is in the history too.
+const keptBefore = typeof localStorage === 'undefined' ? null : localStorage.getItem('mamoru:lost-sends')
+if (lostAs && lostAs !== 'never' && typeof localStorage !== 'undefined')
+  setTimeout(() => {
+    for (const l of JSON.parse(keptBefore ?? '[]') as { id: string; kind: string; amountUsdc?: string }[]) {
+      if (!(l.kind in ROW) || liveState.ops.some((o) => o.prepareId === l.id)) continue
+      const kind = ROW[l.kind as keyof typeof ROW]
+      const op = lostAs === 'failed' ? didNot(kind, l.id, l.amountUsdc) : Object.assign(fixtureOp(kind, () => undefined), nameOf(l.id))
+      if (l.amountUsdc) op.amountUsdc = l.amountUsdc
+    }
+  }, LATER_MS)
 function fixtureOp(kind: OpView['kind'], after: () => void): OpView {
   liveState.n += 1
-  const op: OpView = { opId: `op_fixture_${liveState.n}`, kind, state: 'submitted', updatedAt: new Date().toISOString() }
+  const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, kind, state: 'submitted', updatedAt: new Date().toISOString() }
   liveState.ops.push(op)
   setTimeout(() => {
     op.state = 'confirmed'
@@ -783,7 +817,7 @@ export const fixtureClient: ApiClient = {
   activate: (k) => {
     if (fresh && BigInt(liveState.funding.usdc) === 0n) {
       liveState.n += 1
-      const op: OpView = { opId: `op_fixture_${liveState.n}`, kind: 'activate', state: 'proposed', code: 'ARMED', updatedAt: new Date().toISOString() }
+      const op: OpView = { opId: `own-${100 + liveState.n}-activate`, kind: 'activate', state: 'proposed', code: 'ARMED', updatedAt: new Date().toISOString() }
       liveState.ops.push(op)
       setTimeout(() => {
         liveState.funding.usdc = '20000000'
@@ -798,7 +832,7 @@ export const fixtureClient: ApiClient = {
       }, 8000)
       return delay(op)
     }
-    return answerTo(() =>
+    return answerTo('activate', () =>
       fixtureOp('activate', () => {
         const f = liveState.funding
         f.deployed = true
@@ -835,6 +869,7 @@ export const fixtureClient: ApiClient = {
   },
   transfer: () =>
     answerTo(
+      'transfer',
       () =>
         tieredTransfer() ??
         fixtureOp('transfer', () => {
@@ -845,7 +880,7 @@ export const fixtureClient: ApiClient = {
     ),
   stopPrepare: () => delay(fixtureTx(['Revoke every engine grant', 'Close every position', 'Swap cbBTC to USDC. USDC stays in the Safe'])),
   stop: () =>
-    answerTo(() =>
+    answerTo('exit', () =>
       fixtureOp('exit', () => {
         const f = liveState.funding
         f.active = false
@@ -856,13 +891,15 @@ export const fixtureClient: ApiClient = {
   bridgeOutPrepare: () =>
     delay({ ...fixtureTx(['Move 150.00 USDC from Ethereum to this same account on Base', 'You receive 149.98 USDC on Base, in about 2 s', 'Bridge: Across, fee 0.02 USDC. Mamoru pays the Ethereum gas']), chainId: 1, route: { outputUsdc: '149980000', feeUsdc: '20000', fillSec: 2 } }),
   bridgeOut: () => {
+    if (lostAs === 'never') return unanswered()
     liveState.ethereumUsdc = '0'
     liveState.bridge = { enabled: true, route: { state: 'deposited', amountUsdc: '150000000', outputUsdc: '149980000', at: new Date().toISOString(), l1Tx: `0x${'1'.repeat(64)}`, depositId: '1' } }
     setTimeout(() => {
       liveState.bridge = { enabled: true, route: { ...liveState.bridge.route!, state: 'filled', fillTx: `0x${'2'.repeat(64)}`, at: new Date().toISOString() } }
       liveState.funding = { ...liveState.funding, usdc: (BigInt(liveState.funding.usdc) + 149_980_000n).toString() }
     }, 4_000)
-    return delay(liveState.bridge)
+    if (lostAs === 'failed') liveState.bridge = { enabled: true, route: { ...liveState.bridge.route!, state: 'failed' } }
+    return lostAs ? unanswered() : delay(liveState.bridge)
   },
   bridgeOutStatus: () => delay(liveState.bridge),
   ethConvertPrepare: () =>
@@ -943,7 +980,7 @@ export const fixtureClient: ApiClient = {
       ]),
     ),
   renew: () =>
-    answerTo(() =>
+    answerTo('renew', () =>
       fixtureOp('renew', () => {
         liveState.funding.approval = { validUntil: Math.floor(Date.now() / 1000) + 365 * 86_400, renewDue: false, expired: false }
       }),
@@ -951,9 +988,9 @@ export const fixtureClient: ApiClient = {
   // otto/mamoru#428: the operator's own lines for a return home and for the owner sale before it (spec 014, copy C4).
   returnHomePrepare: (_k, home) =>
     delay(fixtureTx(["Revoke the engine's 1 session grant(s) on your Safe on Monad: Mamoru stops working there", `Send 449.55 USDC from your Safe on Monad to your Safe on Base ${home}, through Circle's CCTP (about 15-20 minutes, no fee)`, 'On Base, Mamoru puts it to work in your positions there', 'The MON left for gas stays in this Safe'])),
-  returnHome: () => delay(fixtureOp('exit', () => {})),
+  returnHome: () => answerTo('exit', () => fixtureOp('exit', () => {}), monadState.ops),
   monadSellPrepare: () => delay(fixtureTx(['Sell 120 WMON in your Safe on Monad for at least 3.58 USDC, so all of it can come home'])),
-  monadSell: () => delay(fixtureOp('reduce', () => {})),
+  monadSell: () => answerTo('reduce', () => fixtureOp('reduce', () => {}), monadState.ops),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
   guardianStatus: () => delay(signerWorldOn() ? signerStatus(securityStatus()) : securityStatus()),
   // ?behind: the account takes a wallet's proof, and refuses the add because another network is behind.

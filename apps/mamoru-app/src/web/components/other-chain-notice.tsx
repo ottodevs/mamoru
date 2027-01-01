@@ -5,7 +5,7 @@ import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
-import { lostCopy, NotSent, sendOrFind } from '../lib/lost-answer.ts'
+import { lostCopy, moveBefore, NotSent, sendKept, useLostMove } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
@@ -125,12 +125,14 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const status = useBridgeOut(accountKey)
   const [prepared, setPrepared] = useState<BridgeOutToSign | null>(null)
   const preparedAt = useRef(0)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  const lost = useLostMove(accountKey, 'bridge')
   const route = status.isError ? null : (status.data?.route ?? null)
   const underway = route !== null && UNDERWAY.includes(route.state)
 
   async function prepare() {
+    lost.clear()
     setError(null)
     setBusy('preparing')
     try {
@@ -152,20 +154,18 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     }
     setError(null)
     setBusy('signing')
+    // Which move was there before this one, to tell it from that if its answer is lost (otto/mamoru#680).
+    const before = moveBefore(api, qc, accountKey, 'bridge')
     try {
       const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const view = await sendOrFind({
-        send: () => api.bridgeOut(accountKey, sig),
-        find: async () => api.bridgeOutStatus(accountKey).then((v) => (v.route && v.route.at !== route?.at ? v : null)),
-        preparedAt: preparedAt.current,
-        gone: lostCopy.goneMove,
-        onLost: () => setBusy('checking'),
-      })
+      const what = { id: prepared.prepareId, accountKey, kind: 'bridge' as const, preparedAt: preparedAt.current, ...(await before()) }
+      const view = await sendKept({ api, qc, what, send: () => api.bridgeOut(accountKey, sig) })
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
     } catch (e) {
+      // It ran out; what is said of it is what is kept.
       if (e instanceof NotSent) setPrepared(null)
-      setError(errorText(e))
+      else setError(errorText(e))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.bridgeOut(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
@@ -186,19 +186,19 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
             ))}
           </ul>
           <span className="flex justify-end">
-            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? otherChainCopy.signing : busy === 'checking' ? lostCopy.busy : otherChainCopy.approve}
+            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null || lost.checking}>
+              {lost.checking ? lostCopy.busy : busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
             </button>
           </span>
         </span>
       ) : underway ? null : (
         <span className="flex justify-end">
-          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null}>
-            {busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.move}
+          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null || lost.checking}>
+            {lost.checking ? lostCopy.busy : busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.move}
           </button>
         </span>
       )}
-      {error ? <span className="err block">{error}</span> : null}
+      {(error ?? lost.said) ? <span className="err block">{error ?? lost.said}</span> : null}
     </span>
   )
 }
@@ -215,12 +215,14 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const status = useBridgeOut(accountKey)
   const [prepared, setPrepared] = useState<EthConvertToSign | null>(null)
   const preparedAt = useRef(0)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  const lost = useLostMove(accountKey, 'convert')
   const convert = status.isError ? null : (status.data?.convert ?? null)
   const underway = convert !== null && (convert.state === 'sending' || convert.state === 'unconfirmed')
 
   async function prepare() {
+    lost.clear()
     setError(null)
     setBusy('preparing')
     try {
@@ -242,20 +244,17 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     }
     setError(null)
     setBusy('signing')
+    const before = moveBefore(api, qc, accountKey, 'convert')
     try {
       const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const view = await sendOrFind({
-        send: () => api.ethConvert(accountKey, sig),
-        find: async () => api.bridgeOutStatus(accountKey).then((v) => (v.convert && v.convert.at !== convert?.at ? v : null)),
-        preparedAt: preparedAt.current,
-        gone: lostCopy.goneMove,
-        onLost: () => setBusy('checking'),
-      })
+      const what = { id: prepared.prepareId, accountKey, kind: 'convert' as const, preparedAt: preparedAt.current, ...(await before()) }
+      const view = await sendKept({ api, qc, what, send: () => api.ethConvert(accountKey, sig) })
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
     } catch (e) {
+      // It ran out; what is said of it is what is kept.
       if (e instanceof NotSent) setPrepared(null)
-      setError(errorText(e))
+      else setError(errorText(e))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.bridgeOut(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
@@ -280,19 +279,19 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
             ))}
           </ul>
           <span className="flex justify-end">
-            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? otherChainCopy.signing : busy === 'checking' ? lostCopy.busy : otherChainCopy.approve}
+            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null || lost.checking}>
+              {lost.checking ? lostCopy.busy : busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
             </button>
           </span>
         </span>
       ) : underway ? null : (
         <span className="flex justify-end">
-          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null}>
-            {busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.convert}
+          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null || lost.checking}>
+            {lost.checking ? lostCopy.busy : busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.convert}
           </button>
         </span>
       )}
-      {error ? <span className="err block">{error}</span> : null}
+      {(error ?? lost.said) ? <span className="err block">{error ?? lost.said}</span> : null}
     </span>
   )
 }

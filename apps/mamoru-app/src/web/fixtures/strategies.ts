@@ -157,8 +157,13 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       }
       return delay(tx)
     },
-    strategyMove: () => {
+    strategyMove: (_k, body) => {
       calls.push('move')
+      const unknown = () => no(504, 'SEND_UNKNOWN', 'Mamoru is checking it. Look at your account before you approve again.')
+      if (first && start === 'silent') {
+        first = false
+        return delay(null).then(unknown)
+      }
       const c = take('mix')
       setTimeout(() => {
         signed = true
@@ -166,13 +171,13 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         op.txHash = `0x${'d'.repeat(64)}` as Hex0x
         op.updatedAt = new Date().toISOString()
       }, 4000)
-      const op: OpView = { opId: `own-${c.id}-renew`, kind: 'renew', state: 'submitted', strategyMove: true, choice: { id: c.id, strategy: 'policy', running: true }, updatedAt: new Date().toISOString() }
+      const op: OpView = { opId: `own-${100 + c.id}-renew`, prepareId: body.prepareId, kind: 'renew', state: 'submitted', strategyMove: true, choice: { id: c.id, strategy: 'policy', running: true }, updatedAt: new Date().toISOString() }
       ops = [op, ...base]
       run(c, 4000)
       // Lost on its way back: the history has it.
       if (first && start === 'unsure') {
         first = false
-        return delay(null).then(lost)
+        return delay(null).then(unknown)
       }
       return delay(op)
     },

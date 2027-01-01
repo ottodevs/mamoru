@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys, useOps } from '../api/queries.ts'
-import { knownOps, landed, lostCopy, NotSent, sendOrFind } from './lost-answer.ts'
+import { historyBefore, lostLine, NotSent, sendKept, useLostSends, useSaidHere } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
@@ -67,8 +67,8 @@ export function stepState(step: Pick<LeaveStep, 'done'>, sent: Pick<OpView, 'opI
   return now.state === 'confirmed' ? 'done' : now.state === 'failed' ? 'failed' : 'sent'
 }
 
-/** What each step is in the history of its account. */
-const SENT_AS = { 'monad-sell': 'reduce', 'return-home': 'exit', renew: 'renew' } as const
+/** What each step is when its answer is lost (otto/mamoru#680). */
+const SENT_AS = { 'monad-sell': 'sale', 'return-home': 'return', renew: 'renew' } as const
 
 /** Codes that mean the Monad position is not all USDC yet (or its transaction is on its way): the step waits. */
 const UNWINDING = new Set(['MONAD_UNWIND_PENDING', 'STOP_IN_FLIGHT'])
@@ -89,8 +89,15 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   /** The operation each signature became, as the operator answered the submit. */
   const [sent, setSent] = useState<Partial<Record<LeaveKind, OpView>>>({})
   const [signing, setSigning] = useState<LeaveKind | null>(null)
-  /** otto/mamoru#680: the answer to the step being sent was lost, and Mamoru is looking for it. */
-  const [checking, setChecking] = useState(false)
+  // otto/mamoru#680: the steps whose answer was lost, in this page or in one before it: each waits until it is known.
+  const lostMonad = useLostSends(monadKey)
+  const lostBase = useLostSends(baseKey)
+  const lostOf = useCallback((kind: LeaveKind) => (kind === 'renew' ? lostBase : lostMonad).find((l) => l.kind === SENT_AS[kind]), [lostBase, lostMonad])
+  const isChecking = useCallback((kind: LeaveKind): boolean => {
+    const l = lostOf(kind)
+    return !!l && !l.gone
+  }, [lostOf])
+  useSaidHere(open ? steps.map((s) => lostOf(s.kind)?.id) : [])
   const asking = useRef(new Set<LeaveKind>())
   const monadOps = useOps(monadKey, open).data?.ops
   const baseOps = useOps(baseKey, open).data?.ops
@@ -123,8 +130,9 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   const preparable = useCallback((): LeaveKind[] => {
     const monad = steps.find((s) => s.chain === 'monad' && !isDone(s))
     const base = steps.find((s) => s.chain === 'base' && !isDone(s))
-    return [...(monad && !monad.waiting && stateOf(monad) === 'open' ? [monad.kind] : []), ...(base && stateOf(base) === 'open' ? [base.kind] : [])]
-  }, [isDone, stateOf, steps])
+    const ready = (s: LeaveStep) => stateOf(s) === 'open' && !isChecking(s.kind)
+    return [...(monad && !monad.waiting && ready(monad) ? [monad.kind] : []), ...(base && ready(base) ? [base.kind] : [])]
+  }, [isChecking, isDone, stateOf, steps])
 
   // An operation that failed after it was sent: the step is open again and says so; nothing is counted as done.
   const failed = steps.filter((s) => stateOf(s) === 'failed').map((s) => s.kind).join(',')
@@ -147,7 +155,7 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   const approve = useCallback(
     async (kind: LeaveKind) => {
       const cur = held[kind]
-      if (signing || cur?.preparing || sent[kind]) return
+      if (signing || cur?.preparing || sent[kind] || isChecking(kind)) return
       if (!cur?.tx) return void prepare(kind)
       if (expired(cur.tx)) {
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))
@@ -156,34 +164,37 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
         return
       }
       setSigning(kind)
+      const accountKey = kind === 'renew' ? baseKey : monadKey
+      const before = historyBefore(api, qc, accountKey)
       try {
         const sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(baseKey)))
-        const key = kind === 'renew' ? baseKey : monadKey
-        const known = knownOps(qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(key))?.ops)
-        const since = Date.now()
-        const op = await sendOrFind({
+        const op = await sendKept({
+          api,
+          qc,
+          what: { id: cur.tx.prepareId, accountKey, kind: SENT_AS[kind], preparedAt: cur.at ?? Date.now(), ...(await before()) },
           send: () => (kind === 'monad-sell' ? api.monadSell(monadKey, sig) : kind === 'return-home' ? api.returnHome(monadKey, sig) : api.renew(baseKey, sig)),
-          find: async () => landed((await api.ops(key)).ops, { kind: SENT_AS[kind], known, since }),
-          preparedAt: cur.at ?? since,
-          gone: lostCopy.goneMove,
-          onLost: () => setChecking(true),
         })
         setSent((x) => ({ ...x, [kind]: op }))
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))
       } catch (e) {
-        setHeld((h) => ({ ...h, [kind]: { tx: e instanceof NotSent ? null : cur.tx, at: cur.at, preparing: false, error: said(e) } }))
+        // It ran out, and is prepared again; what is said of it is what is kept.
+        setHeld((h) => ({ ...h, [kind]: e instanceof NotSent ? { ...EMPTY } : { tx: cur.tx, at: cur.at, preparing: false, error: said(e) } }))
       } finally {
         setSigning(null)
-        setChecking(false)
         refresh()
       }
     },
-    [api, baseKey, held, monadKey, prepare, qc, refresh, sent, signing],
+    [api, baseKey, held, isChecking, monadKey, prepare, qc, refresh, sent, signing],
   )
 
   const total = steps.length
   const doneCount = steps.filter(isDone).length
-  return { held, signing, checking, approve, isDone, isSent, total, doneCount, finished: doneCount === total }
+  /** What was said of a step that did not arrive, or of one that failed. */
+  const errorOf = (kind: LeaveKind): string | null => {
+    const l = lostOf(kind)
+    return held[kind]?.error ?? (l?.gone ? lostLine(l) : null)
+  }
+  return { held, signing, isChecking, errorOf, approve, isDone, isSent, total, doneCount, finished: doneCount === total }
 }
 
 export type LeaveMonad = ReturnType<typeof useLeaveMonad>

@@ -108,17 +108,25 @@ export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFet
  */
 const sendUnknown = (c: Context) => apiError(c, 504, 'Mamoru is checking it. Look at your account before you approve again.', 'SEND_UNKNOWN')
 
-/**
- * Whether an answer is the operator's own: each of its refusals carries a code. Its unexpected error, and what stands in front of
- * it (a tunnel, a proxy), do not say whether the transaction left.
- */
-export function operatorsWord(text: string): boolean {
+/** The code of an answer of the operator. None: something in front of it answered (a tunnel, a proxy). */
+function codeOf(text: string): string | null {
   try {
     const v = JSON.parse(text) as { code?: unknown } | null
-    return typeof v?.code === 'string' && v.code !== 'OPERATOR_ERROR'
+    return typeof v?.code === 'string' ? v.code : null
   } catch {
-    return false
+    return null
   }
+}
+
+/**
+ * otto/mamoru#680: whether the answer to a submit says that nothing left. The operator refuses with a 4xx, or a 503 when it could not
+ * check or is not ready, before it writes the operation down or sends it. Its other failures carry a code too (502 BRIDGE_FAILED), but
+ * come from sending, or from what it did after, and its unexpected error (OPERATOR_ERROR) from anywhere: they do not say it. The app
+ * has the same rule (web/api/client.ts `send`).
+ */
+export function nothingSent(answer: { status: number; text: string }): boolean {
+  const code = codeOf(answer.text)
+  return ((answer.status >= 400 && answer.status < 500) || answer.status === 503) && code !== null && code !== 'OPERATOR_ERROR'
 }
 
 const tooLarge = (c: Context) => apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
@@ -590,8 +598,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       }
       const instead = await then?.(r)
       if (instead) return instead
-      if (sends && !ok && !operatorsWord(r.text)) {
-        console.error(`operator call answered ${r.status} without its own word`)
+      if (sends && !ok && !nothingSent(r)) {
+        console.error(`operator answered ${r.status} ${codeOf(r.text) ?? 'with no code'} to a submit: what came of it is not known`)
         return sendUnknown(c)
       }
       const out = await answerWithCredentials(c, approvals, by, r)

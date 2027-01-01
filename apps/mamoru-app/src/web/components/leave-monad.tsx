@@ -40,9 +40,10 @@ export function LeaveMonadFlow({ baseKey, monadKey, home, view, steps, open, set
             const sent = flow.isSent(s)
             const h = flow.held[s.kind]
             const lines = h?.tx?.summary ?? s.summary
-            const busy = sent ? leaveMonadCopy.sending : flow.signing === s.kind ? (flow.checking ? lostCopy.busy : leaveMonadCopy.signing) : h?.preparing ? leaveMonadCopy.preparing : null
+            const error = flow.errorOf(s.kind)
+            const busy = sent ? leaveMonadCopy.sending : flow.isChecking(s.kind) ? lostCopy.busy : flow.signing === s.kind ? leaveMonadCopy.signing : h?.preparing ? leaveMonadCopy.preparing : null
             // The return home waits for the sale before it; any step waits while another one is at the passkey.
-            const blocked = sent || flow.signing !== null || !!h?.preparing || (s.kind === 'return-home' && steps.some((x) => x.kind === 'monad-sell' && !flow.isDone(x)))
+            const blocked = sent || flow.isChecking(s.kind) || flow.signing !== null || !!h?.preparing || (s.kind === 'return-home' && steps.some((x) => x.kind === 'monad-sell' && !flow.isDone(x)))
             return (
               <section key={s.kind} className="grid gap-2 border-t border-wash pt-2" data-testid={`leave-step-${s.kind}`} data-done={done}>
                 <span className="flex items-baseline justify-between gap-2">
@@ -60,7 +61,7 @@ export function LeaveMonadFlow({ baseKey, monadKey, home, view, steps, open, set
                         <li key={l}>{l}</li>
                       ))}
                     </ul>
-                    {h?.error ? <span className="err block">{h.error}</span> : s.waiting === 'unwinding' ? <span className="sub block">{leaveMonadCopy.unwinding}</span> : null}
+                    {error ? <span className="err block">{error}</span> : s.waiting === 'unwinding' ? <span className="sub block">{leaveMonadCopy.unwinding}</span> : null}
                     <span className="flex justify-end">
                       <button type="button" className="cta" onClick={() => void flow.approve(s.kind)} disabled={blocked || !!s.waiting} data-testid={`leave-approve-${s.kind}`}>
                         {busy ?? leaveMonadCopy.approve(s.kind)}

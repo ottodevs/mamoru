@@ -1,8 +1,10 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import type { StrategyView } from '@mamoru/domain'
+import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
+import { lostCopy, lostSends } from '../../src/web/lib/lost-answer.ts'
 import { approveStrategy, askToSign, outcomeOf, pendingApproval, type Asked } from '../../src/web/lib/strategy-approve.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
@@ -12,7 +14,7 @@ const PROOF = { credentialId: 'Y3JlZA', authenticatorData: 'YQ', clientDataJSON:
 const soon = () => new Date(Date.now() + 300_000).toISOString()
 const assertion = (askedAt = Date.now(), expiresAt = soon()): Asked => ({ strategy: 'vault', of: 'vault', askedAt, challenge: { challenge: 'YQ', token: 't0', rpId: 'localhost', expiresAt, credentialIds: ['Y3JlZA'] } })
 const input = { policyId: MIX_POLICY } as never
-const transaction = (): Asked => ({ strategy: 'mix', of: '0x01', askedAt: Date.now(), terms: ['It opens no position in any pool'], pauseEnds: false, tx: { safe: '0x5a7e', chainId: 8453, safeTxHash: '0x01', summary: [], expiresAt: soon(), prepareId: 'p0', strategyMove: input } })
+const transaction = (): Asked => ({ strategy: 'mix', of: '0x01', askedAt: Date.now(), gotAt: Date.now(), terms: ['It opens no position in any pool'], pauseEnds: false, tx: { safe: '0x5a7e', chainId: 8453, safeTxHash: '0x01', summary: [], expiresAt: soon(), prepareId: 'p0', strategyMove: input } })
 const seen = (id: number, strategy: 'vault' | 'policy'): StrategyView => {
   const c = { id, strategy, policyId: strategy === 'policy' ? MIX_POLICY : null, approvedAt: soon() }
   return { choice: c, keptPools: false, choices: [c] }
@@ -27,9 +29,9 @@ function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView
     sent.push([kind, body])
     return answer()
   }
-  const api = { strategyChoose: send('choose'), strategyMove: send('move') } as unknown as ApiClient
+  const api = { strategyChoose: send('choose'), strategyMove: send('move'), ops: async () => ({ ops: [] }) } as unknown as ApiClient
   const run = approveStrategy({
-    api, accountKey: 'k', asked, before: over.before ?? 0, signal: over.signal ?? new AbortController().signal, sign: over.sign ?? (async () => PROOF),
+    api, qc: new QueryClient(), accountKey: 'k', asked, before: over.before ?? 0, signal: over.signal ?? new AbortController().signal, sign: over.sign ?? (async () => PROOF),
     read: async () => {
       reads++
       return after
@@ -41,6 +43,8 @@ const refuse = (status: number, code?: string) => () => Promise.reject(new ApiRe
 const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 const yes = async () => ({ state: 'submitted' })
 const unsure = (message: string) => ({ ok: false as const, sent: true as const, unsure: true as const, message })
+
+afterEach(() => lostSends.forget())
 
 describe('an assertion', () => {
   test('is sent with the choice and its token, and is done once the Worker has it', async () => {
@@ -77,8 +81,18 @@ describe('the first 70 / 30', () => {
     expect(result).toEqual({ ok: true, sent: true })
     expect(sent).toEqual([['move', { prepareId: 'p0', ...PROOF, strategyMove: input }]])
   })
-  test('whose answer was lost may not have left, even if the choice was kept', async () => {
-    expect((await world(transaction(), lost, seen(1, 'policy'))).result).toEqual(unsure(copy.unsure))
+  // otto/mamoru#680: it was said that Mamoru was checking it, and nothing looked.
+  test('whose answer was lost is looked for, and nobody says before that what came of it', async () => {
+    const { result, reads } = await world(transaction(), refuse(504, 'SEND_UNKNOWN'), seen(1, 'policy'))
+    expect(result).toEqual({ ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking.strategy })
+    expect(reads).toBe(0)
+    expect(lostSends.get('k')).toMatchObject([{ id: 'p0', kind: 'strategy', after: 0 }])
+    expect(lostSends.checking('k', 'strategy')).toBe(true)
+  })
+  test('that was answered, or refused, leaves nothing to look for', async () => {
+    await world(transaction(), yes, seen(1, 'policy'))
+    await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE)
+    expect(lostSends.get('k')).toEqual([])
   })
   test('that did not run is never called done, even if the choice was kept', async () => {
     const failed = async () => ({ state: 'failed' })
