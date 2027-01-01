@@ -2143,6 +2143,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // and what it is asked come with this visit's own (`mine`), and a read that failed is none.
   const sessionRead = !!sessionData && !fromKept('session', session.dataUpdatedAt)
   const mine = sessionRead ? sessionData : undefined
+  // What the last visit's page had keeps its place, off, so nothing moves when this visit's session is in; one that cannot be read has none.
+  const placed = mine ?? (session.isError ? undefined : sessionData)
   const vsIdle = useVsIdle(accountKey, sessionData?.vsBenchmarks === true)
   const vsKept = fromKept('vsIdle', vsIdle.dataUpdatedAt)
   const vsShown = useVsIdleShown({ ...vsIdle, kept: vsKept })
@@ -2271,7 +2273,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const apy = useApy()
   const armed = activationLive(opList)
   // A renewal the owner signed is on its way: the row that asks for it steps aside until it settles.
-  const renewing = checking('renew') || checking('strategy') || opList.some((o) => o.kind === 'renew' && !TERMINAL.has(o.state))
+  // otto/mamoru#682: one of an earlier visit may be over by now. It holds the row back until this visit's history is in, or fails to come.
+  const sentRenewal = opList.find((o) => o.kind === 'renew' && !TERMINAL.has(o.state))?.opId ?? null
+  const renewing = checking('renew') || checking('strategy') || (sentRenewal !== null && !(opsKept && ops.isError))
   const renewAsk = renewAskFor(read, renewing)
   useEffect(() => {
     if (renewAsk && !askedBefore(renewAsk)) setRenewAsked(true)
@@ -2286,7 +2290,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const [signed, setSigned] = useState<{ key: string; opId: string } | null>(null)
   const approvalKey = read?.approval ? approvalRowKey(read.approval) : null
   const markSigned = useCallback((key: string, opId: string) => setSigned({ key, opId }), [])
-  const inFlightRenew = opList.find((o) => o.kind === 'renew' && !TERMINAL.has(o.state))?.opId ?? null
+  // Not one of an earlier visit: the approval shown now may be the one after it.
+  const inFlightRenew = opsKept ? null : sentRenewal
   useEffect(() => {
     if (!inFlightRenew) return
     setRenewAsked(false)
@@ -2301,11 +2306,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Stopped after running: the Working card offers the restart where Stop was, so no Start row too.
   // otto/mamoru#238: a chain read knows nothing of the engine (`active` false is "not known"): no Start, no Stop, no restart.
   const fromChain = f?.source === 'chain'
-  // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that the header's button would open on.
-  const onCopy = useRef(false)
-  if (dialog !== 'withdraw') onCopy.current = false
-  else if (kept) onCopy.current = true
-  else if (!liveDown && !fromChain) onCopy.current = false
+  const [onCopy, setOnCopy] = useState(false)
   // Positions not read: no Working card ("nothing placed" would be a claim) and no rates, only the idle money.
   const noPositions = fromChain && f?.chainRead?.positions !== 'listed'
   const stopped = !!read && !fromChain && !read.active && whole!.f.positions.length === 0 && !inFlight && ranBefore
@@ -2367,7 +2368,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Base sleeve only: the card, its copy and the reads below are about Base and the chains it watches.
   const depositFirstOn = sessionData?.depositFirst === true && chain.chainId === BASE_SLEEVE.chainId
   // otto/mamoru#202: two Max options on Withdraw and its progress in the notice area; off, today's screen.
-  const withdrawTiersOn = withdrawTiersFor(sessionData?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
+  const withdrawTiersOn = withdrawTiersFor((kept ? placed : mine)?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
   const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
   const otherChains = useOtherChains(otherKey)
   const bridgeOut = useBridgeOut(otherKey)
@@ -2583,9 +2584,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || lostSends.checking(accountKey, 'transfer') }
+  // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that this button would open on.
+  const waitsOnCopy = dialog === 'withdraw' && (kept || (onCopy && actionsOff.withdrawOff))
+  if (waitsOnCopy !== onCopy) setOnCopy(waitsOnCopy)
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
-  const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
+  const report = tab === 'portfolio' && placed?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} off={!sessionRead} /> : undefined
   // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no actions, banners, notices or signatures.
   const quiet = tab === 'stats' || !!exampleFrame
   const engineStatusShown = whole ? shownStatus(plan, whole.f, rejoin) : null
@@ -2618,7 +2622,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   })
   const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
   // otto/mamoru#202 (withdraw_tiers): the withdrawal the owner signed, in the notice area while it settles.
-  const tierWithdrawal = withdrawTiersOn ? withdrawInFlight(opsNow) : null
+  const tierWithdrawal = withdrawTiersOn && sessionRead ? withdrawInFlight(opsNow) : null
   const note = (key: string, body: ReactNode, testid = 'frame-note') => (
     <div key={key} className="wc-note" data-testid={testid}>
       {body}
@@ -2847,7 +2851,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
               </div>
             )}
           </Modal>
-          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} kept={onCopy.current ? { ...(kept ? { ago: ageOf(funding.dataUpdatedAt) } : {}), ...(liveDown ? { off: homeCopy.noReading } : fromChain ? { off: homeCopy.withdrawalsPaused } : {}) } : null} />
+          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} kept={waitsOnCopy ? { ...(kept ? { ago: ageOf(funding.dataUpdatedAt) } : {}), ...(liveDown ? { off: homeCopy.noReading } : fromChain ? { off: homeCopy.withdrawalsPaused } : {}) } : null} />
           {read ? (
             <>
               <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />

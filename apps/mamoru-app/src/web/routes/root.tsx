@@ -1,11 +1,11 @@
 import { Link, Outlet } from '@tanstack/react-router'
-import { Suspense, useEffect, useRef, useState } from 'react'
+import { Component, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { SessionView } from '@mamoru/domain'
 import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
-import { forgetKept, onKeptGone, onKeptOver, sessionAgain } from '../lib/kept.ts'
+import { forgetKept, onKeptGone, onKeptOver, openWithout, sessionAgain } from '../lib/kept.ts'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
 import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
@@ -16,6 +16,7 @@ import { Brand } from '../components/ui.tsx'
 const LockScreen = lazyPreload(() => import('../components/settings-menu.tsx').then((m) => m.LockScreen))
 
 export function RootLayout() {
+  const qc = useQueryClient()
   return (
     <div className="flex min-h-dvh flex-col pt-[env(safe-area-inset-top)]">
       {import.meta.env.VITE_FIXTURES === '1' ? (
@@ -29,11 +30,29 @@ export function RootLayout() {
       ) : null}
       <OpsViewBanner />
       <Toast />
-      <LockGate />
+      <WithoutKept qc={qc}>
+        <LockGate />
+      </WithoutKept>
       {/* Last: a sibling before the page would shift its ids (useId follows the tree path). */}
       <PasskeyProblemHost />
     </div>
   )
+}
+
+/**
+ * otto/mamoru#682: a page that breaks on what the browser kept opens again without it, in the same visit. What breaks with nothing kept
+ * on it goes on to the router, as ever.
+ */
+class WithoutKept extends Component<{ qc: QueryClient; children: ReactNode }, { broke: { error: unknown; again: boolean } | null }> {
+  override state: { broke: { error: unknown; again: boolean } | null } = { broke: null }
+  static getDerivedStateFromError = (error: unknown) => ({ broke: { error, again: false } })
+  override componentDidCatch(error: unknown) {
+    this.setState({ broke: openWithout(this.props.qc) ? null : { error, again: true } })
+  }
+  override render() {
+    if (this.state.broke?.again) throw this.state.broke.error
+    return this.state.broke ? null : this.props.children
+  }
 }
 
 /**
@@ -57,15 +76,12 @@ function LockGate() {
       }),
     [qc],
   )
-  // otto/mamoru#682: signed out in another tab, or another account there: this one reads its session again too. So does a page
-  // whose kept session is over and was not read since, but that one holds nothing back: its read may take minutes to end on a
-  // connection that does not answer, and the page is meanwhile the one of any opening with no session read.
+  // otto/mamoru#682: signed out in another tab, or another account there: this one drops its reads and reads its session again. So does a
+  // page whose kept session or balance is over and was not read since. Nothing is held back for it: that read may take minutes to end on
+  // a connection that does not answer, and the page is meanwhile the one of any opening with no session read.
   useEffect(() => {
-    const again = () => {
-      setResync(true)
-      void afterForeignLockChange(qc, 'unlocked').finally(() => setResync(false))
-    }
-    const stops = [onKeptGone(() => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey, again), onKeptOver(qc, () => void afterForeignLockChange(qc, 'unlocked'))]
+    const again = () => void afterForeignLockChange(qc, 'unlocked')
+    const stops = [onKeptGone(() => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey, again), onKeptOver(qc, again)]
     return () => stops.forEach((stop) => stop())
   }, [qc])
   // A session read in error keeps the gate closed even with an earlier answer cached.

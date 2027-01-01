@@ -1,4 +1,4 @@
-import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
+import { overCap, PRODUCTION_BANNER, SESSION_MARK, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ApiRequestError, type ApiClient, type VsIdleView } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
@@ -240,6 +240,12 @@ const read = <T>(name: 'session' | 'funding' | 'ops', value: () => T): Promise<T
   new Promise((done) => setTimeout(done, Number(lateBy[name] ?? slowReadsMs))).then(() => (downNow(name) ? Promise.reject(new ApiRequestError(503, { error: 'Mamoru is not answering.', code: 'OPERATOR_UNAVAILABLE' })) : delay(value())))
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
 const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+/** otto/mamoru#682: as the Worker does, the session says its mark and the browser holds it. */
+const marked = (s: SessionView): SessionView => {
+  if (!param('kept') || typeof document === 'undefined') return s
+  document.cookie = `__Host-${SESSION_MARK}=fixture; Path=/; Secure; SameSite=Lax; Max-Age=2592000`
+  return { ...s, mark: 'fixture' }
+}
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
@@ -731,7 +737,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 
 export const fixtureClient: ApiClient = {
   config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
-  session: () => read('session', () => (liveState.owner ? sessionNow() : null)),
+  session: () => read('session', () => (liveState.owner ? marked(sessionNow()) : null)),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
   apy: () =>

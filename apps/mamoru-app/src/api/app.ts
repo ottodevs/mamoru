@@ -8,7 +8,7 @@ import { apiError } from './errors.ts'
 import { ApproversUnread } from './accounts/approver.ts'
 import { strategyMoveGuards } from './accounts/strategy-move.ts'
 import { strategyRoutes } from './accounts/strategy.ts'
-import { DeviceSessionAuth } from './auth/device-session.ts'
+import { DeviceSessionAuth, markOf } from './auth/device-session.ts'
 import { renewalEpoch } from './accounts/session-owners.ts'
 import { signIn } from './auth/routes.ts'
 import { supportSignIn } from './auth/support-link.ts'
@@ -136,7 +136,7 @@ export function createApp(options: AppOptions = {}) {
     if (!session) return apiError(c, 401, 'No session yet. It starts with onboarding.', 'AUTH_REQUIRED')
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
-    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, ...((await passkeyBackupTicked(c.env.DB, account.account_key, account.passkey_credential_id)) ? { passkeyBackup: true } : {}), passkeyRef: await passkeyRef(account.passkey_credential_id), address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
+    const view: SessionView = { ...session, ...(session.readOnly ? {} : { mark: await markOf(c.var.settings.sessionSecret, session.userId) }), ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, ...((await passkeyBackupTicked(c.env.DB, account.account_key, account.passkey_credential_id)) ? { passkeyBackup: true } : {}), passkeyRef: await passkeyRef(account.passkey_credential_id), address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
     // otto/mamoru#544: the component catalogue is beta only, whatever the flag scope says. Fail-closed: only the exact beta host.
     if (envOfHostname(new URL(c.req.url).hostname) !== 'beta') delete view.kitchenSink
     return c.json(view)

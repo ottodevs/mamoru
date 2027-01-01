@@ -4,8 +4,7 @@ import { conservadorV1 } from '@mamoru/policy'
 import { recoveryKit } from '@mamoru/account/recovery'
 import type { AppEnv } from '../context.ts'
 import { accountNotFound, apiError } from '../errors.ts'
-import { deleteCookie } from 'hono/cookie'
-import { SESSION_COOKIE } from '../auth/device-session.ts'
+import { clearSession } from '../auth/device-session.ts'
 import { acknowledgeRecovery, accountByCredential, accountOfUser, cleanTransports, insertAccount, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { ownedSleeve } from '../sleeves.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
@@ -153,7 +152,7 @@ onboarding.post('/owner', async (c) => {
     if (!(await insertPending(db, pending))) {
       if (!current) {
         await db.prepare('DELETE FROM users WHERE user_id = ?').bind(session.userId).run()
-        deleteCookie(c, SESSION_COOKIE, { prefix: 'host', path: '/', secure: true })
+        clearSession(c)
       }
       return notRegistered(c, 'credential id already waiting (race)')
     }
@@ -182,7 +181,7 @@ onboarding.post('/owner', async (c) => {
     // Lost a race for the same credential id: take back the user row and the cookie this request just made.
     if (!current) {
       await db.prepare('DELETE FROM users WHERE user_id = ?').bind(session.userId).run()
-      deleteCookie(c, SESSION_COOKIE, { prefix: 'host', path: '/', secure: true })
+      clearSession(c)
     }
     return notRegistered(c, 'credential id already registered (race)')
   }

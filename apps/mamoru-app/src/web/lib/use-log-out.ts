@@ -3,7 +3,7 @@ import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-q
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys } from '../api/queries.ts'
 import { showToast } from '../components/toast.tsx'
-import { forgetKept } from './kept.ts'
+import { forgetKept, forgetMark } from './kept.ts'
 import { clearLock } from './lock.ts'
 import { lostSends } from './lost-answer.ts'
 import { forgetRuns } from './signer-run.ts'
@@ -53,7 +53,8 @@ export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unkn
   lostSends.forget()
   await qc.cancelQueries({ queryKey: queryKeys.session })
   qc.setQueryData(queryKeys.session, null)
-  // After the session: nothing is kept again without one.
+  // After the session: nothing is kept again without one, by this tab or another.
+  forgetMark()
   forgetKept()
   // Every read in flight is cancelled and the account's reads dropped before the unlock and the navigation: a rejection or a slow step
   // there leaves nothing of the account behind (and none ends later and writes back).

@@ -3,6 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useReducer, useState, useSyncExternalStore } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { fromKept } from './kept.ts'
 import { onForeignLockChange } from './lock.ts'
 import { usd } from './money.ts'
 import { opLine } from './ops.ts'
@@ -353,7 +354,9 @@ async function shown(api: ApiClient, qc: QueryClient, l: LostSend, said: Extract
   if ('op' in said) {
     if (isMove(l.kind) || said.op.kind !== ROW[l.kind]) return null
     const queryKey = queryKeys.ops(k)
-    const had = await qc.ensureQueryData({ queryKey, queryFn: () => api.ops(k) }).catch(() => null)
+    const read = { queryKey, queryFn: () => api.ops(k) }
+    // The lines of an earlier visit (otto/mamoru#682) are not the history that it is added to.
+    const had = await (fromKept('ops', qc.getQueryState(queryKey)?.dataUpdatedAt ?? 0) ? qc.fetchQuery(read) : qc.ensureQueryData(read)).catch(() => null)
     if (mine !== epoch) return null
     if (had) qc.setQueryData<{ ops: OpView[] }>(queryKey, (v = had) => ({ ...v, ops: [...v.ops.filter((o) => o.opId !== said.op.opId), said.op] }))
     again(queryKeys.ops(k), queryKeys.funding(k), ...(l.kind === 'strategy' ? [queryKeys.strategy(k)] : []))

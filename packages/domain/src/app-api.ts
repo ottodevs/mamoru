@@ -29,9 +29,17 @@ export type AppConfig = {
   chainReads?: Record<string, { addresses: number; domains: number }>
 }
 
+/**
+ * otto/mamoru#682: set and cleared with the session cookie, and for the page to read: whose session this browser has now, without asking. It
+ * says nothing of them (SessionView.mark, a keyed hash of the user) and opens nothing.
+ */
+export const SESSION_MARK = 'mamoru_mark'
+
 // GET /api/session -> 200 SessionView | 401
 export type SessionView = {
   userId: string
+  /** otto/mamoru#682: what the cookie SESSION_MARK holds while this session is the browser's. Absent in an /ops view. */
+  mark?: string
   email?: string
   /** The Base account: the default sleeve, what every screen opens on. */
   accountKey?: string

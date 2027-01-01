@@ -22,8 +22,9 @@
 .tr-btn:not(:disabled):active { background-size: 100% 100%; color: var(--color-paper); transform: translateY(2px); border-bottom-width: 2px; transition-duration: var(--t-press); }
 .tr-btn:disabled { opacity: .45; cursor: not-allowed; }
 .tr-rep { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); }
+.tr-rep:disabled { opacity: .45; cursor: not-allowed; }
 .tr-rep span { border-bottom: 1.5px solid transparent; padding-bottom: 2px; }
-@media (hover: hover) and (pointer: fine) { .tr-rep:hover span { border-bottom-color: var(--color-ink); } }
+@media (hover: hover) and (pointer: fine) { .tr-rep:not(:disabled):hover span { border-bottom-color: var(--color-ink); } }
 .tr-btn:focus-visible, .tr-rep:focus-visible, .tr-eye:focus-visible, .tr-pill:focus-visible, .tr-tabs button:focus-visible, .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 
 /* Two near-equal columns; the chart runs from the TOTAL VALUE line to the APR labels (v32). */

@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { FundingView, OpView, SessionView } from '@mamoru/domain'
 import { QueryClient } from '@tanstack/react-query'
+import { ApiRequestError } from '../../src/web/api/client.ts'
 import { queryKeys, vsIdleShown, vsIdleOldSince } from '../../src/web/api/queries.ts'
 import { lockNow } from '../../src/web/components/settings-menu.tsx'
 import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
-import { dashboardV23TwoVaults, rowanFunding, withStuckTransfer } from '../../src/web/fixtures/money.ts'
+import { dashboardV23, dashboardV23TwoVaults, rowanFunding, withStuckTransfer } from '../../src/web/fixtures/money.ts'
 import { rowanAfterMove } from '../../src/web/fixtures/rowan-after.ts'
+import { strategyFunding } from '../../src/web/fixtures/strategies.ts'
 import { historyRows, lastLines } from '../../src/web/lib/history.ts'
-import { SESSION_REFRESH_AFTER_SECONDS, SESSION_TTL_SECONDS } from '../../src/api/auth/device-session.ts'
-import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, openKept, OPENING_KEY, SESSION_MS, sessionAgain, settleKept } from '../../src/web/lib/kept.ts'
+import { forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, openKept, openWithout, OPENING_KEY, sessionAgain, settleKept } from '../../src/web/lib/kept.ts'
 import { LOCK_KEY } from '../../src/web/lib/lock.ts'
-import { historyBefore } from '../../src/web/lib/lost-answer.ts'
+import { approveOnce } from '../../src/web/lib/lost-answer.ts'
 import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
 import { afterForeignLockChange } from '../../src/web/routes/root.tsx'
+import { jar } from './mark.ts'
 
 // otto/mamoru#682: what the browser keeps between two visits, what it never does, and when it goes.
 
@@ -28,17 +30,21 @@ const fake = () => {
 const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
 const put = (value: Storage | undefined, was?: PropertyDescriptor) =>
   value ? Object.defineProperty(globalThis, 'localStorage', { value, configurable: true, writable: true }) : was ? Object.defineProperty(globalThis, 'localStorage', was) : Reflect.deleteProperty(globalThis, 'localStorage')
+const MARK = 'mark-5a7e'
+let cookies: ReturnType<typeof jar>
 beforeEach(() => {
   put(fake())
+  cookies = jar(MARK)
   // Nothing kept: this visit's reads are its own.
   openKept(new QueryClient())
 })
 afterEach(() => {
   forgetKept()
   put(undefined, real)
+  cookies.back()
 })
 
-const session = (over: Partial<SessionView> = {}): SessionView => ({ userId: 'u_5a7e', email: 'somebody@example.com', accountKey: KEY, address: SAFE, passkeyRef: 'ref-5a7e', strategies: true, sleeves: [{ accountKey: KEY, chainId: 8453, chain: 'Base', address: SAFE }], ...over })
+const session = (over: Partial<SessionView> = {}): SessionView => ({ userId: 'u_5a7e', mark: MARK, email: 'somebody@example.com', accountKey: KEY, address: SAFE, passkeyRef: 'ref-5a7e', strategies: true, sleeves: [{ accountKey: KEY, chainId: 8453, chain: 'Base', address: SAFE }], ...over })
 const funding = (over: Partial<FundingView> = {}) => ({ address: SAFE, deployed: true, block: 1, usdc: '85080000', eth: '0', capUsdc: '1000000000', cbbtc: '0', gasReserveWei: '0', active: true, positions: [], ...over }) as unknown as FundingView
 const op = (n: number, over: Partial<OpView> = {}) => ({ opId: `own-${n}-transfer`, kind: 'transfer', state: 'confirmed', amountUsdc: '1000000', to: SAFE, updatedAt: new Date(T0 - 86_400_000 + n * 60_000).toISOString(), txHash: `0x${n}`, ...over }) as unknown as OpView
 const ops = (n: number) => Array.from({ length: n }, (_, i) => op(i + 1)).reverse()
@@ -93,12 +99,29 @@ describe('the next visit opens painted (#682)', () => {
     expect(back[0]!.to as string).toBe('0x5a7e…5a7e')
   })
 
-  test('nor the account on another network, nor where money on its way goes', () => {
-    for (const f of [rowanFunding('flight'), rowanAfterMove(), withStuckTransfer(), dashboardV23TwoVaults()]) {
-      keepAccount(visited({ funding: f }), KEY, lastLines)
-      const whole = [f.address, ...f.money!.chains.map((c) => c.safe), ...f.money!.inFlight.flatMap((t) => (t.recipient ? [t.recipient] : []))]
-      expect(whole.filter((a) => stored()!.toLowerCase().includes(a.toLowerCase()))).toEqual([])
+  test('nor any other whole address, wherever it is: only of a pool, a vault or a token, which are public', () => {
+    const PUBLIC = new Set(['pool', 'vault', 'token'].map((n, i) => [n, `0x${String(i + 1).repeat(40)}`] as const).map(([, a]) => a))
+    const [pool, vault, token] = [...PUBLIC]
+    const paid = [op(1, { from: SAFE, vaultOut: [{ vault, amountUsdc: '1' }], unwind: [{ pool, tokenId: '1', bps: 1 }], swapBack: [{ token, pool }] } as never), op(2, { note: `it went to ${SAFE}.`, others: [SAFE] } as never)]
+    for (const f of [rowanFunding('flight'), rowanAfterMove(), withStuckTransfer(), dashboardV23(), dashboardV23TwoVaults(), strategyFunding('mix')]) {
+      keepAccount(visited({ funding: f, ops: paid }), KEY, lastLines)
+      const whole = new Set(stored()!.match(/0x[0-9a-f]{40}(?![0-9a-f])/gi))
+      expect([...whole].sort()).toEqual([...PUBLIC].sort())
     }
+  })
+
+  test('nor the name of whom it paid', () => {
+    keepAccount(visited({ ops: [op(1, { to: 'somebody.eth' as never })] }), KEY, lastLines)
+    expect(stored()).not.toContain('somebody')
+    expect(historyRows(next().qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(KEY))!.ops)).toHaveLength(1)
+  })
+
+  test('the short form stays when a page that is still on its copy keeps the account again', () => {
+    keepAccount(visited(), KEY, lastLines)
+    const { qc } = next()
+    for (const [key, data] of [[queryKeys.session, session()], [queryKeys.funding(KEY), funding()]] as const) qc.setQueryData(key, data, { updatedAt: T0 + 61_000 })
+    keepAccount(qc, KEY, lastLines)
+    expect(JSON.parse(stored()!).ops.data.ops.map((o: OpView) => o.to)).toEqual(['0x5a7e…5a7e', '0x5a7e…5a7e', '0x5a7e…5a7e'])
   })
 
   test('a field that the session has tomorrow is not kept by itself', () => {
@@ -136,6 +159,8 @@ describe('what is not kept', () => {
     ['an operator looking at the account', () => visited({ session: session({ readOnly: true }) })],
     ['no session', () => visited({ session: null })],
     ['another account than the one on screen', () => visited({ session: session({ accountKey: 'acct_other' }) })],
+    ['a session whose mark the browser does not hold', () => visited({ session: session({ mark: 'mark-other' }) })],
+    ['a session of a Worker that has no mark', () => visited({ session: session({ mark: undefined }) })],
     ['a reading that came from the chain alone', () => visited({ funding: funding({ source: 'chain' } as never) })],
   ]
   for (const [name, qc] of none)
@@ -167,6 +192,53 @@ describe('what is not kept', () => {
     keepAccount(visited({ funding: funding({ usdc: '0' }) }), KEY, null)
     expect(stored()).not.toContain('usdc')
     expect([hasKept(), next().painted]).toEqual([false, false])
+  })
+})
+
+describe('it is painted only for whom this browser is signed in as', () => {
+  const kept = () => keepAccount(visited(), KEY, lastLines)
+
+  test('a session that is gone, or is of somebody else, paints nothing and takes the copy away', () => {
+    // The cookies were deleted; another person signed in; the Worker is one from before the mark.
+    for (const now of [null, 'mark-of-another', '']) {
+      cookies.set(MARK)
+      kept()
+      expect(stored()).not.toBeNull()
+      cookies.set(now)
+      expect([now, next().painted, stored()]).toEqual([now, false, null])
+    }
+  })
+
+  test('a tab that reads on after a sign-out in another one keeps nothing', async () => {
+    const other = visited()
+    kept()
+    await afterSignOut(visited(), async () => undefined, async () => undefined)
+    // Its balance was on its way, and it has not heard yet.
+    other.setQueryData(queryKeys.funding(KEY), funding({ usdc: '9' }), { updatedAt: T0 + 5_000 })
+    keepAccount(other, KEY, lastLines)
+    expect(stored()).toBeNull()
+  })
+
+  test('nor over the account that signed in there since', () => {
+    const other = visited()
+    cookies.set('mark-b')
+    const b = session({ accountKey: 'acct_b', mark: 'mark-b' })
+    const qc = new QueryClient()
+    qc.setQueryData(queryKeys.session, b, { updatedAt: T0 })
+    qc.setQueryData(queryKeys.funding('acct_b'), funding(), { updatedAt: T0 })
+    keepAccount(qc, 'acct_b', lastLines)
+    const copy = stored()
+    expect(copy).toContain('acct_b')
+    keepAccount(other, KEY, lastLines)
+    expect(stored()).toBe(copy)
+  })
+
+  test('one that was written at the last moment all the same is worth nothing', () => {
+    kept()
+    const late = stored()!
+    cookies.set(null)
+    localStorage.setItem(KEPT_KEY, late)
+    expect([next().painted, stored()]).toEqual([false, null])
   })
 })
 
@@ -209,21 +281,24 @@ describe('when it goes', () => {
       let heard = 0
       let mine: string | undefined = KEY
       const stop = onKeptGone(() => mine, () => void heard++)
-      const say = (key: string | null = KEPT_KEY) => (win.dispatchEvent(Object.assign(new Event('storage'), { key })), heard)
+      const say = (key: string | null = KEPT_KEY, newValue: string | null = stored()) => (win.dispatchEvent(Object.assign(new Event('storage'), { key, newValue })), heard)
       kept()
       expect(say()).toBe(0)
       forgetKept()
       expect([say('something else'), say()]).toEqual([0, 1])
-      localStorage.setItem(KEPT_KEY, JSON.stringify({ v: 1, accountKey: 'acct_other' }))
+      localStorage.setItem(KEPT_KEY, JSON.stringify({ v: 2, accountKey: 'acct_other', mark: 'm' }))
       expect(say()).toBe(2)
+      // By now this tab may have written its own again: what the other one did is in the event.
+      kept()
+      expect(say(KEPT_KEY, null)).toBe(3)
       localStorage.setItem(LOCK_KEY, 'anything')
-      expect(say()).toBe(2)
+      expect(say(KEPT_KEY, null)).toBe(3)
       localStorage.removeItem(LOCK_KEY)
       mine = undefined
-      expect(say()).toBe(2)
+      expect(say(KEPT_KEY, null)).toBe(3)
       stop()
       mine = KEY
-      expect(say()).toBe(2)
+      expect(say(KEPT_KEY, null)).toBe(3)
     } finally {
       if (had) Object.defineProperty(globalThis, 'window', had)
       else Reflect.deleteProperty(globalThis, 'window')
@@ -267,35 +342,40 @@ describe('when it goes', () => {
     expect(localStorage.getItem(OPENING_KEY)).toBe(String(T0))
   })
 
-  test('with the end of the session, as the Worker sets it', () => {
-    expect(SESSION_MS).toBe((SESSION_TTL_SECONDS - SESSION_REFRESH_AFTER_SECONDS) * 1000)
-    kept()
-    const k = JSON.parse(stored()!)
-    expect(k.session.until).toBe(T0 + SESSION_MS)
-    localStorage.setItem(KEPT_KEY, JSON.stringify({ ...k, session: { ...k.session, until: T0 + 60_000 } }))
-    expect([next(60_000).painted, stored()]).toEqual([false, null])
-    // One that does not say when it ends opens nothing.
-    localStorage.setItem(KEPT_KEY, JSON.stringify({ ...k, session: { ...k.session, until: undefined } }))
-    expect(next().painted).toBe(false)
-  })
-
-  test('on a page that stays open, offline, past the end of it; not on one that read its session', async () => {
-    const over = async (read: boolean) => {
-      // Kept almost 7 days ago: it ends in 20 ms.
-      const at = Date.now() - KEEP_MS + 20
-      keepAccount(visited({ at }), KEY, lastLines)
+  test('on a page that stays open, offline, each read by its own time', async () => {
+    const over = async (old: 'session' | 'funding' | 'ops' | 'vsIdle', read?: (qc: QueryClient) => void) => {
+      const was = visited({ at: Date.now() - 60_000 })
+      const keys = { session: queryKeys.session, funding: queryKeys.funding(KEY), ops: queryKeys.ops(KEY), vsIdle: [...queryKeys.vsIdle(KEY), 'usdc'] }
+      // Almost 7 days old: it ends in 20 ms.
+      was.setQueryData(keys[old], was.getQueryData(keys[old]), { updatedAt: Date.now() - KEEP_MS + 20 })
+      keepAccount(was, KEY, lastLines)
       const qc = new QueryClient()
       expect(openKept(qc)).toBe(true)
       keptShown()
-      if (read) qc.setQueryData(queryKeys.session, session())
+      read?.(qc)
       let heard = 0
       const stop = onKeptOver(qc, () => void heard++, 5)
       await new Promise((r) => setTimeout(r, 60))
       stop()
-      return [heard, stored() === null]
+      return [heard, stored() === null, ...Object.values(keys).map((k) => qc.getQueryData(k) !== undefined)]
     }
-    expect(await over(false)).toEqual([1, true])
-    expect(await over(true)).toEqual([0, false])
+    // The session or the balance: the page stands on them.
+    expect(await over('session')).toEqual([1, true, true, true, true, true])
+    expect(await over('funding')).toEqual([1, true, true, true, true, true])
+    // The history or the earnings: that one alone.
+    expect(await over('ops')).toEqual([0, false, true, true, false, true])
+    expect(await over('vsIdle')).toEqual([0, false, true, true, true, false])
+    // What this visit read is not an earlier one's.
+    expect(await over('session', (qc) => qc.setQueryData(queryKeys.session, session()))).toEqual([0, false, true, true, true, true])
+    expect(await over('ops', (qc) => qc.setQueryData(queryKeys.ops(KEY), { ops: [] }))).toEqual([0, false, true, true, true, true])
+  })
+
+  test('and the history or the earnings that are too old are not painted with the rest', () => {
+    const was = visited()
+    was.setQueryData(queryKeys.ops(KEY), { ops: ops(3) }, { updatedAt: T0 - KEEP_MS + 30_000 })
+    keepAccount(was, KEY, lastLines)
+    const { qc, painted } = next()
+    expect([painted, qc.getQueryData(queryKeys.ops(KEY)), qc.getQueryData<FundingView>(queryKeys.funding(KEY))?.usdc]).toEqual([true, undefined, '85080000'])
   })
 
   test('a session that cannot be read is read again, soon and then less often, until it is', async () => {
@@ -322,7 +402,7 @@ describe('when it goes', () => {
     const good = JSON.parse(stored()!)
     for (const bad of ['{', 'null', '[]', JSON.stringify({ ...good, v: 0 }), JSON.stringify({ ...good, accountKey: 'acct_other' }), JSON.stringify({ ...good, session: undefined }), JSON.stringify({ ...good, funding: { data: {} } })]) {
       localStorage.setItem(KEPT_KEY, bad)
-      expect([bad.slice(0, 20), next().painted]).toEqual([bad.slice(0, 20), false])
+      expect([bad.slice(0, 20), next().painted, stored()]).toEqual([bad.slice(0, 20), false, null])
     }
   })
 
@@ -343,12 +423,25 @@ describe('when it goes', () => {
   })
 })
 
-// otto/mamoru#680: what was there before an approval tells it from an older one of the same amount to the same address.
-test('the history of an earlier visit is not what was there before an approval of this one', async () => {
+test('a page that breaks on the copy opens again with none of it; one that breaks later breaks as ever', () => {
+  const kept = () => keepAccount(visited(), KEY, lastLines)
+  kept()
+  const { qc } = next()
+  // What this visit read stays.
+  qc.setQueryData(queryKeys.funding(KEY), funding({ usdc: '7' }))
+  expect([openWithout(qc), stored()]).toEqual([true, null])
+  expect([queryKeys.session, queryKeys.funding(KEY), queryKeys.ops(KEY)].map((k) => qc.getQueryState(k)?.status)).toEqual(['pending', 'success', 'pending'])
+  kept()
+  expect([openWithout(qc), stored() !== null]).toEqual([false, true])
+})
+
+// otto/mamoru#680: an approval that is found is added to the history of this visit, not to the lines of an earlier one.
+test('the history of an earlier visit is not what a found approval is added to', async () => {
   keepAccount(visited(), KEY, lastLines)
   const { qc } = next()
-  expect(qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(KEY))!.ops).toHaveLength(3)
-  // Since then, from another device, there was a fourth.
-  const api = { ops: async () => ({ ops: ops(4) }) } as never
-  expect(await historyBefore(api, qc, KEY)()).toEqual({ after: 4 })
+  const mine = op(5, { prepareId: 'p_5a7e' } as never)
+  const api = { ops: async () => ({ ops: ops(4) }), approval: async () => ({ state: 'sent', prepareId: 'p_5a7e', op: mine }) } as never
+  const lost = new ApiRequestError(504, { error: 'x', code: 'SEND_UNKNOWN' })
+  await approveOnce({ api, qc, what: { id: 'p_5a7e', accountKey: KEY, kind: 'transfer' }, sign: async () => 0, send: () => Promise.reject(lost) })
+  expect(qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(KEY))!.ops.map((o) => o.opId)).toEqual([...ops(4), mine].map((o) => o.opId))
 })

@@ -71,7 +71,9 @@ describe('ops view link', () => {
     expect(res.headers.getSetCookie().some((v) => v.startsWith('__Host-mamoru_session='))).toBe(false)
 
     const view = (await (await h.request('/api/session', { cookie: viewCookie(res) })).json()) as SessionView
-    expect(view).toEqual({ ...ownerView, readOnly: true })
+    // The mark is of the browser that is signed in (otto/mamoru#682), and nobody is here.
+    const { mark: _, ...same } = ownerView
+    expect(view).toEqual({ ...same, readOnly: true })
     // The account's own reads answer for the view exactly as for the owner.
     const mine = await h.request(`/api/accounts/${owner.accountKey}/dashboard`, { cookie })
     const seen = await h.request(`/api/accounts/${owner.accountKey}/dashboard`, { cookie: viewCookie(res) })

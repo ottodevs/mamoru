@@ -135,6 +135,30 @@ test('the account cannot be read: an open sheet says so, and waits no more', asy
   }
 })
 
+test('the report and the two Max have their place from the first paint, and wait for this visit: nothing moves', async ({ page }) => {
+  const q = '/?dashboard=v7&report&withdrawtiers&kept'
+  await visit(page, q)
+  await page.goto(`${q}${SLOW}`)
+  const report = page.getByTestId('report-button')
+  await expect(report).toBeDisabled({ timeout: 5_000 })
+  // From the title: a tap may scroll the page.
+  const below = async () => (await total(page).boundingBox())!.y - (await head(page).boundingBox())!.y
+  await page.waitForTimeout(800) // the page's entrance
+  const at = await below()
+  await page.getByTestId('withdraw-button').locator('visible=true').first().click()
+  const sheet = page.locator('dialog[open]')
+  for (const m of ['max-savings', 'max-all']) await expect(sheet.getByTestId(m)).toBeDisabled()
+  for (const m of ['max-savings', 'max-all']) await expect(sheet.getByTestId(m)).toBeEnabled({ timeout: 10_000 })
+  await page.keyboard.press('Escape')
+  await expect(report).toBeEnabled()
+  expect(await below()).toBeCloseTo(at, 0)
+  // A session that cannot be read offers neither.
+  await page.goto(`${q}&down=session`)
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  await expect(report).toHaveCount(0, { timeout: 8_000 })
+  await expect(total(page)).toContainText('1,039.16')
+})
+
 test('the session cannot be read: what the account could do in the last visit is not offered', async ({ page }) => {
   await visit(page, '/positions?dashboard=v7&strategies=kept&kept')
   await expect(page.getByTestId('strategy-row').getByRole('button')).toBeVisible()
@@ -173,11 +197,11 @@ test('the connection comes back: the session is read at once', async ({ page, co
 })
 
 for (const how of ['offline', 'no answer'] as const)
-  test(`past the end of the session (${how}): the page of any opening without one, and the account once it is read`, async ({ page, context }) => {
+  test(`seven days after its session was read (${how}): the page of any opening without one, and the account once it is read`, async ({ page, context }) => {
     await visit(page, '/?dashboard=v7&kept')
     await page.evaluate((k) => {
       const v = JSON.parse(localStorage.getItem(k)!)
-      localStorage.setItem(k, JSON.stringify({ ...v, session: { ...v.session, until: Date.now() + 20_000 } }))
+      localStorage.setItem(k, JSON.stringify({ ...v, session: { ...v.session, at: Date.now() - 7 * 86_400_000 + 20_000 } }))
     }, KEPT)
     await page.clock.install()
     await page.goto(`/?dashboard=v7&kept&${how === 'offline' ? 'down=session:2' : 'late=session:600000'}`)
@@ -231,6 +255,69 @@ test('no signature is asked for on it', async ({ page }) => {
   await expect(page.locator('dialog[open]')).toHaveCount(1)
 })
 
+/** An approval of the last visit that was on its way then. */
+const renewalOnItsWay = (page: Page) =>
+  page.evaluate((k) => {
+    const v = JSON.parse(localStorage.getItem(k)!)
+    v.ops.data.ops.push({ opId: 'own-91-renew', kind: 'renew', state: 'submitted', updatedAt: new Date(Date.now() - 20 * 3_600_000).toISOString() })
+    localStorage.setItem(k, JSON.stringify(v))
+  }, KEPT)
+
+for (const [how, why] of [['late=ops:4000', 'the history is in'], ['down=ops', 'the history cannot be read']] as const)
+  test(`a renewal that was on its way in the last visit does not hide the next one (${why})`, async ({ page }) => {
+    await visit(page, '/?renewdue&kept')
+    await renewalOnItsWay(page)
+    await page.evaluate(() => sessionStorage.clear())
+    // First the balance, with another approval due, and then the history, where that renewal is over.
+    await page.goto(`/?renewdue&kept&late=funding:800,${how.startsWith('late') ? 'ops:4000' : 'ops:0&down=ops'}`)
+    await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+    await expect(page.getByTestId('renew')).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('dialog[open]')).toHaveCount(1)
+  })
+
+test('a copy that the page breaks on: it opens without it, in the same visit', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept')
+  await page.evaluate((k) => {
+    const v = JSON.parse(localStorage.getItem(k)!)
+    v.session.data.sleeves = {}
+    localStorage.setItem(k, JSON.stringify(v))
+  }, KEPT)
+  await page.goto('/?dashboard=v7&kept&slowreads=1500')
+  await expect(page.locator('.top-nav')).toBeVisible()
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  await expect(page.locator('body')).not.toContainText('Something went wrong')
+  // And keeps another, whole.
+  await expect.poll(() => kept(page).then((k) => (k ? Array.isArray(JSON.parse(k).session.data.sleeves ?? []) : false))).toBe(true)
+})
+
+for (const [who, mark] of [['its cookies were deleted', null], ['somebody else signed in', 'another']] as const)
+  test(`the browser is not signed in to that account any more (${who}): nothing of it is painted`, async ({ page, context }) => {
+    await visit(page, '/?dashboard=v7&kept')
+    const was = (await kept(page))!
+    await page.goto('/how-it-works?kept')
+    await context.clearCookies()
+    if (mark) await page.evaluate((m) => void (document.cookie = `__Host-mamoru_mark=${m}; Path=/; Secure; SameSite=Lax`), mark)
+    // Written at the last moment by a tab that had not heard.
+    await page.evaluate(([k, v]) => localStorage.setItem(k!, v!), [KEPT, was])
+    await page.goto('/?dashboard=v7&kept&slowreads=3000')
+    await expect(page.locator('.top-nav')).toBeVisible()
+    await page.waitForTimeout(1_000)
+    await expect(total(page)).toHaveCount(0)
+    expect(await kept(page)).toBeNull()
+  })
+
+test('signed out in another tab, on a connection that does not answer: the account goes, and the page is not blank', async ({ page, context }) => {
+  await visit(page, '/?dashboard=v7&kept')
+  await page.goto('/?dashboard=v7&kept&late=session:600000')
+  await expect(total(page)).toContainText('1,039.16', { timeout: 5_000 })
+  const other = await context.newPage()
+  await other.goto('/?dashboard=v7&kept')
+  await other.getByRole('button', { name: /log out/i }).first().click()
+  await expect(other.getByRole('button', { name: /passkey/i }).first()).toBeVisible()
+  await expect(total(page)).toHaveCount(0)
+  await expect(page.locator('.top-nav')).toBeVisible()
+})
+
 test('the address to send money to is never the kept one', async ({ page }) => {
   await visit(page, '/?dashboard=v7&kept')
   expect(await kept(page)).not.toContain('"address"')
@@ -246,8 +333,8 @@ test('the address to send money to is never the kept one', async ({ page }) => {
 test('an approval that is still looked for holds Withdraw from the first paint', async ({ page }) => {
   await visit(page, '/?dashboard=v7&kept')
   const at = await page.evaluate(() => Date.now() - 30_000)
-  const sent = { id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '10000000', preparedAt: at, at, lostAt: at, after: 0 }
-  await page.evaluate((l) => localStorage.setItem('mamoru:lost-sends', JSON.stringify([l])), sent)
+  const sent = { id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '10000000', at, state: 'lost' }
+  await page.evaluate((l) => localStorage.setItem(`mamoru:lost:${l.id}`, JSON.stringify(l)), sent)
   await page.goto(`/?dashboard=v7&kept${SLOW}`)
   await expect(page.getByTestId('lost-note')).toContainText('Mamoru is checking your withdrawal.', { timeout: 5_000 })
   await expect(page.getByTestId('withdraw-button').locator('visible=true').first()).toBeDisabled()

@@ -16,6 +16,7 @@ import { lastLines } from '../../src/web/lib/history.ts'
 import { forgetKept, keepAccount, openKept } from '../../src/web/lib/kept.ts'
 import { shortHex } from '../../src/web/lib/format.ts'
 import { HomeView, homeCopy, WithdrawDialog } from '../../src/web/routes/home.tsx'
+import { jar } from '../web/mark.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#682: the page on what the browser kept, which has no whole address in it: everything it paints has to do without.
@@ -29,13 +30,14 @@ afterEach(() => {
 })
 
 const PAID = `0x${'5a7e'.repeat(10)}` as const
-const session: SessionView = { ...fixtureSession, address: FIXTURE_ADDRESS, strategies: true, accountSecurity: true, sleeves: [{ accountKey: FIXTURE_ACCOUNT_KEY, chainId: 8453, address: FIXTURE_ADDRESS }, { accountKey: MONAD_FIXTURE_KEY, chainId: 143, address: PAID }] as SessionView['sleeves'] }
+const session: SessionView = { ...fixtureSession, mark: 'mark-5a7e', address: FIXTURE_ADDRESS, strategies: true, accountSecurity: true, sleeves: [{ accountKey: FIXTURE_ACCOUNT_KEY, chainId: 8453, address: FIXTURE_ADDRESS }, { accountKey: MONAD_FIXTURE_KEY, chainId: 143, address: PAID }] as SessionView['sleeves'] }
 const lines: OpView[] = [{ opId: 'own-2-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '12000000', to: PAID, txHash: `0x${'2'.repeat(64)}`, updatedAt: '2026-12-31T10:00:00.000Z' }] as OpView[]
 
 /** The next visit's cache: an account that was read, kept and opened again. */
 function opened(f: FundingView): QueryClient {
   const m = new Map<string, string>()
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), removeItem: (k: string) => void m.delete(k) } })
+  const cookies = jar()
   const was = new QueryClient()
   const at = { updatedAt: Date.now() - 60_000 }
   was.setQueryData(queryKeys.session, session, at)
@@ -46,6 +48,8 @@ function opened(f: FundingView): QueryClient {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   qc.setQueryData(queryKeys.config, fixtureConfig)
   expect(openKept(qc)).toBe(true)
+  // The router takes what has a document for a browser.
+  cookies.back()
   return qc
 }
 
