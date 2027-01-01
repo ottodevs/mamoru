@@ -524,9 +524,10 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
       }
       const alerts = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.startsWith('[alert]')).map((l) => l.replace(/for \S+ /, ''))
       expect(alerts()).toEqual([8, 6].map((n) => `[alert] backup-owner follow on ${chainId} refused: the operator prepared nonce 7, the Safe is at ${n}`))
-      // The Safe moved between the two reads, and the operator has it where it is now: the hold would be of the nonce from before.
+      // The Safe moved between the two reads, and the operator has it where it is now: the hold would be of the nonce from before, and no operator is to blame.
       Object.assign(w.again, { behind: 1n, prepared: 1n })
-      expect(await code(await o.post('/follow', { chainId }))).toEqual([502, 'BUILD_MISMATCH'])
+      expect(await code(await o.post('/follow', { chainId }))).toEqual([503, 'CHAIN_UNREADABLE'])
+      expect(alerts()).toHaveLength(2)
       expect(w.holds()).toEqual([])
       Object.assign(w.again, { behind: 0n, prepared: 0n })
       log.mockRestore()

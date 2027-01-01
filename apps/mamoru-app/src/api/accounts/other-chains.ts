@@ -73,30 +73,36 @@ async function ethCall(fetcher: ChainFetch, url: string, to: Address, data: stri
   return answer.result as `0x${string}`
 }
 
-/**
- * otto/mamoru#670: whose an address is, by its domain. Two addresses of one provider are one opinion, and go down together. An IP address
- * is no domain, and is taken whole.
- */
-export const providerOf = (url: string): string => {
-  const host = new URL(url).hostname.replace(/\.+$/, '')
-  return host.startsWith('[') || /^\d+(\.\d+){3}$/.test(host) ? host : host.split('.').slice(-2).join('.')
-}
+/** otto/mamoru#670: whose an address is, by its domain. Two addresses of one provider are one opinion, and go down together. */
+export const providerOf = (url: string): string => new URL(url).hostname.replace(/\.+$/, '').split('.').slice(-2).join('.')
 export const providersIn = (urls: readonly string[]): number => new Set(urls.map(providerOf)).size
+
+/** The settings whose IP addresses were told of: a list is read many times in one request. */
+const told = new Set<string>()
 
 /**
  * The provider pool of a setting: https URLs separated by commas or white space, each once, and only the first MAX_PROVIDERS are used.
- * Anything that is not an https URL is dropped. In the order written, but for a second address of a provider, which goes after the first of
- * every other (otto/mamoru#670): of those that are used, as many are of different providers as there are.
+ * Anything that is not an https URL is dropped, and so is an IP address: nothing says whose it is, and two of one provider would be taken
+ * for two. In the order written, but for a second address of a provider, which goes after the first of every other (otto/mamoru#670): of
+ * those that are used, as many are of different providers as there are.
  */
 export function providerUrls(raw: string | undefined): string[] {
   const urls = new Map<string, string>()
+  const ips = new Set<string>()
   for (const u of (raw ?? '').split(/[\s,]+/)) {
     try {
-      const { protocol, href } = new URL(u)
-      if (protocol === 'https:' && !urls.has(href)) urls.set(href, u)
+      // The URL says every form of an IPv4 address as four numbers, and IPv6 in brackets.
+      const { protocol, href, hostname } = new URL(u)
+      if (protocol !== 'https:') continue
+      if (/^(\[|\d+(\.\d+){3}$)/.test(hostname)) ips.add(href)
+      else if (!urls.has(href)) urls.set(href, u)
     } catch {
       // Not a URL.
     }
+  }
+  if (ips.size && !told.has(raw!)) {
+    told.add(raw!)
+    console.error(`RPC setting: ${ips.size} address(es) dropped, an IP address says nothing of whose it is`)
   }
   const all = [...urls.values()]
   const first = new Map([...all].reverse().map((u) => [providerOf(u), u]))

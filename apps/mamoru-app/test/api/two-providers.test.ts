@@ -37,11 +37,24 @@ test('the first two that are asked are of two providers, whatever the order they
   // And by whoever reads a network from its setting, one provider or more.
   const last = [A1, A2, A3, B1].join()
   for (const urls of [providerUrls(last), fundingRpcUrls({ ...w.h.env, BASE_RPC_URLS: last }, 8453), fundingRpcUrls({ ...w.h.env, MONAD_RPC_URLS: last }, 143)]) expect(urls).toEqual([A1, B1, A2])
-  // A host with a final dot is that host, and an address is no name to cut: two that end alike are two.
-  const [dot, ip, ip2, ip6] = ['https://a2.one.test./rpc', 'https://10.0.0.1/rpc', 'https://10.9.0.1/rpc', 'https://[2001:db8::1]/rpc']
-  expect([providerUrls([A1, dot, B1].join()), providerUrls([ip, ip2, B1].join()), providerUrls([ip, `${ip}2`, ip6].join())]).toEqual([[A1, B1, dot], [ip, ip2, B1], [ip, ip6, `${ip}2`]])
+  // A host with a final dot is that host.
+  const dot = 'https://a2.one.test./rpc'
+  expect(providerUrls([A1, dot, B1].join())).toEqual([A1, B1, dot])
   // The counts are of the three that are asked.
   expect(ownerRpcCounts({ ...w.h.env, MONAD_RPC_URLS: [A1, A2, B1].join(), BASE_RPC_URLS: [A1, A2, B1, C1].join(), ETHEREUM_RPC_URLS: A1, ETH_RPC_URL: A2 })).toEqual({ 1: { addresses: 2, domains: 1 }, 143: { addresses: 3, domains: 2 }, 8453: { addresses: 3, domains: 3 } })
+})
+
+test('an IP address is no provider: nothing says whose it is, and two of one would take the place of another', async () => {
+  const ips = ['https://10.0.0.1/key-1', 'https://10.9.0.1/key-2', 'https://10.0.0.1./key-3', 'https://10.1:8443/key-4', 'https://0x7f.1/key-5', 'https://167772161/key-6', 'https://[2001:db8::1]/key-7', 'https://[::ffff:10.0.0.1]:8443/key-8']
+  const list = [...ips, A1, B1].join()
+  expect([providerUrls(list), providerUrls(ips.join()), providerUrls([A1, ips[0], B1, ips[1], C1].join())]).toEqual([[A1, B1], [], [A1, B1, C1]])
+  // One line for each setting, with how many and nothing of them. A name that has numbers is a name.
+  for (let i = 0; i < 3; i++) providerUrls(list)
+  const said = (n: number) => `RPC setting: ${n} address(es) dropped, an IP address says nothing of whose it is`
+  expect(log.mock.calls).toEqual([[said(8)], [said(8)], [said(2)]])
+  const names = ['https://10.0.0.1.one.test/rpc', 'https://1rpc.io/x', 'https://a.10.b.test/rpc']
+  expect(providerUrls(names.join())).toEqual(names)
+  expect(log.mock.calls).toHaveLength(3)
 })
 
 test('three addresses of two providers: one of the two that the same provider has can be down; without the other provider nobody agrees', async () => {

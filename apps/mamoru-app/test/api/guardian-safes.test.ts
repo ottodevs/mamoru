@@ -879,8 +879,15 @@ describe('the last way back stays, on every Safe of the account (#613, #594)', (
       for (const [path, more] of [['/remove/prepare', {}], ['/remove', SIG]] as const) {
         const r = await x.w.post(path, { ...more, chainId: net, guardian: FILE })
         expect([r.status, r.body.code, r.body.error]).toEqual([409, 'SIGNER_LAST_METHOD', expect.stringContaining(`Your account on ${network} would be left with one way in.`)])
-        expect(r.body.error).toContain(`can approve on ${network}`)
+        expect(r.body.error).toContain(`a passkey that can approve on ${network}, or a recovery method that your account on Base has too.`)
       }
+      // With two recovery modules on at home none would count there, so none is offered.
+      x.w.chain[8453] = { ...on(FILE), [LONG]: { guardians: [STRANGER] } }
+      for (const [path, more] of [['/remove/prepare', {}], ['/remove', SIG]] as const)
+        expect((await x.w.post(path, { ...more, chainId: net, guardian: FILE })).body.error).toBe(`Your account on ${network} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${network}. Add one there first, then remove this one.`)
+      // Any other refusal keeps its own words.
+      x.w.chain[net] = { [SEVEN]: { guardians: [FILE], waits: true } }
+      expect((await x.w.post('/remove/prepare', { chainId: net, guardian: FILE })).body.error).toBe('A recovery of your account is waiting. Cancel it before you change your signers.')
       expect(x.w.seen).toEqual([])
     }
   })

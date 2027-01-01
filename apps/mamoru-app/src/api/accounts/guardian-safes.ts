@@ -69,9 +69,9 @@ export function guardiansToTake(home: readonly ModuleHolds[], team: Address | nu
   return want.length ? want : 'the home holds no guardian this account can take'
 }
 
-/** Why the last way back into a Safe on another network stays, with what would count there: that is not what counts at home. */
-export const lastMethodThere = (chainId: ChainThere) =>
-  `Your account on ${NETWORK[chainId]} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${NETWORK[chainId]}, or a recovery method that your account on Base has too. Add one there first, then remove this one.`
+/** Why the last way back into a Safe on another network stays, with what would count there: that is not what counts at home. `methods`: whether a recovery method can. */
+export const lastMethodThere = (chainId: ChainThere, methods = true) =>
+  `Your account on ${NETWORK[chainId]} would be left with one way in. What counts there is a wallet or a passkey that can approve on ${NETWORK[chainId]}${methods ? ', or a recovery method that your account on Base has too' : ''}. Add one there first, then remove this one.`
 /** The same once Base let the signer go: until this Safe is as Base the account takes no new signer, so nobody is told to add one. */
 export const heldThere = (chainId: ChainThere) =>
   `Your account on ${NETWORK[chainId]} keeps this signer, because without it that account would be left with one way in. Nothing was changed there. Contact support before you change anything else.`

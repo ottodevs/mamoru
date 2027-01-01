@@ -12,6 +12,9 @@ const httpGet: Get = (url) => fetch(url, { redirect: 'follow', signal: AbortSign
 /** The class of the corner mark in routes/root.tsx: only a build with VITE_BETA=1 has it in its JavaScript. */
 const BETA_MARK = 'beta-mark'
 
+/** Providers of different domains that a network needs (docs/process/rpc-providers.md): Base one to spare, because a sign-in reads it. */
+const DOMAINS_NEEDED: Record<string, number> = { 8453: 3, 143: 2 }
+
 /** `expectAsset`: the script the shell just built names (`shellAsset`), so the version before it never counts as a pass. */
 type SmokeOptions = { expectBetaBadge?: boolean; expectAsset?: string | null; get?: Get; waitsMs?: number[] }
 
@@ -89,8 +92,8 @@ async function smokeOnce(baseUrl: string, opts: SmokeOptions): Promise<SmokeResu
 
   const api = await get(`${base}/api/config`)
   const config = /json/i.test(api.headers.get('content-type') ?? '') ? await api.json().catch(() => null) : null
-  // otto/mamoru#613: said and not judged: what needs two addresses refuses by itself without them.
-  const reads = Object.entries((config as { chainReads?: Record<string, { addresses?: unknown; domains?: unknown }> } | null)?.chainReads ?? {}).map(([id, n]) => `chain ${id}: ${n?.addresses} of ${n?.domains} domains`)
+  // otto/mamoru#613, #670: said and not judged: what needs two providers refuses by itself without them. Too few is a warning in words.
+  const reads = Object.entries((config as { chainReads?: Record<string, { addresses?: unknown; domains?: unknown }> } | null)?.chainReads ?? {}).map(([id, n]) => `chain ${id}: ${n?.addresses} of ${n?.domains} domains${Number(n?.domains) < (DOMAINS_NEEDED[id] ?? 0) ? ` (WARNING: it needs ${DOMAINS_NEEDED[id]})` : ''}`)
   checks.push({ name: 'GET /api/config is 200 JSON (health route)', ok: api.status === 200 && !!config && typeof config === 'object', detail: [`${api.status} ${api.headers.get('content-type') ?? ''}`, ...(reads.length ? [`RPC addresses ${reads.join(', ')}`] : [])].join('; ') })
 
   return { ok: checks.every((c) => c.ok), checks }

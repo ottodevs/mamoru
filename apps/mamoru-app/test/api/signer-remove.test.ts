@@ -368,7 +368,7 @@ describe('#594: removing a signer (Worker)', () => {
     expect(w.seen.filter((c) => c.path === '/backup-owner' && !c.body.chainId && c.who === 'base').every((c) => !('next' in c.body))).toBe(true)
   })
 
-  test('otto/mamoru#670: the removal in a row leaves out a Safe whose nonce two providers do not say; Base goes on', async () => {
+  test('otto/mamoru#670, #671: a removal is prepared on Base only when every other Safe is read, as two providers say', async () => {
     const asked = async (wrong: Partial<World['there']>) => {
       const w = world()
       w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
@@ -377,10 +377,13 @@ describe('#594: removing a signer (Worker)', () => {
       const o = await w.owner({ monad: true })
       Object.assign(w.there, wrong)
       const r = await o.post('/signers/remove/prepare', { owner: wallet })
-      return [r.status, ((await json(r)) as { next?: { chainId: number }[] }).next?.map((n) => n.chainId)]
+      const b = (await json(r)) as { code?: string; next?: { chainId: number }[] }
+      return [r.status, b.code ?? b.next?.map((n) => n.chainId), w.removal().length, w.seen.filter((s) => s.path.endsWith('/prepare')).length]
     }
-    expect(await asked({})).toEqual([200, [143, 1]])
-    for (const wrong of [{ moved: 1n }, { moved: -1n }, { down: 'there' }] as const) expect([wrong, await asked(wrong)]).toEqual([wrong, [200, undefined]])
+    expect(await asked({})).toEqual([200, [143, 1], 1, 1])
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    for (const wrong of [{ moved: 1n }, { moved: -1n }, { down: 'there' }] as const) expect([wrong, await asked(wrong)]).toEqual([wrong, [503, 'SIGNER_NOT_READ', 0, 0]])
+    log.mockRestore()
   })
 
   test('otto/mamoru#676: two prepares of the follow removal that cross: the same removal is sent again once; with the owners in another order it is another transaction, and it is not', async () => {

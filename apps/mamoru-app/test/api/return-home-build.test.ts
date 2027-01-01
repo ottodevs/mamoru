@@ -19,14 +19,15 @@ const SESSION = `0x${'01'.repeat(32)}` as Hex
 const BALANCE = 28_850_000n
 const GET_PERMISSION_IDS = toFunctionSelector('getPermissionIDs(address)')
 const NONCE = toFunctionSelector('nonce()')
-/** A Monad provider: SmartSession.getPermissionIDs answers `enabled`, the Safe's nonce `at` (the one every return here spends), any other eth_call (USDC.balanceOf) `usdc`; down when `usdc` is null. */
+/** A Monad provider: SmartSession.getPermissionIDs answers `enabled`, the Safe's nonce `at` (the one every return here spends), any other eth_call (USDC.balanceOf) `usdc`; down when `usdc` is null; `after` can fail what is read after the nonce. */
 const WMON = address('WMON', monadRegistry).toLowerCase()
 const down = (): never => {
   throw new TypeError('connect ECONNREFUSED')
 }
-const node = (usdc: bigint | null, enabled: Hex[], wmon = 0n, at: (url: string) => bigint = () => 2n) => async (url: string, init: RequestInit) => {
+const node = (usdc: bigint | null, enabled: Hex[], wmon = 0n, at: (url: string) => bigint = () => 2n, after: (url: string) => void = () => {}) => async (url: string, init: RequestInit) => {
   if (usdc === null) throw new TypeError('connect ECONNREFUSED')
   const { params } = JSON.parse(String(init.body)) as { params: [{ to: Hex; data: Hex }] }
+  if (params[0].data !== NONCE) after(url)
   const result = params[0].data.startsWith(GET_PERMISSION_IDS) ? encodeAbiParameters([{ type: 'bytes32[]' }], [enabled]) : params[0].data === NONCE ? encodeAbiParameters([{ type: 'uint256' }], [at(url)]) : encodeAbiParameters([{ type: 'uint256' }], [params[0].to.toLowerCase() === WMON ? wmon : usdc])
   return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { headers: { 'content-type': 'application/json' } })
 }
@@ -34,7 +35,7 @@ const node = (usdc: bigint | null, enabled: Hex[], wmon = 0n, at: (url: string) 
 type Fence = () => Response | Promise<Response>
 const jsonRes = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } })
 
-function world(prepare: (home: Hex) => unknown, chainState: { usdc: bigint | null; enabled: Hex[]; wmon?: bigint } = { usdc: BALANCE, enabled: [SESSION] }, fence: Fence = () => jsonRes({ fenced: true, at: 't' }), at?: Record<string, bigint | null>) {
+function world(prepare: (home: Hex) => unknown, chainState: { usdc: bigint | null; enabled: Hex[]; wmon?: bigint } = { usdc: BALANCE, enabled: [SESSION] }, fence: Fence = () => jsonRes({ fenced: true, at: 't' }), at?: Record<string, bigint | null | 'then down'>) {
   resetOperatorHealth()
   let home: Hex = '0x0000000000000000000000000000000000000000'
   /** Every operator request, in order: `base` or `monad`, and its path after the account key. */
@@ -48,7 +49,7 @@ function world(prepare: (home: Hex) => unknown, chainState: { usdc: bigint | nul
     if (url.endsWith('/return-home/prepare')) return json(prepare(home))
     return json({ ok: true })
   }
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: `${MONAD_OPERATOR}/`, MONAD_RPC_URLS: at ? Object.keys(at).join(',') : 'https://monad-rpc.test' }, operatorFetch, chainFetch: node(chainState.usdc, chainState.enabled, chainState.wmon, at && ((url) => at[url] ?? down())) })
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: `${MONAD_OPERATOR}/`, MONAD_RPC_URLS: at ? Object.keys(at).join(',') : 'https://monad-rpc.test' }, operatorFetch, chainFetch: node(chainState.usdc, chainState.enabled, chainState.wmon, at && ((url) => (at[url] === 'then down' ? 2n : at[url]) ?? down()), at && ((url) => void (at[url] === 'then down' && down()))) })
   h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('monad_sleeves', 1, 'ot', 'test', '2026-10-23T00:00:00Z')`).run()
   return {
     h,
@@ -161,28 +162,38 @@ describe('return-home/prepare is checked against the chain by the Worker (#428, 
   })
 
   test('otto/mamoru#670: at the nonce its Safe is at now, as one provider says it, or not at all', async () => {
-    const back = async (at: Record<string, bigint | null>) => {
+    const back = async (at: Record<string, bigint | null | 'then down'>) => {
       const w = await world((home) => offer(input(home)), undefined, undefined, at).owner()
       const res = await w.call('/return-home/prepare')
       return [res.status, ((await res.json()) as { code?: string }).code]
     }
     const LATER = [502, 'BUILD_MISMATCH']
     const log = spyOn(console, 'error').mockImplementation(() => {})
-    // The return spends nonce 2. Ops is told of each: it is an operator to look at.
-    for (const now of [3n, 1n, 0n]) expect([now, await back({ 'https://a.test': now })]).toEqual([now, LATER])
+    // It spends nonce 2: two providers have its Safe past it, or one or two short of it. Ops is told of each: it is an operator to look at.
+    const both = (now: bigint) => ({ 'https://a.test': now, 'https://b.test': now })
+    for (const now of [3n, 1n, 0n]) expect([now, await back(both(now))]).toEqual([now, LATER])
     const alerts = () => log.mock.calls.map(([l]) => String(l)).filter((l) => l.startsWith('[alert]')).map((l) => l.replace(/of \S+ /, ''))
     expect(alerts()).toEqual([3, 1, 0].map((now) => `[alert] return home on 143 refused: the operator prepared nonce 2, the Safe is at ${now}`))
-    expect(await back({ 'https://a.test': 1n, 'https://b.test': 2n })).toEqual([200, undefined])
+    // The third one does not change what two say, whatever it is.
+    for (const c of [null, 1n]) expect([c, await back({ 'https://c.test': c, ...both(3n) })]).toEqual([c, LATER])
+    // One that has the Safe there is enough, wherever it is in the list: nobody is held by another that is down or behind.
+    for (const other of [null, 1n]) for (const at of [{ 'https://a.test': other, 'https://b.test': 2n }, { 'https://b.test': 2n, 'https://a.test': other }]) expect([at, await back(at)]).toEqual([at, [200, undefined]])
+    expect(await back({ ...both(1n), 'https://c.test': 2n })).toEqual([200, undefined])
     // And so it is when three addresses of one that is down are written before it.
     expect(await back({ 'https://a1.one.test': null, 'https://a2.one.test': null, 'https://a3.one.test': null, 'https://b1.two.test': 2n })).toEqual([200, undefined])
     log.mockClear()
-    for (const other of [null, 1n]) expect([other, await back({ 'https://a.test': other, 'https://b.test': 3n })]).toEqual([other, LATER])
-    expect(alerts()).toHaveLength(2)
-    // Only the one that is down failed to read.
-    expect(log.mock.calls.filter(([l]) => l === 'return-home check read failed')).toHaveLength(1)
-    // None that answered is nobody's word, and no alert.
-    expect(await back({ 'https://a.test': null, 'https://b.test': null })).toEqual([503, 'RETURN_HOME_CHECK_UNAVAILABLE'])
-    expect(alerts()).toHaveLength(2)
+    // Not two that say the same other one: one that is behind for a moment, two of one provider, two that differ, or one that has it there and fails after. Not read, and no alert.
+    for (const at of [
+      { 'https://a.test': 1n },
+      { 'https://a.test': null, 'https://b.test': 1n },
+      { 'https://a1.one.test': 1n, 'https://a2.one.test': 1n, 'https://b1.two.test': null },
+      { 'https://a.test': 1n, 'https://b.test': 3n },
+      { ...both(1n), 'https://c.test': 'then down' },
+      { 'https://a.test': null, 'https://b.test': null },
+    ] as Record<string, bigint | null | 'then down'>[])
+      expect([at, await back(at)]).toEqual([at, [503, 'RETURN_HOME_CHECK_UNAVAILABLE']])
+    expect(alerts()).toEqual([])
+    expect(log.mock.calls.map(([l]) => l)).toContain('prepared at nonce 2, one provider has the Safe at 1')
     log.mockRestore()
   })
 
