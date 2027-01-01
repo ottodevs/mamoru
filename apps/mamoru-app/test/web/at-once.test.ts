@@ -124,6 +124,26 @@ describe('the money is out of every figure, once', () => {
     expect(shown([[was, []], [was, sent], [old!, [other, ...sent]], [mine!, [other, ...sent]], [both!, [other, ...sent]]])).toEqual([200, 150, 150, 150, 120].map(USDC))
     expect(shown([[was, [other]], [was, [other, ...sent]], [old!, [other, ...sent]], [mine!, [other, op({ block: 103 })]]])).toEqual([200, 150, 150, 150].map(USDC))
   })
+  test('money that arrives meanwhile is not taken off when the withdrawal leaves', () => {
+    const r = (total: number, block: number, at: number): Reading => ({ total: USDC(total), block, at: T + at })
+    const done = [op({ block: 103 })]
+    // 50 arrive, and then the 50 of the withdrawal leave.
+    expect(shown([[was, []], [was, sent], [r(250, 102, 500), sent], [r(200, 103, 2_000), sent], [r(200, 104, 3_000), sent], [r(200, 104, 3_000), done]])).toEqual([200, 150, 200, 200, 200, 200].map(USDC))
+    // The same with one of another device beside it.
+    const other = op({ opId: 'own-5-transfer', state: 'submitted', prepareId: 'p7', amountUsdc: '30000000', updatedAt: iso(T + 400) })
+    expect(shown([[was, [other]], [was, [other, ...sent]], [r(250, 102, 500), [other, ...sent]], [r(200, 103, 2_000), [other, ...sent]]])).toEqual([200, 150, 200, 200].map(USDC))
+    // A position that goes up a little.
+    expect(shown([[was, sent], [r(201, 102, 500), sent], [r(151, 103, 2_000), sent]])).toEqual([150, 151, 151].map(USDC))
+    // Both in one reading: nothing tells them from a withdrawal that is still there, until it has its block.
+    expect(shown([[was, sent], [r(200, 103, 2_000), sent], [r(200, 103, 2_000), done]])).toEqual([150, 150, 200].map(USDC))
+  })
+  test('nor with one before it that is out by then', () => {
+    withSent([], [send({ id: 'p2', at: T + 3_000 })])
+    const second = op({ opId: 'own-5-transfer', prepareId: 'p2', state: 'submitted', amountUsdc: '20000000', updatedAt: iso(T + 3_000) })
+    const two = [second, op({ block: 103 })]
+    // 200; 50 left; 100 arrive; 20 leave.
+    expect(shown([[was, sent], [{ total: USDC(250), block: 104, at: T + 3_500 }, two], [{ total: USDC(230), block: 105, at: T + 4_000 }, two]])).toEqual([150, 230, 230].map(USDC))
+  })
   test('the most that can be withdrawn is a guess for as long as a reading may have it or not', () => {
     const guess = (r: Reading, ops: readonly OpView[]) => isGuess(r, outs(ops, T + 10_000))
     const old: Reading = { total: USDC(200), block: 101, at: T + 500 }
@@ -216,6 +236,20 @@ describe('the earnings, read minutes apart', () => {
     // One with no block yet is told by the money, as with earnings that do not say theirs.
     for (const usd of [9_980, 10_000]) expect(shown(at(usd, { block: 103 }), 9_980, [{ ...out[0]!, state: 'submitted', block: undefined }])).toEqual([9_980, 9_980, 9_980])
     for (const usd of [9_980, 10_000]) expect(shown(at(usd), 9_980)).toEqual([9_980, 9_980, 9_980])
+  })
+  test('a block that is none does not count: what was withdrawn long ago is not taken off', () => {
+    const old = [op({ block: 90, updatedAt: iso(T - 86_400_000) })]
+    for (const block of [null, 0, undefined] as unknown as number[]) {
+      const view = v({ block })
+      expect(less(view, old, USDC(203))).toBe(view)
+    }
+  })
+  test('with no time of theirs, their block alone says it', () => {
+    const view = v({ asOf: null, block: 102 })
+    expect([less(view, [op({ block: 103 })]).valueUsd, less(view, [op({ block: 102 })])]).toEqual([153.5, view])
+    // And with neither, they are shown as they are.
+    const bare = v({ asOf: null })
+    expect([less(bare, [op({ block: 103 })]), less(view, withSent([], [send()]))]).toEqual([bare, view])
   })
   test('one of well before them is in them, also if the account has less than they say', () => {
     const view = v()

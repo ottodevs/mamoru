@@ -100,6 +100,9 @@ describe('loadVsIdle', () => {
     const both = await loadVsIdle(db, 'u1', NOW, true)
     expect([both.totalUsd, both.block]).toEqual([1015, 109])
     expect('block' in (await loadVsIdle(seed(), 'u1', NOW))).toBe(false)
+    // The column cannot be empty, and 0 is the block of no read.
+    db.raw.exec(`UPDATE account_daily SET block_close = 0 WHERE chain_id = 8453 AND day = '2026-11-06'`)
+    expect('block' in (await loadVsIdle(db, 'u1', NOW, true))).toBe(false)
   })
 
   test('otto/mamoru#468: a period is the difference of two points; its rows add up to its net, the last point is the breakdown', async () => {

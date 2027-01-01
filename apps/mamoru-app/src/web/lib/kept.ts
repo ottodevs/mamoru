@@ -266,10 +266,11 @@ export function keepAccount(qc: QueryClient, accountKey: string, lines: ((ops: r
 /** Once the session of this visit is read: what was kept for no one, for another account, or beside a support view, goes. */
 export function settleKept(session: SessionView | null): void {
   const k = readKept()
-  if (k && (!session || session.readOnly || session.accountKey !== k.accountKey)) dropKept()
+  const own = session?.readOnly ? undefined : session?.accountKey
+  if (k && k.accountKey !== own) dropKept()
   // The page of this account may have begun: what it has noted is its own.
-  for (const key of clear.keys()) if (key !== session?.accountKey) clear.delete(key)
-  for (const [id, l] of leftAt) if (l.accountKey !== session?.accountKey) leftAt.delete(id)
+  for (const key of clear.keys()) if (key !== own) clear.delete(key)
+  for (const [id, l] of leftAt) if (l.accountKey !== own) leftAt.delete(id)
 }
 
 /**

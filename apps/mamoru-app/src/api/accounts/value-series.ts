@@ -273,7 +273,7 @@ async function readValueSeries(db: Db, sleeves: Awaited<ReturnType<typeof sleeve
   const known = reads.filter((r): r is string => r !== null).sort()
   const stale = reads.some((r) => r === null || now.getTime() - Date.parse(r) > VALUE_STALE_MS)
   if (stale && points.length) points[points.length - 1] = { ...points[points.length - 1]!, partial: true }
-  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending, flows, fresh: [...rowsOf.values()].some((r) => r.fresh), block: rowsOf.get(BASE)?.newestBlock }
+  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending, flows, fresh: [...rowsOf.values()].some((r) => r.fresh), block: rowsOf.get(BASE)?.newestBlock || undefined }
 }
 
 /** `token`: what a deposit brought, when the record names it (account_flows records USDC only today). */

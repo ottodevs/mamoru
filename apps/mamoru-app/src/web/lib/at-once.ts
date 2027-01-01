@@ -127,8 +127,17 @@ export function stillIn(now: Reading, left: Out[], before: Reading | null): bigi
 }
 /** What the account has now is a guess: one of them has no block yet, and the reading is from after it left, with it or without it. */
 export const isGuess = (now: Reading, all: Out[]): boolean => unclear(now, all).length > 0
-/** The reading to compare the next ones with. */
-export const lastClear = (now: Reading, all: Out[], before: Reading | null): Reading | null => (unclear(now, placed(all)).length ? before : now)
+/**
+ * The reading to compare the next ones with. While it is held, what arrives is added to it: it is there with the withdrawal, and would hide later
+ * that this one is gone. `gone`: those that left between the two by their blocks.
+ */
+export function lastClear(now: Reading, left: Out[], before: Reading | null): Reading | null {
+  const all = placed(left)
+  if (!unclear(now, all).length) return now
+  if (!before) return null
+  const gone = sum(all.filter((o) => o.block !== undefined && without(before, o) && !without(now, o)))
+  return now.total + gone > before.total ? { ...before, total: now.total + gone } : before
+}
 
 export const less = (v: bigint, out: bigint): bigint => (v > out ? v - out : 0n)
 /** What can be withdrawn next, with what left already out. */
@@ -159,11 +168,13 @@ const SPAN_MS = 11 * 60_000
  * them are out as bring the value nearest to it. Null: not known, and then only the sure ones.
  */
 export function vsIdleLess(v: VsIdleView | null, ops: readonly OpView[], total: bigint | null, now: number = Date.now()): VsIdleView | null {
-  const asOf = Date.parse(v?.asOf ?? '')
-  if (!v || Number.isNaN(asOf)) return v
-  /** Whether they have it; null: in between. */
+  if (!v) return v
+  const asOf = Date.parse(v.asOf ?? '')
+  const theirs = v.block ?? 0
+  /** Whether they have it; null: in between. With neither their block nor their time, they are shown as they are. */
   const had = (o: OpView, block: number | undefined): boolean | null => {
-    if (block !== undefined && v.block !== undefined) return block <= v.block
+    if (block !== undefined && theirs > 0) return block <= theirs
+    if (Number.isNaN(asOf)) return true
     if (asOf < (preparedAt(o.prepareId) ?? 0)) return false
     return TERMINAL.has(o.state) && asOf >= Date.parse(o.updatedAt) + SPAN_MS ? true : null
   }

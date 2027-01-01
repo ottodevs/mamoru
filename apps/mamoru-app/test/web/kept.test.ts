@@ -301,6 +301,7 @@ describe('when it goes', () => {
       ['locked', () => lockNow(visited(), KEY, () => undefined, async () => true)],
       ['locked elsewhere', () => afterForeignLockChange(visited(), 'locked')],
       ['another account', () => settleKept(session({ accountKey: 'acct_b' }))],
+      ['a support view of the same account', () => settleKept(session({ readOnly: true }))],
     ]
     for (const [what, go] of ways) {
       setClear(KEY, was)
