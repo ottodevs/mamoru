@@ -77,7 +77,7 @@ export type StrategiesProps = {
    */
   onLook?: (s: StrategyId | null, reviewing: boolean) => void
   /**
-   * Asks for the passkey and sends the choice. Resolves once the choice is taken. `message` is what the review says when
+   * Asks for the passkey and sends the choice. Resolves once the choice is taken; the stage goes to its close before that, when `check` says so. `message` is what the review says when
    * it was not; null when the owner has already been told (the passkey dialog). `signal` aborts when the stage closes.
    */
   onApprove: (s: StrategyId, signal: AbortSignal) => Promise<{ ok: true } | { ok: false; message: string | null }>
@@ -126,8 +126,13 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   const titleId = useId()
   const factsId = useId()
 
+  /** Where it is now, for what was begun in the scene before. */
+  const at = useRef(scene)
+  at.current = scene
   const go = (to: StrategyScene) => {
-    setLeaving(reducedMotion() ? null : scene)
+    if (to === at.current) return
+    setLeaving(reducedMotion() ? null : at.current)
+    at.current = to
     setScene(to)
     setError(null)
     setFirst(false)
@@ -197,11 +202,14 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   }, [looked, reviewing])
   useEffect(() => () => look.current?.(null, false), [])
 
-  // Read again, the approval that nobody answered turned out to be taken.
+  // It is signed and on its way, or, read again, the one that nobody answered turned out to be taken.
   const settled = check.state === 'taken' && scene === 'review'
+  // And it was not taken: the review says why.
+  const undone = check.state === 'refused' && scene === 'done' && pick !== null
   useEffect(() => {
     if (settled) go('done')
-  }, [settled])
+    else if (undone) go('review')
+  }, [settled, undone])
 
   // The approval gives its place to a refusal: whoever was on it goes to what it says.
   const refused = check.state === 'refused'
@@ -224,8 +232,8 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     if (mine.signal.aborted) return
     request.current = null
     setBusy(false)
-    if (r.ok) go('done')
-    else setError(r.message)
+    go(r.ok ? 'done' : 'review')
+    if (!r.ok) setError(r.message)
   }
 
   const choose = (s: StrategyId) => {
@@ -447,7 +455,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
 
   return (
     <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
-      <StrategyGrains scene={scene} pick={pick} now={now} busy={busy || sending} />
+      <StrategyGrains scene={scene} pick={pick} now={now} busy={reviewing && (busy || sending)} />
       {reviewing ? (
         <button type="button" className="sg-round is-back" disabled={busy} onClick={back} aria-label={copy.review.back} data-testid="strategies-back">
           <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

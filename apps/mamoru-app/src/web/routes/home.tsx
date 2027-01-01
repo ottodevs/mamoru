@@ -1,6 +1,6 @@
 import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, StrategyChoiceView, TransferPlan, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type FormEvent, type ReactNode, useSyncExternalStore } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useStrategy, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useVsIdleShown, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
@@ -43,7 +43,9 @@ import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAm
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-banner.tsx'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
-import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
+import { strategiesCopy } from '../lib/strategies.ts'
+import { canChoose, needsMove, strategyNow } from '../lib/strategy-choice.ts'
+import { pendingApproval, sentNow, type Sent } from '../lib/strategy-sent.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, workedRate, type AccountRate, type PositionRate } from '../lib/rates.ts'
 import { acceptancePayload, detectLocale, transferConfirmDisabled, waitLabel, withdrawAnywayLabel, type Locale } from '../lib/price-divergence.ts'
@@ -1722,7 +1724,7 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
 /** otto/mamoru#682: what the sheet of Stop or Start says from its signature on: what it does, or that it failed once the history has it so. */
 const askedLine = (result: OpView, ops: readonly OpView[], line: string): string => {
   const op = ops.find((o) => isRow(o, rowKey(result)))
-  return op?.state === 'failed' ? `${failedLine(op)}.` : line
+  return op?.state === 'failed' ? failedLine(op) : line
 }
 
 function StopDialog({ accountKey, s, ops, open, onClose }: { accountKey: string; s: Split; ops: readonly OpView[]; open: boolean; onClose: () => void }) {
@@ -2230,6 +2232,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const strategy = useStrategy(accountKey, strategiesOn)
   const strategyView = strategiesOn ? strategy.data : undefined
   const choices = strategyView?.choices
+  // otto/mamoru#682: the one whose approval is being sent is shown from its signature (spec 019 ST-03).
+  const strategyHere = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
+  const [wasSent, setWasSent] = useState<Sent | null>(null)
+  const sentStrategy = sentNow(wasSent, { here: strategyHere, sends: useLostSends(accountKey), readAt: Math.min(strategy.dataUpdatedAt, ops.dataUpdatedAt) })
+  if (sentStrategy !== wasSent) setWasSent(sentStrategy)
   const [stage, setStage] = useState<null | 'portfolio' | 'positions'>(null)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   // What a dialog is about is said there while it is open, and here once it is closed: never in both.
@@ -2547,7 +2554,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
     signature: cases.length > 0 || (fundsRead ? false : null),
-    strategies: strategyRead ? choosable && !empty && !strategyView.choice && !strategyView.keptPools && !mine?.readOnly : null,
+    strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !strategyView.keptPools && !mine?.readOnly : null,
     recoveryOffered: recoveryOffered(mine),
     line: lostLines.length > 0,
   })
@@ -2593,7 +2600,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   const strategiesNotice = notice === 'strategies' && tab === 'portfolio' ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
   const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} act={mine?.readOnly !== true} /> : null
-  const strategyAt = choosable && !opsPending ? strategyNow(strategyView, read!, opList) : null
+  const strategyAt = choosable && !opsPending ? strategyNow(strategyView, read!, opList, Date.now(), sentStrategy) : null
   // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
   const changing = !!strategyAt && strategyAt.state !== 'set'
   useEffect(() => {
@@ -2627,7 +2634,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     }
   }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
-  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || lostSends.checking(accountKey, 'transfer') }
+  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || !!sentStrategy || lostSends.checking(accountKey, 'transfer') }
   // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that this button would open on.
   const waitsOnCopy = dialog === 'withdraw' && (kept || (onCopy && actionsOff.withdrawOff))
   if (waitsOnCopy !== onCopy) setOnCopy(waitsOnCopy)
@@ -2687,7 +2694,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ? note('w', <><span className="wc-note-k">{tierCopy.noteKicker(steps.state === 'confirmed')}</span><WithdrawProgress op={steps} /></>, 'withdraw-note')
     : wayOut
       ? note('w', <><span className="wc-note-k">{tierCopy.noteKicker(false)}</span><span className="text-[0.85rem]" role="status">{maskText(takenOut(wayOut))}</span></>, 'sending-note')
-      : null
+      : // A strategy whose transaction is being sent holds Withdraw for as long. On Positions its own row says it.
+        sentStrategy && read && tab !== 'positions' && needsMove(sentStrategy.strategy, read)
+        ? note('w', <><span className="wc-note-k">{strategiesCopy.sent}</span><span className="text-[0.85rem]" role="status">{strategiesCopy.of[sentStrategy.strategy].name}</span></>, 'strategy-note')
+        : null
   const frameNotes: ReactNode[] = [
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
@@ -2723,7 +2733,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       note(
         `retry:${r.id}`,
         <span className="flex flex-wrap items-center justify-between gap-3">
-          <span className="text-[0.85rem]">{maskText(op.kind === 'transfer' ? failedLine(op) : r.text)}</span>
+          <span className="text-[0.85rem]">{maskText(op.kind === 'transfer' || op.kind === 'exit' ? failedLine(op) : r.text)}</span>
           <button type="button" className="chipbtn" onClick={() => retry(op.kind)}>
             {homeCopy.retry}
           </button>
@@ -2940,7 +2950,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       ) : null}
       {stage && read && strategyView && !mine?.readOnly ? (
         <Suspense fallback={null}>
-          <StrategyFlow accountKey={accountKey} f={read} ops={ops.data ? opList : null} byPool={apy.data?.byPool} view={strategyView} from={stage} onClose={() => setStage(null)} />
+          <StrategyFlow accountKey={accountKey} f={read} ops={ops.data ? opList : null} byPool={apy.data?.byPool} view={strategyView} sent={sentStrategy} from={stage} onClose={() => setStage(null)} />
         </Suspense>
       ) : null}
     </main>

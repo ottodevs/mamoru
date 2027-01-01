@@ -9,6 +9,7 @@ import { promptProblemOf, type PasskeyProblem } from './passkey-problem.ts'
 import { askedFor, assertPasskey, base64urlDecode, hexToBytes, storedCredential } from './passkey-sign.ts'
 import { strategiesCopy as copy, type StrategyId } from './strategies.ts'
 import { choiceOf, idOf, MIX_POLICY } from './strategy-choice.ts'
+import { pendingApproval, type Pending } from './strategy-sent.ts'
 
 type Move = OwnerTxToSign & { strategyMove: NonNullable<OwnerTxToSign['strategyMove']> }
 /**
@@ -65,8 +66,8 @@ export const taken = (v: StrategyView | null, strategy: StrategyId, before: numb
 export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem; spent?: true } | { ok: false; sent: true; message: string; unsure?: true; lost?: true }
 
 /**
- * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what is shown is
- * what it answers, never what was signed. `before`: the newest choice until now. `sign` runs at once, inside the gesture, and its
+ * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what was signed is shown
+ * while it is being sent (lib/strategy-sent.ts), and from then on what the Worker answers. `before`: the newest choice until now. `sign` runs at once, inside the gesture, and its
  * prompt closes with the signal it gets; `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
  */
 export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: (signal: AbortSignal) => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
@@ -127,8 +128,6 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
   return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure }
 }
 
-/** An approval that left: on its way, with an answer nobody could read (`move`: it was a transaction), refused, or done and still on screen. */
-export type Pending = { state: 'sending' } | { state: 'refused'; message: string } | { state: 'done'; strategy: StrategyId } | { state: 'unsure'; strategy: StrategyId; before: number; move: boolean; message: string; at: number }
 /** A transaction that nobody saw in this long did not leave. Whatever comes after it takes the same place in the Safe. */
 const LEFT_MS = 60_000
 /**
@@ -139,19 +138,4 @@ const LEFT_MS = 60_000
 export function outcomeOf(p: Extract<Pending, { state: 'unsure' }>, v: StrategyView, runs: StrategyId | null, now: number = Date.now()): 'done' | 'unsure' | 'none' {
   if (taken(v, p.strategy, p.before) && (!p.move || runs === p.strategy)) return 'done'
   return p.move && now - p.at < LEFT_MS ? 'unsure' : 'none'
-}
-const pending = new Map<string, Pending>()
-const listeners = new Set<() => void>()
-/** By account, for as long as the page lives: a stage that is closed and opened again finds it, and signs nothing over it. */
-export const pendingApproval = {
-  get: (accountKey: string): Pending | null => pending.get(accountKey) ?? null,
-  set: (accountKey: string, p: Pending | null): void => {
-    if (p) pending.set(accountKey, p)
-    else pending.delete(accountKey)
-    for (const l of listeners) l()
-  },
-  subscribe: (l: () => void): (() => void) => {
-    listeners.add(l)
-    return () => void listeners.delete(l)
-  },
 }

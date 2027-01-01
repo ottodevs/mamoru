@@ -6,6 +6,7 @@ import { DUST_USDC, MIN_ENTRY_USDC } from './money.ts'
 import { stepOf } from './moves.ts'
 import { vaultLabel } from './positions.ts'
 import type { Mix, StrategyId, StrategyVault } from './strategies.ts'
+import type { Sent } from './strategy-sent.ts'
 
 /** The policy `70 / 30` is, and the ones an owner can choose from (ST-02): those that hold Stable in vaults. */
 export const MIX_POLICY = conservadorLiveV9.policyId
@@ -29,11 +30,16 @@ export const needsMove = (s: StrategyId, f: FundingView): boolean => s === 'mix'
  * What the account does for its newest choice (ST-02, ST-14). `strategy` null: none is in force. A stopped account has none
  * until it runs again, and `70 / 30` is in force only while the account runs its policy: until then it is `next` while its
  * transaction is on its way (`signing`), and `lapsed` when there is none. `moving`: the engine is on its way there.
+ * `sent`: the one whose approval is being sent, which is `next` from its signature (ST-03) with what is said of it once it is taken.
  */
 export type StrategyNow = { strategy: StrategyId | null; state: 'moving' | 'signing' | 'set'; next?: StrategyId; lapsed?: true }
-export function strategyNow(view: StrategyView | undefined, f: FundingView, ops: readonly OpView[], now: number = Date.now()): StrategyNow {
+export function strategyNow(view: StrategyView | undefined, f: FundingView, ops: readonly OpView[], now: number = Date.now(), sent: Pick<Sent, 'strategy'> | null = null): StrategyNow {
   const choice = view?.choice
-  if (!choice || !canChoose(f)) return { strategy: null, state: 'set' }
+  if (!canChoose(f)) return { strategy: null, state: 'set' }
+  /** Whether the engine has anything to do for it. */
+  const moves = (s: StrategyId): boolean => f.positions.some((p) => leaves(p, feeOf(ops).floor)) || (s === 'vault' ? mixNow(f).bitcoin > 0 : mixNow(f).bitcoin === 0)
+  if (sent) return { strategy: null, next: sent.strategy, state: needsMove(sent.strategy, f) ? 'signing' : moves(sent.strategy) ? 'moving' : 'set' }
+  if (!choice) return { strategy: null, state: 'set' }
   const strategy = idOf(choice)
   if (needsMove(strategy, f)) {
     // The operator names the choice of its transaction once it has pulled it; until then it is the one sent after the choice.
@@ -44,8 +50,7 @@ export function strategyNow(view: StrategyView | undefined, f: FundingView, ops:
   }
   const steps = ops.filter((o) => o.choice?.id === choice.id)
   // The engine starts on its next review: until its first step, a new choice with something to move is on its way too.
-  const mix = mixNow(f)
-  const due = !steps.length && now - Date.parse(choice.approvedAt) < FIRST_STEP_MS && (f.positions.some((p) => leaves(p, feeOf(ops).floor)) || (strategy === 'vault' ? mix.bitcoin > 0 : mix.bitcoin === 0))
+  const due = !steps.length && now - Date.parse(choice.approvedAt) < FIRST_STEP_MS && moves(strategy)
   return { strategy, state: due || steps.some((o) => o.choice!.running) ? 'moving' : 'set' }
 }
 

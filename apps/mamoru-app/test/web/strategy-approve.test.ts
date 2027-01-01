@@ -5,9 +5,10 @@ import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
 import { lostCopy, lostSends } from '../../src/web/lib/lost-answer.ts'
-import { approveStrategy, askToSign, outcomeOf, pendingApproval, type Asked } from '../../src/web/lib/strategy-approve.ts'
+import { approveStrategy, askToSign, outcomeOf, type Asked } from '../../src/web/lib/strategy-approve.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
+import { pendingApproval } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#617, spec 019 ST-03: an approval ends in what the Worker answers, whatever the browser signed.
 const PROOF = { credentialId: 'Y3JlZA', authenticatorData: 'YQ', clientDataJSON: 'Yg', signature: 'Yw' }
@@ -200,15 +201,4 @@ describe('what became of an approval nobody answered for', () => {
     expect(outcomeOf(p('mix'), seen(4, 'policy'), 'mix', at)).toBe('done')
     for (const v of [seen(4, 'policy'), NONE]) expect([outcomeOf(p('mix'), v, null, at + 59_000), outcomeOf(p('mix'), v, null, at + 60_000)]).toEqual(['unsure', 'none'])
   })
-})
-
-test('an approval on its way is there for whoever opens the stage again', () => {
-  let told = 0
-  const stop = pendingApproval.subscribe(() => told++)
-  pendingApproval.set('k', { state: 'sending' })
-  expect([pendingApproval.get('k'), pendingApproval.get('other')]).toEqual([{ state: 'sending' }, null])
-  pendingApproval.set('k', null)
-  stop()
-  pendingApproval.set('k', null)
-  expect([pendingApproval.get('k'), told]).toEqual([null, 2])
 })

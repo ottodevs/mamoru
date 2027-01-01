@@ -454,4 +454,8 @@ describe('what came of it', () => {
   test('one that went out and did not go through says where the money is', () => {
     expect(failedLine(op({ state: 'failed' }))).toBe('Your withdrawal did not go through. Your 50.00 USDC are still in your account.')
   })
+  test('a Stop that did not go through says that Mamoru goes on', () => {
+    expect(failedLine(op({ opId: 'own-9-exit', kind: 'exit', state: 'failed' }))).toBe('Mamoru did not stop.')
+    expect(failedLine(op({ opId: 'own-9-activate', kind: 'activate', state: 'failed' }))).toBe('Start needs another approval.')
+  })
 })

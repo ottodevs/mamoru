@@ -6,7 +6,7 @@
 //   refused   the Worker says no before the approval; expired: it says no to the first approval
 //   unsure    the first approval is taken and its answer is lost; silent: it is lost and nothing was taken
 //   unread    the first approval is taken, and the strategy cannot be read just after it
-//   slow      an approval takes five seconds to be answered
+//   slow      an approval takes five seconds to be answered (&late=approval:<ms> for another time); slowno: it is refused then (the first one; `70 / 30` with &lost=never)
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
@@ -16,7 +16,7 @@ import type { StrategyId } from '../lib/strategies.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
 
-export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'paused'] as const
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'paused'] as const
 export type StrategyCase = (typeof STRATEGY_CASES)[number]
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -50,7 +50,7 @@ type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge'
 /** As the operator makes them: the time first, so a later one is greater. */
 export const fixtureApprovalId = (n: number): string => Date.now().toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
 
-export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
+export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>, lateMs = 5_000): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
   const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
     const c = choiceOf(s)
     return { id, strategy: c.strategy, policyId: c.strategy === 'policy' ? c.policyId : null, approvedAt: ago(min) }
@@ -63,6 +63,12 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
   let signed = false
   const calls: string[] = []
+  const late = <T>(v: () => T | Promise<T>) => new Promise<void>((r) => setTimeout(r, lateMs)).then(v)
+  /** Refused on its way: nothing was taken. */
+  const refusedLate = () => {
+    first = false
+    return late(() => no(409, 'BRIDGE_IN_FLIGHT', 'USDC is on its way between your networks. Choose once it lands.'))
+  }
   if (typeof window !== 'undefined') (window as { strategyCalls?: string[] }).strategyCalls = calls
   let unread = 0
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
@@ -123,8 +129,10 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(lost)
       }
+      if (first && start === 'slowno') return refusedLate()
       const c = take(s)
-      run(c)
+      // The engine begins once it was answered.
+      run(c, start === 'slow' ? lateMs : 0)
       if (first && start === 'unsure') {
         first = false
         return delay(null).then(lost)
@@ -133,7 +141,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         unread = 3
       }
-      return start === 'slow' ? new Promise((r) => setTimeout(() => r(view()), 5_000)) : delay(view())
+      return start === 'slow' ? late(view) : delay(view())
     },
     strategyMovePrepare: () => {
       calls.push('move-prepare')
@@ -167,6 +175,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(unknown)
       }
+      if (first && start === 'slowno') return refusedLate()
       const c = take('mix')
       setTimeout(() => {
         signed = true
@@ -182,7 +191,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(unknown)
       }
-      return delay(op)
+      return start === 'slow' ? late(() => op) : delay(op)
     },
   }
   return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}) }), ops: () => ops }
