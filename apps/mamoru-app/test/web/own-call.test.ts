@@ -19,7 +19,8 @@ test('the client asks for relative paths only, whatever it is asked', async () =
   try {
     for (const [name, ask] of Object.entries(all)) {
       const asked: string[] = []
-      await from.run(asked, () => ask(...(name === 'guardianStatusOfThePanel' ? ['own-call'] : ['own-call', {}])))
+      // A signed action does not take this answer for its own.
+      await from.run(asked, () => ask(...(name === 'guardianStatusOfThePanel' ? ['own-call'] : ['own-call', {}]))).catch((e: unknown) => expect(e).toMatchObject({ code: 'SEND_UNKNOWN' }))
       // The recovery screens' client is only loaded: its paths are in guardian-recovery.test.ts.
       expect([name, asked.length]).toEqual([name, name === 'recovery' ? 0 : 1])
       for (const url of asked) expect([name, ownCall(url), new URL(url, 'https://own.test').origin]).toEqual([name, true, 'https://own.test'])

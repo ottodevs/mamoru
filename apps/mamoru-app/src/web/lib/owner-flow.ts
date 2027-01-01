@@ -3,6 +3,8 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { approveOnce, beforeNext, isOver, lostLine, lostSends, SearchOver, useLostHere, usePrompt, useSaidHere } from './lost-answer.ts'
+import { opLine } from './ops.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
 import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
@@ -30,7 +32,7 @@ export function isAddress(s: string): s is Hex0x {
 export function errorText(e: unknown): string {
   if (isPromptCancel(e)) return flowCopy.cancelled
   if (e instanceof ApiRequestError || e instanceof PasskeyError) return e.message
-  return e instanceof Error && e.message ? e.message : flowCopy.apiFailed
+  return e instanceof Error && e.message && e.name !== 'TimeoutError' ? e.message : flowCopy.apiFailed
 }
 
 export type OwnerKind = 'activate' | 'transfer' | 'stop' | 'renew'
@@ -42,6 +44,9 @@ const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
   stop: (api) => api.stop,
   renew: (api) => api.renew,
 }
+
+/** What each one is in the account's history. */
+const SENT_AS = { activate: 'activate', transfer: 'transfer', stop: 'exit', renew: 'renew' } as const satisfies Record<OwnerKind, string>
 
 const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence, held: plan.held })
 
@@ -110,37 +115,65 @@ export class RequestGate {
  * One owner action: the API prepares a Safe transaction, the passkey signs its safeTxHash, the API submits it.
  * Preparing and signing are two taps, so the passkey prompt always runs inside a user gesture.
  */
-export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string } = {}) {
+export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string; /** False: its screen is closed, and says nothing of it. */ open?: boolean } = {}) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<Prepared | null>(null)
-  const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
+  const [busy, setBusy] = useState<null | 'preparing' | 'signing' | 'checking'>(null)
   const [error, setError] = useState<string | null>(null)
   // otto/mamoru#587: the step stopped on a passkey prompt that is told in the dialog, not in `error`.
   const [stopped, setStopped] = useState(false)
   const [result, setResult] = useState<OpView | null>(null)
+  // otto/mamoru#680: the approval whose answer this screen lost. What it says of it is what is known by now.
+  const [lostId, setLostId] = useState<string | null>(null)
+  const lost = useLostHere(accountKey, lostId, opts.open)
+  const said = useRef(lost)
+  said.current = lost
+  // It was taken and did not go through: nothing is on its way, and it can be approved again.
+  const [failed, setFailed] = useState<OpView | null>(null)
+  useSaidHere([opts.open === false ? null : failed?.opId])
   // otto/mamoru#155: kept so a PRICE_DIVERGENCE_STALE on submit can re-prepare with the same inputs and show
   // the fresh warning, instead of just failing. Irrelevant, and never read, for any kind but 'transfer'.
   const lastTransferBody = useRef<TransferRequest | undefined>(undefined)
   const gate = useRef(new RequestGate())
+  const prompt = usePrompt()
+  // A flow that left the page says nothing more; what became of a lost send is then Home's to say.
+  useEffect(() => () => gate.current.cancel(), [])
   // otto/mamoru#587: the passkey dialog this flow opened goes with the flow: unmounted, or its plan moved on.
   const { report, forget } = usePasskeyReporter()
   const latest = useRef({ accountKey, prepared })
   latest.current = { accountKey, prepared }
   useEffect(() => forget, [accountKey, prepared, forget])
 
+  /** otto/mamoru#680: nothing of this kind is approved while nobody knows what came of the last one. */
+  const waits = useCallback((): boolean => {
+    const other = accountKey ? lostSends.open(accountKey, SENT_AS[kind]) : undefined
+    if (other) setError(lostLine(other))
+    return !!other
+  }, [accountKey, kind])
+
   const prepare = useCallback(
     async (body?: TransferRequest) => {
       if (!accountKey) return null
+      if (waits()) return null
       const id = gate.current.begin()
       setError(null)
       setStopped(false)
       setBusy('preparing')
+      setLostId(null)
+      setFailed(null)
+      lostSends.dropNever(accountKey, SENT_AS[kind])
       // otto/mamoru#155: clear whatever was prepared (and so whatever was ticked) before requesting a fresh
       // plan. Normally already null here (the form isn't shown while a Review is up), but this makes it true
       // unconditionally rather than assumed.
       setPrepared(null)
       try {
+        const said = await beforeNext(api, qc, accountKey, SENT_AS[kind])
+        if (!gate.current.current(id)) return null
+        if (said) {
+          setError(said)
+          return null
+        }
         let p: Prepared
         if (kind === 'transfer') {
           if (!body) throw new Error('Enter an address and an amount.')
@@ -159,13 +192,13 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         if (gate.current.current(id)) setBusy(null)
       }
     },
-    [accountKey, api, kind],
+    [accountKey, api, kind, qc, waits],
   )
 
   /** `accept`: PriceDivergenceWarning.acceptDivergence, present only when the owner ticked the warning box. */
   const approve = useCallback(
     async (accept?: Pick<OwnerSignature, 'acceptDivergence'>) => {
-      if (!accountKey || !prepared) return null
+      if (!accountKey || !prepared || waits()) return null
       if (Date.parse(prepared.tx.expiresAt) < Date.now()) {
         setPrepared(null)
         setError('That approval expired. Tap again to refresh it.')
@@ -174,50 +207,72 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
       setError(null)
       setStopped(false)
       setBusy('signing')
+      const id = gate.current.begin()
+      const shown = () => gate.current.current(id)
+      const body = kind === 'transfer' ? lastTransferBody.current : undefined
       try {
-        // otto/mamoru#587: only the prompt may open the passkey dialog. The submit below has its own error: a request that
-        // fails after the signature is not "you closed the prompt", and Try again must never sign and send twice.
-        let sig: OwnerSignature
-        try {
-          sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
-        } catch (e) {
-          const problem = promptProblemOf(e)
-          if (!problem) throw e
-          setStopped(true)
-          report(
-            { problem, step: 'sign', retry: () => void approveRef.current?.(accept), ...(opts.lead ? { lead: opts.lead } : {}) },
-            () => latest.current.accountKey === accountKey && latest.current.prepared === prepared,
-          )
-          return null
+        const op = await approveOnce({
+          api,
+          qc,
+          what: { id: prepared.tx.prepareId, accountKey, kind: SENT_AS[kind], ...(body ? { amountUsdc: body.amountUsdc } : {}) },
+          signal: prompt.next(),
+          sign: (signal) => signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)), signal),
+          send: (sig) => SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept)),
+          onLost: () => {
+            if (!shown()) return
+            setLostId(prepared.tx.prepareId)
+            setBusy('checking')
+          },
+        })
+        if (shown()) {
+          setPrepared(null)
+          if (op.state === 'failed') setFailed(op)
+          else setResult(op)
         }
-        const op = await SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept))
-        setPrepared(null)
-        setResult(op)
         await Promise.all([
           qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) }),
           qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) }),
         ])
         return op
       } catch (e) {
+        // otto/mamoru#587: only the prompt may open the passkey dialog. A submit that fails after the signature is not "you closed the
+        // prompt", and Try again must never sign and send twice.
+        const problem = promptProblemOf(e)
+        if (problem) {
+          if (shown()) setStopped(true)
+          report(
+            { problem, step: 'sign', retry: () => void approveRef.current?.(accept), ...(opts.lead ? { lead: opts.lead } : {}) },
+            () => latest.current.accountKey === accountKey && latest.current.prepared === prepared,
+          )
+          return null
+        }
+        // Closed meanwhile: Home says what came of it.
+        if (!shown()) return null
+        const no = e instanceof SearchOver ? e.refusal : undefined
+        if (e instanceof SearchOver) {
+          // It is spent. What is said of it is why it was refused, or what is kept of it for as long as it is so.
+          setPrepared(null)
+          if (!no) return null
+        }
         // otto/mamoru#155: the accepted quote went stale between prepare and this submit. Never refused and
         // never executed at a worse price than what was shown; never left submittable on the old numbers
         // either. See recoverFromStaleDivergence for exactly what "cleared first" means here.
-        if (kind === 'transfer' && planIsStale(e) && lastTransferBody.current) {
+        if (kind === 'transfer' && planIsStale(no) && lastTransferBody.current) {
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
           return null
         }
         // otto/mamoru#618 (H-06): a Stop prepared before the engine bought or sold held bitcoin. It is prepared again, for the owner to read and sign.
-        if (kind === 'stop' && planIsStale(e)) {
+        if (kind === 'stop' && planIsStale(no)) {
           await prepare()
           return null
         }
-        setError(errorText(e))
+        setError(errorText(no ?? e))
         return null
       } finally {
-        setBusy(null)
+        if (shown()) setBusy(null)
       }
     },
-    [accountKey, api, kind, prepare, prepared, qc, report, opts.lead],
+    [accountKey, api, kind, prepare, prepared, prompt, qc, report, opts.lead],
   )
 
   const approveRef = useRef<typeof approve | null>(null)
@@ -225,14 +280,20 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
 
   const reset = useCallback(() => {
     gate.current.cancel()
+    prompt.close()
+    // Read here: not said again on Home.
+    if (said.current && isOver(said.current)) lostSends.close(said.current.id)
+    setLostId(null)
+    setFailed(null)
     setPrepared(null)
     setError(null)
     setStopped(false)
     setResult(null)
     setBusy(null)
-  }, [])
+  }, [prompt])
 
-  return { prepared, busy, error, stopped: stopped || error !== null, result, prepare, approve, reset }
+  const why = error ?? (failed ? opLine(failed) : lost && isOver(lost) ? lostLine(lost) : null)
+  return { prepared, busy, error: why, stopped: stopped || why !== null, result, prepare, approve, reset }
 }
 
 /** The operator holds no such approval any more (it ran out, or the operator started again): nothing was sent, and the same file takes a new one. */

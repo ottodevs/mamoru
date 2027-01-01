@@ -27,6 +27,8 @@ export type AdmissionLimits = {
   maxInFlightPerAccountStop: number
   stopPreparesPerMinute: number
   stopPreparesPerMinuteAll: number
+  /** Questions about an approval per account per minute (otto/mamoru#680): an app asks at most every second, and every tab of it asks. */
+  approvalsPerMinute: number
   /** How long a request body may take to arrive (a slow sender holds a slot only this long). */
   bodyTimeoutMs: number
 }
@@ -42,6 +44,7 @@ export const DEFAULT_ADMISSION: AdmissionLimits = {
   maxInFlightPerAccountStop: 2,
   stopPreparesPerMinute: 6,
   stopPreparesPerMinuteAll: 60,
+  approvalsPerMinute: 60,
   bodyTimeoutMs: 5_000,
 }
 
@@ -97,6 +100,7 @@ export class Admission {
   private readonly inFlight: Record<Bucket, number> = { stop: 0, other: 0 }
   private readonly perAccount = new Map<string, number>()
   private readonly prepares = new Map<string, number[]>()
+  private readonly approvals = new Map<string, number[]>()
   private readonly preparesAll: Record<Bucket, number[]> = { stop: [], other: [] }
 
   constructor(readonly limits: AdmissionLimits = DEFAULT_ADMISSION) {}
@@ -130,6 +134,16 @@ export class Admission {
     const n = (this.perAccount.get(k) ?? 1) - 1
     if (n <= 0) this.perAccount.delete(k)
     else this.perAccount.set(k, n)
+  }
+
+  /** Counts one question about an approval of `safe` at `now`; false (and not counted) over its rate. */
+  allowApproval(safe: string, now = Date.now()): boolean {
+    const since = now - MINUTE_MS
+    const mine = (this.approvals.get(safe) ?? []).filter((t) => t > since)
+    const may = mine.length < this.limits.approvalsPerMinute
+    this.approvals.set(safe, may ? [...mine, now] : mine)
+    if (this.approvals.size > 1_000) for (const [key, ts] of this.approvals) if (!ts.some((t) => t > since)) this.approvals.delete(key)
+    return may
   }
 
   /** Counts one prepare of `safe` in bucket `b` at `now`; false (and not counted) over either rate. */

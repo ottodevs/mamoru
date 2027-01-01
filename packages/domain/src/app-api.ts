@@ -428,7 +428,8 @@ export type EthConvert = {
 }
 // enabled: the /ops flag (engine settings bridgeOut) is on for this account and the operator has an Ethereum RPC.
 // convert (#211): the account's last ETH-to-USDC conversion on Ethereum, if any.
-export type BridgeOutView = { route: BridgeOutRoute | null; enabled: boolean; convert?: EthConvert | null }
+// prepareId (otto/mamoru#680): only in the answer to a submit, the approval that it answers; none from an operator of before.
+export type BridgeOutView = { route: BridgeOutRoute | null; enabled: boolean; convert?: EthConvert | null; prepareId?: string }
 // #211: quotedUsdc is what the pool pays now; minUsdc is the least the swap accepts (it reverts below it).
 export type EthConvertToSign = OwnerTxToSign & { convert: { ethWei: string; quotedUsdc: string; minUsdc: string } }
 // gasUsdc (userOp path, #180): the most the account pays for Ethereum gas, in USDC. Absent: Mamoru pays it.
@@ -438,7 +439,8 @@ export type BridgeOutToSign = OwnerTxToSign & { route: { outputUsdc: string; fee
 // POST /api/accounts/:accountKey/ethereum-sibling/prepare -> EthereumSiblingToSign; POST .../ethereum-sibling -> EthereumSiblingView
 export type EthereumSiblingToSign = OwnerTxToSign & { built: { input: MigrateV4Input; safeTxHash: Hex0x } }
 // GET /api/accounts/:accountKey/ethereum-sibling. `offered`: the account may set it up now (none yet, or the last one failed).
-export type EthereumSiblingView = { state: 'none' | 'sending' | 'unconfirmed' | 'done' | 'failed'; offered: boolean; safe?: Hex0x; l1Tx?: Hex0x; sessionKey?: Hex0x }
+// prepareId: as in BridgeOutView.
+export type EthereumSiblingView = { state: 'none' | 'sending' | 'unconfirmed' | 'done' | 'failed'; offered: boolean; safe?: Hex0x; l1Tx?: Hex0x; sessionKey?: Hex0x; prepareId?: string }
 
 // What the operator found when a deposit is above the per-account cap. Amounts in USDC base units.
 export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string; excessUsdc: string }
@@ -728,6 +730,11 @@ export type OpView = {
   txHash?: Hex0x
   block?: number
   updatedAt: string
+  /**
+   * otto/mamoru#680, owner ops: the approval it came from (OwnerTxToSign.prepareId), so an app that lost the answer to what it
+   * sent knows its own. Absent on engine ops, deposits and rows stored before it.
+   */
+  prepareId?: string
   /** transfer: amount in USDC base units, the asset received, and the recipient. */
   amountUsdc?: string
   /** transfer (otto/mamoru#371): Mamoru's yield fee this withdrawal pays to the relayer, USDC base units, on top of amountUsdc. */

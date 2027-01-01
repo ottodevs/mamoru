@@ -11,7 +11,7 @@ import type { AccountGuardiansJson } from '@mamoru/account/guardian/every-safe'
 import { verifyRemote, type RemoteRegistry, defaultRemoteRegistry } from '../remote.ts'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor, teamSafes, type Db, type Env, type TeamsKnown } from '../env.ts'
-import { accountNotFound, apiError } from '../errors.ts'
+import { accountNotFound, apiError, notAnswering } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
@@ -353,7 +353,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     // The cancel and the status do not wait for live funds: an owner can always see and stop a recovery.
-    if ((!always && !liveFunds(env)) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    if ((!always && !liveFunds(env)) || !env.OPERATOR_SECRET || !operatorUrl) return notAnswering(c)
     const path = `/api/accounts/${row.account_key}/${what}`
     const header = base64url(JSON.stringify(accountContext(row, approver)))
     const ts = Math.floor(Date.now() / 1000).toString()
@@ -369,7 +369,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch (e) {
       console.error('operator unreachable', e instanceof Error ? e.message : String(e))
       if (sends) return unknownSend(c)
-      return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+      return notAnswering(c)
     }
   }
 

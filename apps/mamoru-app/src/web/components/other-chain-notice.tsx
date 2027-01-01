@@ -1,10 +1,11 @@
-import type { BridgeOutRoute, BridgeOutToSign, EthConvert, EthConvertToSign, EthereumSiblingView, OtherChainFunds, OtherChainsView } from '@mamoru/domain'
+import type { BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, EthereumSiblingView, OtherChainFunds, OtherChainsView } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
 import { useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
+import { approveOnce, beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
@@ -122,17 +123,23 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const api = useApi()
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
+  const key = queryKeys.bridgeOut(accountKey)
   const [prepared, setPrepared] = useState<BridgeOutToSign | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  const lost = useLostMove(accountKey, 'bridge', busy !== null)
+  const prompt = usePrompt()
   const route = status.isError ? null : (status.data?.route ?? null)
   const underway = route !== null && UNDERWAY.includes(route.state)
 
   async function prepare() {
+    lost.clear()
     setError(null)
     setBusy('preparing')
     try {
-      setPrepared(await api.bridgeOutPrepare(accountKey))
+      const said = await beforeNext(api, qc, accountKey, 'bridge')
+      if (said) setError(lostSends.checking(accountKey, 'bridge') ? null : said)
+      else setPrepared(await api.bridgeOutPrepare(accountKey))
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -150,15 +157,24 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const view = await api.bridgeOut(accountKey, sig)
+      const state = await approveOnce({
+        api,
+        qc,
+        what: { id: prepared.prepareId, accountKey, kind: 'bridge' },
+        sign: (signal) => signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)), signal),
+        send: async (sig) => qc.setQueryData<BridgeOutView>(key, await api.bridgeOut(accountKey, sig))?.route?.state,
+        signal: prompt.next(),
+      })
       setPrepared(null)
-      qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
+      if (state === 'failed' && qc.getQueryData<BridgeOutView>(key)?.route?.state !== state) setError(lostCopy.failed.bridge)
     } catch (e) {
-      setError(errorText(e))
+      // It is spent; what is said of it is why it was refused, or what is kept.
+      if (e instanceof SearchOver) setPrepared(null)
+      const no = e instanceof SearchOver ? e.refusal : e
+      if (no) setError(errorText(no))
     } finally {
       setBusy(null)
-      await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.bridgeOut(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
+      await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
     }
   }
 
@@ -176,19 +192,19 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
             ))}
           </ul>
           <span className="flex justify-end">
-            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
+            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null || lost.checking}>
+              {lost.checking ? lostCopy.busy : busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
             </button>
           </span>
         </span>
       ) : underway ? null : (
         <span className="flex justify-end">
-          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null}>
-            {busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.move}
+          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null || lost.checking}>
+            {lost.checking ? lostCopy.busy : busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.move}
           </button>
         </span>
       )}
-      {error ? <span className="err block">{error}</span> : null}
+      {(error ?? lost.said) ? <span className="err block">{error ?? lost.said}</span> : null}
     </span>
   )
 }
@@ -203,17 +219,23 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const api = useApi()
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
+  const key = queryKeys.bridgeOut(accountKey)
   const [prepared, setPrepared] = useState<EthConvertToSign | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  const lost = useLostMove(accountKey, 'convert', busy !== null)
+  const prompt = usePrompt()
   const convert = status.isError ? null : (status.data?.convert ?? null)
   const underway = convert !== null && (convert.state === 'sending' || convert.state === 'unconfirmed')
 
   async function prepare() {
+    lost.clear()
     setError(null)
     setBusy('preparing')
     try {
-      setPrepared(await api.ethConvertPrepare(accountKey))
+      const said = await beforeNext(api, qc, accountKey, 'convert')
+      if (said) setError(lostSends.checking(accountKey, 'convert') ? null : said)
+      else setPrepared(await api.ethConvertPrepare(accountKey))
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -231,15 +253,24 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
-      const view = await api.ethConvert(accountKey, sig)
+      const state = await approveOnce({
+        api,
+        qc,
+        what: { id: prepared.prepareId, accountKey, kind: 'convert' },
+        sign: (signal) => signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)), signal),
+        send: async (sig) => qc.setQueryData<BridgeOutView>(key, await api.ethConvert(accountKey, sig))?.convert?.state,
+        signal: prompt.next(),
+      })
       setPrepared(null)
-      qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
+      if (state === 'failed' && qc.getQueryData<BridgeOutView>(key)?.convert?.state !== state) setError(lostCopy.failed.convert)
     } catch (e) {
-      setError(errorText(e))
+      // It is spent; what is said of it is why it was refused, or what is kept.
+      if (e instanceof SearchOver) setPrepared(null)
+      const no = e instanceof SearchOver ? e.refusal : e
+      if (no) setError(errorText(no))
     } finally {
       setBusy(null)
-      await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.bridgeOut(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
+      await Promise.all([qc.invalidateQueries({ queryKey: key }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
     }
   }
 
@@ -261,19 +292,19 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
             ))}
           </ul>
           <span className="flex justify-end">
-            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null}>
-              {busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
+            <button type="button" className="cta" onClick={() => void approve()} disabled={busy !== null || lost.checking}>
+              {lost.checking ? lostCopy.busy : busy === 'signing' ? otherChainCopy.signing : otherChainCopy.approve}
             </button>
           </span>
         </span>
       ) : underway ? null : (
         <span className="flex justify-end">
-          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null}>
-            {busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.convert}
+          <button type="button" className="cta" onClick={() => void prepare()} disabled={busy !== null || lost.checking}>
+            {lost.checking ? lostCopy.busy : busy === 'preparing' ? otherChainCopy.preparing : otherChainCopy.convert}
           </button>
         </span>
       )}
-      {error ? <span className="err block">{error}</span> : null}
+      {(error ?? lost.said) ? <span className="err block">{error ?? lost.said}</span> : null}
     </span>
   )
 }

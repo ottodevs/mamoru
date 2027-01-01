@@ -47,6 +47,9 @@ const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 
 type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge' | 'strategyChoose' | 'strategyMovePrepare' | 'strategyMove'>
 
+/** As the operator makes them: the time first, so a later one is greater. */
+export const fixtureApprovalId = (n: number): string => Date.now().toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
+
 export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
   const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
     const c = choiceOf(s)
@@ -151,14 +154,19 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
           'Whatever it takes out, buys or sells stays in your Safe, never with anyone else',
         ],
         expiresAt: new Date(Date.now() + 600_000).toISOString(),
-        prepareId: `prep_strategy_${calls.length}`,
+        prepareId: fixtureApprovalId(calls.length),
         policyId: MIX_POLICY,
         strategyMove: { policyId: MIX_POLICY, ...(start === 'paused' ? { pauseEnds: true } : {}) } as StrategyMoveInput,
       }
       return delay(tx)
     },
-    strategyMove: () => {
+    strategyMove: (_k, body) => {
       calls.push('move')
+      const unknown = () => no(504, 'SEND_UNKNOWN', 'Mamoru is checking it. Look at your account before you approve again.')
+      if (first && start === 'silent') {
+        first = false
+        return delay(null).then(unknown)
+      }
       const c = take('mix')
       setTimeout(() => {
         signed = true
@@ -166,13 +174,13 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         op.txHash = `0x${'d'.repeat(64)}` as Hex0x
         op.updatedAt = new Date().toISOString()
       }, 4000)
-      const op: OpView = { opId: `own-${c.id}-renew`, kind: 'renew', state: 'submitted', strategyMove: true, choice: { id: c.id, strategy: 'policy', running: true }, updatedAt: new Date().toISOString() }
+      const op: OpView = { opId: `own-${100 + c.id}-renew`, prepareId: body.prepareId, kind: 'renew', state: 'submitted', strategyMove: true, choice: { id: c.id, strategy: 'policy', running: true }, updatedAt: new Date().toISOString() }
       ops = [op, ...base]
       run(c, 4000)
       // Lost on its way back: the history has it.
       if (first && start === 'unsure') {
         first = false
-        return delay(null).then(lost)
+        return delay(null).then(unknown)
       }
       return delay(op)
     },

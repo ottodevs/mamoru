@@ -707,6 +707,7 @@ describe('every route that asks for or sends an owner approval takes any passkey
     '/strategy/challenge': 'what an owner passkey signs to choose a strategy: no operator is sent it (strategy-choice.test.ts)',
     '/strategy': 'that choice, checked by the Worker for any passkey of the account (strategy-choice.test.ts)',
     '/strategy/keep': 'the answer to a notice',
+    '/approval': 'the id of an approval, to ask what came of it: nothing is approved (approval-asked.test.ts)',
   }
   const owned = '/api/accounts/:accountKey'
 
@@ -719,7 +720,8 @@ describe('every route that asks for or sends an owner approval takes any passkey
     test(path, async () => {
       const w = await both({ live: true, any: true, owners: [WALLET, K2.proxy] })
       await drive(w, K2.credentialId)
-      const sent = posts(w).at(-1)
+      // After a refusal the operator is asked what came of it (otto/mamoru#680): that is not one of these.
+      const sent = posts(w).findLast((c) => c.path !== '/approval')
       expect([sent?.path.endsWith('/prepare'), sent?.ctx.approver]).toEqual([path.endsWith('/prepare') || path === '/backup-owner/follow', key(K2)])
     })
 })

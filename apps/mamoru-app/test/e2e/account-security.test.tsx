@@ -81,7 +81,7 @@ describe('the notice above the page', () => {
 })
 
 describe('one notice at a time (#616)', () => {
-  const quiet = { recovery: false, signature: false, strategies: false, recoveryOffered: true }
+  const quiet = { recovery: false, signature: false, strategies: false, recoveryOffered: true, line: false }
   const at = (sec: AccountSecurity | undefined, o: Partial<Parameters<typeof homeNotice>[0]> = {}) => homeNotice({ sec, ...quiet, ...o })
   const signerOnly = accountSecurity(status(1), true)
   const recoveryOnly = accountSecurity({ ...status(2), owners: [SIGNER], methods: { signing: 1, recovery: 1, ok: true } } as GuardianStatusJson, true)
@@ -93,6 +93,15 @@ describe('one notice at a time (#616)', () => {
     expect(at(accountSecurity(status(2), false), { strategies: true })).toBe('strategies')
     expect(at(accountSecurity(status(2), false))).toBe('backup')
     expect(at(accountSecurity(status(2), true))).toBeNull()
+  })
+  test('#680: while Home says that an approval is checked, or was not sent, only what cannot wait is above it', () => {
+    const line = { line: true, strategies: true }
+    for (const sec of [accountSecurity(status(0), false), signerOnly, recoveryOnly, accountSecurity(status(2), false), undefined]) expect(at(sec, line)).toBeNull()
+    expect(at(accountSecurity(status(0), false), { ...line, recovery: true })).toBe('recovery')
+    expect(at(accountSecurity(status(0), false), { ...line, signature: true })).toBe('signature')
+    expect(at(accountSecurity({ ...status('waiting'), heldByOthers: true } as GuardianStatusJson, true), line)).toBe('security')
+    expect(at(accountSecurity(status('waiting'), true), line)).toBe('security')
+    expect(at(accountSecurity({ ...status(2), foundGuardians: [FILE] } as GuardianStatusJson, true), line)).toBe('security')
   })
   test('#634: what is not read yet holds back what comes after it, and only that', () => {
     const unread = { signature: null, strategies: null }

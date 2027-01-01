@@ -4,14 +4,15 @@
 // the review opens (otto/mamoru#634), and nothing is requested between the hold and the passkey prompt.
 import type { FundingView, OpView, StrategyView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { askNow, beforeNext, isOver, lostLine, lostSends, useLostSends, useSaidHere, type LostSend } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { strategiesCopy as copy, type StrategyCheck, type StrategyCost, type StrategyId } from '../lib/strategies.ts'
-import { approveStrategy, askToSign, outcomeOf, pendingApproval, RENEW_MS, signWithPasskey, stillGood, type Asked } from '../lib/strategy-approve.ts'
+import { approveStrategy, askToSign, outcomeOf, pendingApproval, RENEW_MS, signWithPasskey, stillGood, taken, type Asked } from '../lib/strategy-approve.ts'
 import { canChoose, mixAfter, mixNow, needsMove, strategyCost, strategyNow, vaultOf } from '../lib/strategy-choice.ts'
 import { Strategies } from './strategies.tsx'
 import { showToast } from './toast.tsx'
@@ -59,13 +60,44 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   /** An approval that left, from this stage or from one closed before it. One that is done is of no matter to the other strategy. */
   const left = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
   const pending = left?.state === 'done' && left.strategy !== review ? null : left
+  /** The strategy as the Worker has it now: what the app shows, whatever was just signed (ST-03). Null: it could not be read. */
+  const readAgain = useCallback(async (): Promise<StrategyView | null> => {
+    const queryKey = queryKeys.strategy(accountKey)
+    // One on its way may have left before the approval did: its answer is dropped.
+    await qc.cancelQueries({ queryKey })
+    return qc.fetchQuery({ queryKey, queryFn: () => api.strategy(accountKey), staleTime: 0, retry: 2, retryDelay: 600, networkMode: 'always' }).catch(() => null)
+  }, [qc, api, accountKey])
+  // otto/mamoru#680: the answer to a transaction was lost, in this page or in one before it. Nothing is signed while it is looked for,
+  // and the stage says what came of it. One that did not arrive is of no matter to a choice that takes no transaction.
+  const found = useLostSends(accountKey).find((l) => l.kind === 'strategy' && l.state !== 'asked')
+  const lost = found && isOver(found) && (!move || found.closed) ? undefined : found
+  useSaidHere([lost?.id])
+  const last = useRef<LostSend | undefined>(undefined)
+  useEffect(() => {
+    const was = last.current
+    last.current = found
+    if (!was || found) return
+    const op = qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops.find((o) => o.prepareId === was.id)
+    if (!op) return
+    if (op.state === 'failed') return pendingApproval.set(accountKey, { state: 'refused', message: copy.review.failed })
+    // It was sent. What it became is what the Worker says, as after any other answer (ST-03).
+    const before = (op.choice?.id ?? 1) - 1
+    pendingApproval.set(accountKey, { state: 'sending' })
+    void readAgain().then((v) =>
+      pendingApproval.set(accountKey, taken(v, 'mix', before) ? { state: 'done', strategy: 'mix' } : { state: 'unsure', strategy: 'mix', before, move: true, message: copy.unsaved, at: Date.now() }),
+    )
+  }, [found, accountKey, qc, readAgain])
   const runs = canChoose(f)
   const keyOf = (s: StrategyId | null) => ['strategy-check', accountKey, s, moves(s)] as const
   const checkKey = keyOf(review)
   const check = useQuery({
     queryKey: checkKey,
-    queryFn: () => askToSign(api, accountKey, review!, move),
-    enabled: review !== null && signing === null && pending === null && !reading && runs,
+    queryFn: async () => {
+      const said = move ? await beforeNext(api, qc, accountKey, 'strategy') : null
+      if (said) throw new Error(said)
+      return askToSign(api, accountKey, review!, move)
+    },
+    enabled: review !== null && signing === null && pending === null && !lost && !reading && runs,
     staleTime: Infinity,
     // Going from one strategy to the other and back asks once: a transaction being prepared holds the account's engine.
     gcTime: RENEW_MS,
@@ -82,6 +114,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const shown = ((): StrategyCheck => {
     if (signing) return ready(signing)
     if (pending?.state === 'done') return { state: 'taken' }
+    if (pending?.state === 'refused') return { state: 'refused', message: pending.message }
+    if (lost) return reading ? { state: 'loading' } : { state: 'refused', message: lostLine(lost), ...(isOver(lost) ? {} : { unsure: true }) }
     if (pending?.state === 'unsure') return reading ? { state: 'loading' } : { state: 'refused', message: pending.message, unsure: true }
     if (!runs) return { state: 'refused', message: copy.review.unavailable }
     if (check.isError && !check.isFetching) return { state: 'refused', message: errorText(check.error) }
@@ -92,13 +126,6 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   const raw = review && ops ? strategyCost(review, f, ops) : null
   const cost: StrategyCost = raw !== null ? { state: 'ready', usdc: cents(raw) } : reading || (!ops && qc.isFetching({ queryKey: queryKeys.ops(accountKey) }) > 0) ? { state: 'loading' } : { state: 'unavailable' }
 
-  /** The strategy as the Worker has it now: what the app shows, whatever was just signed (ST-03). Null: it could not be read. */
-  const readAgain = useCallback(async (): Promise<StrategyView | null> => {
-    const queryKey = queryKeys.strategy(accountKey)
-    // One on its way may have left before the approval did: its answer is dropped.
-    await qc.cancelQueries({ queryKey })
-    return qc.fetchQuery({ queryKey, queryFn: () => api.strategy(accountKey), staleTime: 0, retry: 2, retryDelay: 600, networkMode: 'always' }).catch(() => null)
-  }, [qc, api, accountKey])
   /** The account and its history, read after this call began. False when one of them was not. */
   const readAccount = async (): Promise<boolean> => {
     const since = Date.now()
@@ -108,6 +135,19 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   }
 
   const retry = async () => {
+    if (pending?.state === 'refused') return pendingApproval.set(accountKey, null)
+    if (lost && isOver(lost)) {
+      lostSends.close(lost.id)
+      // What was prepared before it ended did not ask about it.
+      return void qc.resetQueries({ queryKey: checkKey })
+    }
+    if (lost) {
+      // It is asked about all the time: now as well.
+      askNow()
+      setReading(true)
+      await readAccount()
+      return setReading(false)
+    }
     if (pending && pending.state !== 'unsure') return
     if (check.isError && !pending) void check.refetch()
     if (!pending && runs && raw !== null) return
@@ -123,21 +163,21 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, from, onClose }
   }
 
   const approve = async (s: StrategyId, signal: AbortSignal): Promise<{ ok: true } | { ok: false; message: string | null }> => {
-    if (asked?.strategy !== s || pending) return { ok: false, message: copy.review.expired }
+    if (asked?.strategy !== s || pending || (found && !isOver(found))) return { ok: false, message: copy.review.expired }
     const before = view.choice?.id ?? 0
     setSigning(asked)
     // A renewal on its way is dropped: this is the one that was read. Nothing is waited for before the prompt.
     void qc.cancelQueries({ queryKey: checkKey })
-    const done = await approveStrategy({ api, accountKey, asked, before, signal, sign: () => signWithPasskey(accountKey, asked, signal), onSend: () => pendingApproval.set(accountKey, { state: 'sending' }), read: readAgain })
+    const done = await approveStrategy({ api, qc, accountKey, asked, before, signal, sign: (closes) => signWithPasskey(accountKey, asked, closes), onSend: () => pendingApproval.set(accountKey, { state: 'sending' }), read: readAgain })
     if (!done.ok && !done.sent && done.prompt) report({ problem: done.prompt, step: 'sign' })
     // What was signed is spent, or too old: the next approval signs a new one. The other strategy's was over the account before it.
     if (done.sent) qc.removeQueries({ queryKey: ['strategy-check', accountKey], type: 'inactive' })
-    if (done.sent || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
+    if (done.sent || (!done.ok && done.spent) || !stillGood(asked)) await qc.resetQueries({ queryKey: checkKey })
     if (done.sent) {
       for (const queryKey of [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]) void qc.invalidateQueries({ queryKey })
-      pendingApproval.set(accountKey, done.ok ? { state: 'done', strategy: s } : done.unsure ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message, at: Date.now() } : null)
-      // The stage was closed over it: said where the owner is now.
-      if (signal.aborted) showToast({ text: done.ok ? `${copy.done.title} ${copy.done.line}` : done.message }, 8_000)
+      pendingApproval.set(accountKey, done.ok ? { state: 'done', strategy: s } : done.unsure && !done.lost ? { state: 'unsure', strategy: s, before, move: 'tx' in asked, message: done.message, at: Date.now() } : null)
+      // The stage was closed over it: said where the owner is now. Home has a line of its own for one that is looked for.
+      if (signal.aborted && (done.ok || !done.lost)) showToast({ text: done.ok ? `${copy.done.title} ${copy.done.line}` : done.message }, 8_000)
     }
     setSigning(null)
     return done.ok ? { ok: true } : { ok: false, message: done.message }

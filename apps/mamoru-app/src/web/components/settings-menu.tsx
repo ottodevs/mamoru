@@ -9,6 +9,7 @@ import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSignInChallenge } from '../api/queries.ts'
 import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
+import { lostSends } from '../lib/lost-answer.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { pop } from '../lib/pop.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
@@ -118,6 +119,8 @@ export const HIDDEN_SETTINGS_SECTIONS: readonly SettingsSection[] = [
  */
 export async function lockNow(qc: QueryClient, accountKey: string, done: () => void, lock: (key: string) => Promise<boolean> = lockAccount): Promise<void> {
   if (!(await lock(accountKey))) return showToast({ text: settingsCopy.lockFailed })
+  // otto/mamoru#680: first what is still looking for an approval, so it writes nothing back.
+  lostSends.forget()
   done()
   await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { concat, decodeErrorResult, decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, pad, parseAbi, parseAbiItem, parseEventLogs, getAddress, isAddress, isAddressEqual, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
-import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountContext, type AccountSavings, type Address, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type ReturnHomeStatus, type StopInput, type WhatsNew, type FundingView, type MoneyChain, type MoneyInFlight, type MoneyMap, type OpView, type OwnerSignature, type OwnerTxToSign, type PriceDivergenceLeg, type PriceDivergenceWarning, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
+import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountContext, type AccountSavings, type Address, type ApprovalAnswer, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type ReturnHomeStatus, type StopInput, type WhatsNew, type FundingView, type MoneyChain, type MoneyInFlight, type MoneyMap, type OpView, type OwnerSignature, type OwnerTxToSign, type PriceDivergenceLeg, type PriceDivergenceWarning, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
@@ -69,6 +69,7 @@ import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExi
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
 import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWei, reserveRefillWei } from './gas-reserve.ts'
 import { Lock } from './lock.ts'
+import { approvalId } from './approvals.ts'
 import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, shortAddress, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
 import type { Relayer } from './relayer.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
@@ -7961,13 +7962,7 @@ export class Operator {
     // the store's own record, so it can never schedule work against an object a mutating call will later replace.
     if (this.store.state.accounts[acc.accountKey] === acc) this.reconcileSoon(acc)
     const kept = collapseFailed(includeFailedEngine ? acc.ops : acc.ops.filter((o) => !(o.opId.startsWith('eng-') && o.state === 'failed')))
-    // otto/mamoru#215: a bridge row shows where its burn is now (burned on Base, minted on Monad), from the bridge journal.
-    const moving = acc.active ? this.strategyMoveOf(acc)?.id : undefined
-    const all: OpView[] = kept.map((o) => {
-      const b = o.bridge && this.cfg.bridgeMonad?.view((o as { userOpHash?: Hex }).userOpHash)
-      const op = b ? { ...o, bridge: b } : o
-      return op.choice && op.choice.id === moving ? { ...op, choice: { ...op.choice, running: true } } : op
-    })
+    const all = kept.map(this.shown(acc))
     // otto/mamoru#340: and every deposit found (watchDeposits), after the ops (the history orders by block and time):
     // the final ones, then those less than DEPOSIT_CONFIRM_SECONDS deep, as arriving.
     // Only to a client that asks (`deposits=1`): an app from before them would count an arriving one as an op in flight
@@ -7986,6 +7981,16 @@ export class Operator {
     if (i >= 0) return { ops: all.slice(i + 1) }
     const t = Date.parse(after)
     return { ops: Number.isNaN(t) ? [...all, ...deposits] : [...all, ...deposits].filter((o) => Date.parse(o.updatedAt) > t) }
+  }
+
+  /** An operation as its owner sees it. otto/mamoru#215: a bridge shows where its burn is now (burned on Base, minted on Monad), from the bridge journal. */
+  private shown(acc: AccountState): (o: OpView) => OpView {
+    const moving = acc.active ? this.strategyMoveOf(acc)?.id : undefined
+    return (o) => {
+      const b = o.bridge && this.cfg.bridgeMonad?.view((o as { userOpHash?: Hex }).userOpHash)
+      const op = b ? { ...o, bridge: b } : o
+      return op.choice && op.choice.id === moving ? { ...op, choice: { ...op.choice, running: true } } : op
+    }
   }
 
   // ---- owner side: prepare -------------------------------------------------
@@ -8094,7 +8099,8 @@ export class Operator {
     if (kind === 'activate' && extra.built && (extra.built.safeTxHash.toLowerCase() !== safeTxHash.toLowerCase() || extra.built.input.safeNonce !== nonce.toString())) {
       throw new HttpError(409, 'ONE_AUTH_STALE', 'your Safe changed while the Start was prepared: prepare it again')
     }
-    const prepareId = toHex(randomBytes(16)).slice(2)
+    // otto/mamoru#680: step 1 of the update is sent by the operator of another chain, so nobody is told here what came of it by its id.
+    const prepareId = kind === 'migrate-v4' ? toHex(randomBytes(16)).slice(2) : approvalId()
     const expires = Date.now() + PREPARE_TTL_MS
     for (const [id, p] of this.prepared) if (p.expires < Date.now()) this.prepared.delete(id)
     // part2 #7: a few open prepares per account and kind of exit (the oldest goes; a Stop never evicts, nor is evicted
@@ -10464,6 +10470,20 @@ export class Operator {
     return this.hold(acc, live, 'stop', calls, summary, { revokes, stopPlan: plan, ...(seen ? { held: seen } : {}) })
   }
 
+  // ---- owner side: what came of an approval (otto/mamoru#680, approvals.ts) ----
+
+  /** The operation that an approval of this account became: `record` and `arm` write it down before anything is sent. */
+  approvalSent(ctx: AccountContext, id: string): ApprovalAnswer | null {
+    const { acc } = this.account(ctx, { readOnly: true })
+    const op = acc.ops.find((o) => o.prepareId === id)
+    return op ? { state: 'sent', prepareId: id, op: collapseFailed([op]).map(this.shown(acc))[0]! } : null
+  }
+
+  /** What was prepared for this account under that id is not taken any more. */
+  dropApproval(accountKey: string, id: string): void {
+    if (this.prepared.get(id)?.accountKey === accountKey) this.prepared.delete(id)
+  }
+
   // ---- owner side: submit --------------------------------------------------
 
   async submit(ctx: AccountContext, kind: OwnerKind, body: OwnerSignature, via: { strategyMove?: true } = {}): Promise<OpView> {
@@ -11417,6 +11437,7 @@ export class Operator {
   /** Keeps on the op what a late receipt needs to apply the owner tx (grants, revokes) and what history shows (transfer). */
   private stash(acc: AccountState, op: OpView, p: Prepared): void {
     const o = op as StoredOp
+    o.prepareId = p.prepareId
     if ((p.kind === 'activate' || p.kind === 'renew') && p.grants) o.ownerGrants = p.grants
     if ((p.kind === 'activate' || p.kind === 'renew') && p.remote) o.ownerRemote = p.remote
     if ((p.kind === 'activate' || p.kind === 'renew') && p.capUsdc) o.capUsdc = p.capUsdc

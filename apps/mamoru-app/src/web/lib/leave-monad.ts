@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys, useOps } from '../api/queries.ts'
+import { approveOnce, beforeNext, isOver, lostLine, lostSends, SearchOver, useLostSends, usePrompt, useSaidHere } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
@@ -66,6 +67,9 @@ export function stepState(step: Pick<LeaveStep, 'done'>, sent: Pick<OpView, 'opI
   return now.state === 'confirmed' ? 'done' : now.state === 'failed' ? 'failed' : 'sent'
 }
 
+/** What each step is when its answer is lost (otto/mamoru#680). */
+const SENT_AS = { 'monad-sell': 'sale', 'return-home': 'return', renew: 'renew' } as const
+
 /** Codes that mean the Monad position is not all USDC yet (or its transaction is on its way): the step waits. */
 const UNWINDING = new Set(['MONAD_UNWIND_PENDING', 'STOP_IN_FLIGHT'])
 const said = (e: unknown): string => (e instanceof ApiRequestError && e.code && UNWINDING.has(e.code) ? leaveMonadCopy.unwinding : errorText(e))
@@ -84,7 +88,20 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   /** The operation each signature became, as the operator answered the submit. */
   const [sent, setSent] = useState<Partial<Record<LeaveKind, OpView>>>({})
   const [signing, setSigning] = useState<LeaveKind | null>(null)
+  // otto/mamoru#680: the steps whose answer was lost, in this page or in one before it: each waits until it is known.
+  const lostMonad = useLostSends(monadKey)
+  const lostBase = useLostSends(baseKey)
+  const lostOf = useCallback((kind: LeaveKind) => (kind === 'renew' ? lostBase : lostMonad).find((l) => l.kind === SENT_AS[kind] && l.state !== 'asked'), [lostBase, lostMonad])
+  const keyOf = useCallback((kind: LeaveKind) => (kind === 'renew' ? baseKey : monadKey), [baseKey, monadKey])
+  // One that this screen is sending is `signing`; one that it sent before it was closed is not.
+  const isChecking = useCallback((kind: LeaveKind): boolean => {
+    const l = lostOf(kind)
+    return signing === kind ? !!l && !isOver(l) : lostSends.checking(keyOf(kind), SENT_AS[kind])
+  }, [keyOf, lostOf, signing])
+  useSaidHere(open ? steps.map((s) => lostOf(s.kind)?.id) : [])
   const asking = useRef(new Set<LeaveKind>())
+  const prompt = usePrompt()
+  useEffect(() => void (open || prompt.close()), [open, prompt])
   const monadOps = useOps(monadKey, open).data?.ops
   const baseOps = useOps(baseKey, open).data?.ops
   const stateOf = useCallback((s: LeaveStep) => stepState(s, sent[s.kind], (s.chain === 'monad' ? monadOps : baseOps) ?? []), [baseOps, monadOps, sent])
@@ -99,6 +116,8 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
       asking.current.add(kind)
       setHeld((h) => ({ ...h, [kind]: { tx: h[kind]?.tx ?? null, error: null, preparing: true } }))
       try {
+        const before = await beforeNext(api, qc, keyOf(kind), SENT_AS[kind])
+        if (before) return setHeld((h) => ({ ...h, [kind]: { tx: null, error: lostSends.checking(keyOf(kind), SENT_AS[kind]) ? null : before, preparing: false } }))
         const tx = kind === 'monad-sell' ? await api.monadSellPrepare(monadKey) : kind === 'return-home' ? await api.returnHomePrepare(monadKey, home) : await api.renewPrepare(baseKey)
         setHeld((h) => ({ ...h, [kind]: { tx, error: null, preparing: false } }))
       } catch (e) {
@@ -107,7 +126,7 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
         asking.current.delete(kind)
       }
     },
-    [api, baseKey, home, monadKey],
+    [api, baseKey, home, keyOf, monadKey, qc],
   )
 
   const isDone = useCallback((s: LeaveStep) => stateOf(s) === 'done', [stateOf])
@@ -116,8 +135,9 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   const preparable = useCallback((): LeaveKind[] => {
     const monad = steps.find((s) => s.chain === 'monad' && !isDone(s))
     const base = steps.find((s) => s.chain === 'base' && !isDone(s))
-    return [...(monad && !monad.waiting && stateOf(monad) === 'open' ? [monad.kind] : []), ...(base && stateOf(base) === 'open' ? [base.kind] : [])]
-  }, [isDone, stateOf, steps])
+    const ready = (s: LeaveStep) => stateOf(s) === 'open' && !isChecking(s.kind)
+    return [...(monad && !monad.waiting && ready(monad) ? [monad.kind] : []), ...(base && ready(base) ? [base.kind] : [])]
+  }, [isChecking, isDone, stateOf, steps])
 
   // An operation that failed after it was sent: the step is open again and says so; nothing is counted as done.
   const failed = steps.filter((s) => stateOf(s) === 'failed').map((s) => s.kind).join(',')
@@ -140,7 +160,10 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
   const approve = useCallback(
     async (kind: LeaveKind) => {
       const cur = held[kind]
-      if (signing || cur?.preparing || sent[kind]) return
+      if (signing || cur?.preparing || sent[kind] || isChecking(kind)) return
+      const accountKey = keyOf(kind)
+      // Read by who taps: a step is also prepared by itself, which takes nothing away.
+      lostSends.dropNever(accountKey, SENT_AS[kind])
       if (!cur?.tx) return void prepare(kind)
       if (expired(cur.tx)) {
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))
@@ -149,24 +172,38 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
         return
       }
       setSigning(kind)
+      const { tx } = cur
       try {
-        const sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(baseKey)))
-        const op = kind === 'monad-sell' ? await api.monadSell(monadKey, sig) : kind === 'return-home' ? await api.returnHome(monadKey, sig) : await api.renew(baseKey, sig)
+        const op = await approveOnce({
+          api,
+          qc,
+          what: { id: tx.prepareId, accountKey, kind: SENT_AS[kind] },
+          sign: (signal) => signOwnerTx(tx, askedFor(tx, storedCredential(baseKey)), signal),
+          send: (sig) => (kind === 'monad-sell' ? api.monadSell(monadKey, sig) : kind === 'return-home' ? api.returnHome(monadKey, sig) : api.renew(baseKey, sig)),
+          signal: prompt.next(),
+        })
         setSent((x) => ({ ...x, [kind]: op }))
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))
       } catch (e) {
-        setHeld((h) => ({ ...h, [kind]: { tx: cur.tx, preparing: false, error: said(e) } }))
+        // It is spent, and is prepared again; what is said of it is why it was refused, or what is kept.
+        const no = e instanceof SearchOver ? e.refusal : e
+        setHeld((h) => ({ ...h, [kind]: { tx: e instanceof SearchOver ? null : tx, preparing: false, error: no ? said(no) : null } }))
       } finally {
         setSigning(null)
         refresh()
       }
     },
-    [api, baseKey, held, monadKey, prepare, refresh, sent, signing],
+    [api, baseKey, held, isChecking, keyOf, monadKey, prepare, prompt, qc, refresh, sent, signing],
   )
 
   const total = steps.length
   const doneCount = steps.filter(isDone).length
-  return { held, signing, approve, isDone, isSent, total, doneCount, finished: doneCount === total }
+  /** What was said of a step that did not arrive, or of one that failed. */
+  const errorOf = (kind: LeaveKind): string | null => {
+    const l = lostOf(kind)
+    return held[kind]?.error ?? (l && isOver(l) ? lostLine(l) : null)
+  }
+  return { held, signing, isChecking, errorOf, approve, isDone, isSent, total, doneCount, finished: doneCount === total }
 }
 
 export type LeaveMonad = ReturnType<typeof useLeaveMonad>

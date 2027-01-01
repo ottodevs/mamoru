@@ -17,15 +17,18 @@ export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?
  *
  * otto/mamoru#634: `null` is "not read yet". What comes after it in this order waits, or it would show for a moment and leave. A guardian nobody
  * knows does not: that is said at once.
+ *
+ * otto/mamoru#680: nor does it wait for `line`, which Home says below of an approval (lib/lost-answer.ts). The rest of the security, the strategy
+ * and the backup do: never two notices at once.
  */
-export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
+export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; signature: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean; line: boolean }): HomeNotice | null {
   if (o.recovery) return 'recovery'
   const { sec } = o
   if (ownersFirst(sec)) return 'security'
   if (o.signature) return 'signature'
   if (!sec?.known) return null
   if (sec.reason === 'unknown-guardian') return 'security'
-  if (o.signature === null) return null
+  if (o.line || o.signature === null) return null
   if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
   if (o.strategies === null) return null
   if (o.strategies) return 'strategies'

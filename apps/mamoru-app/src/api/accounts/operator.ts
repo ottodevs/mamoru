@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono'
-import type { AccountContext, Address, MigrateV4Input, MonadSellInput, RemoteSpec, ReturnHomeInput, StopInput } from '@mamoru/domain'
+import { readApproval, type AccountContext, type Address, type MigrateV4Input, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type StopInput } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { GuardianError, guardianFollow, guardiansHeld, sameFollow, type GuardianFollow, type SafeKnown } from '@mamoru/account/guardian'
@@ -9,7 +9,7 @@ import { registryFor, type Registry } from '@mamoru/registry'
 import { V4_DOMAIN_BY_CHAIN } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
-import { accountNotFound, apiError } from '../errors.ts'
+import { accountNotFound, apiError, notAnswering } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
@@ -84,25 +84,63 @@ export async function operatorSignature(secret: string, method: string, path: st
   return Array.from(mac, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-/** A signed GET of `/api/accounts/<key>/<what>` at the operator of `row`'s chain; null when it cannot be had (unset, unreachable, not OK). */
-export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> {
+/** A signed call of `/api/accounts/<key>/<what>` at the operator of `row`'s chain, a POST when it has a `body`; null when it cannot be had (unset, unreachable, not OK). */
+async function operatorCall(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string, body?: string, timeoutMs = OPERATOR_TIMEOUT_MS): Promise<unknown | null> {
   const env = c.env
+  const method = body === undefined ? 'GET' : 'POST'
   const operatorUrl = operatorUrlFor(env, row.chain_id)
   if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return null
   const path = `/api/accounts/${row.account_key}/${what}`
   const header = base64url(JSON.stringify(accountContext(row)))
   const ts = Math.floor(Date.now() / 1000).toString()
-  const sig = await operatorSignature(env.OPERATOR_SECRET, 'GET', path, header, '', ts)
+  const sig = await operatorSignature(env.OPERATOR_SECRET, method, path, header, body ?? '', ts)
   try {
-    const res = await operatorFetch(operatorUrl + path, { method: 'GET', headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json' }, signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS) })
+    const res = await operatorFetch(operatorUrl + path, {
+      method,
+      headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
     return res.ok ? await res.json() : null
   } catch (e) {
     console.error('operator unreachable', e instanceof Error ? e.message : String(e))
     return null
   }
 }
+export const operatorGet = (c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> => operatorCall(c, operatorFetch, row, what)
 
-const unavailable = (c: Context) => apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+/**
+ * otto/mamoru#680: a signed action left the Worker, and no answer came or one that is not the operator's. Every other answer goes on as it
+ * is: the app asks what came of the approval after all of them (lib/lost-answer.ts). The words are for a page from before that.
+ */
+const sendUnknown = (c: Context) => apiError(c, 504, 'Mamoru is checking it. Look at your account before you approve again.', 'SEND_UNKNOWN')
+
+const parsed = (text: string): unknown => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+/** What came of an approval is answered from memory (approvals.ts of the operator): one that takes longer is asked again by the app. */
+const ASK_TIMEOUT_MS = 15_000
+/** otto/mamoru#680: the operator says that this approval never was sent, and never will be. Nothing else says it. */
+export const neverSent = async (c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, prepareId: unknown): Promise<boolean> =>
+  readApproval(await operatorCall(c, operatorFetch, row, 'approval', JSON.stringify({ prepareId }), ASK_TIMEOUT_MS), String(prepareId))?.state === 'never'
+/**
+ * otto/mamoru#680: what came of an approval whose answer was lost, as the operator of this account's chain says it, and only in one of
+ * its three forms. "never" releases the button, so nothing else may look like it: an operator from before the question, or any other
+ * answer, is "could not check". One that does not answer is asked again.
+ */
+const askedOf: ForwardGuard = async (c, _row, body) => {
+  const prepareId = (parsed(body) as { prepareId?: unknown } | null)?.prepareId
+  return async (answer) => {
+    if (!answer || answer.status >= 500 || answer.status === 429) return notAnswering(c)
+    const said = answer.status === 200 ? readApproval(parsed(answer.text), String(prepareId)) : null
+    return said ? c.json(said, 200, { 'cache-control': 'no-store' }) : apiError(c, 502, 'Mamoru could not check that approval.', 'APPROVAL_NOT_CHECKED')
+  }
+}
+
 const tooLarge = (c: Context) => apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
 
 /**
@@ -449,7 +487,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const home = await env.DB.prepare('SELECT * FROM accounts WHERE user_id = ? AND chain_id = ? AND env = ?').bind(row.user_id, BASE, row.env).first<AccountRow>()
     if (!home) return refusedBuild(c, row, 'home')
     const operatorUrl = operatorUrlFor(env, BASE)
-    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return notAnswering(c)
     const path = `/api/accounts/${home.account_key}/return-home/fence`
     const header = base64url(JSON.stringify(accountContext(home)))
     const ts = Math.floor(Date.now() / 1000).toString()
@@ -462,7 +500,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       text = await res.text()
     } catch (e) {
       console.error('operator unreachable (return-home fence)', e instanceof Error ? e.message : String(e))
-      return unavailable(c)
+      return notAnswering(c)
     }
     if (res.status === 409) return new Response(text, { status: 409, headers: { 'content-type': res.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-store' } })
     let fenced = false
@@ -471,7 +509,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     } catch {}
     if (!fenced) {
       console.error(`return-home fence for ${row.account_key} not confirmed: status ${res.status}`)
-      return unavailable(c)
+      return notAnswering(c)
     }
     return null
   }
@@ -490,7 +528,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#680: a signed action, or a question, which no passkey approves. */ is?: 'send' | 'question'; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -517,12 +555,12 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
 
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
-    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return notAnswering(c)
     const then = await opts.guard?.(c, row, body)
     if (then instanceof Response) return then
     // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
     // names. With the flag off neither says anything and this is one call, as before.
-    const approvals = method === 'POST' ? await approvalsOf(c, row, 'owner') : null
+    const approvals = method === 'POST' && opts.is !== 'question' ? await approvalsOf(c, row, 'owner') : null
     // Spec 014 RH-11: the Base fence first; the Monad operator is asked to prepare only behind it.
     if (method === 'POST' && row.chain_id !== BASE && c.req.path.endsWith('/return-home/prepare')) {
       const refused = await fenceFirst(c, row)
@@ -531,6 +569,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const url = new URL(c.req.url)
     const path = url.pathname + url.search
     const secret = env.OPERATOR_SECRET
+    const preparing = c.req.path.endsWith('/prepare')
     const send = async (approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
       const header = base64url(JSON.stringify(accountContext(row, approver)))
       const ts = Math.floor(Date.now() / 1000).toString()
@@ -547,10 +586,9 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
         return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
       } catch (e) {
         console.error('operator unreachable', e instanceof Error ? e.message : String(e))
-        return (await opts.fallback?.(c, row)) ?? unavailable(c)
+        return (await opts.fallback?.(c, row)) ?? (opts.is === 'send' ? sendUnknown(c) : notAnswering(c))
       }
     }
-    const preparing = c.req.path.endsWith('/prepare')
     const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
     if (approver instanceof Response) return approver
     const answered = async (): Promise<Response> => {
@@ -571,6 +609,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       }
       const instead = await then?.(r)
       if (instead) return instead
+      // Each refusal and failure of the operator has a code: this one came from something in front of it, which knows nothing of what left.
+      if (!ok && opts.is === 'send' && typeof (parsed(r.text) as { code?: unknown } | null)?.code !== 'string') return sendUnknown(c)
       const out = await answerWithCredentials(c, approvals, by, r)
       return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
     }
@@ -588,18 +628,20 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
 
   const forward = forwardWith()
   const transferPrepare = forwardWith({ tierGate: true })
+  const submit = forwardWith({ is: 'send' })
   routes.get('/:accountKey/funding', forwardWith(chain ? { timeoutMs: (c, row) => (fundingRpcUrls(c.env, row.chain_id).length > 0 ? FUNDING_TIMEOUT_MS : OPERATOR_TIMEOUT_MS), fallback: (c, row) => chainFundingResponse(c, row, chain) } : {}))
   routes.get('/:accountKey/ops', forward)
   routes.get('/:accountKey/withdraw-assets', forward)
   routes.get('/:accountKey/bridge-out', forward)
   routes.get('/:accountKey/ethereum-sibling', forward)
+  routes.post('/:accountKey/approval', forwardWith({ is: 'question', guard: askedOf, timeoutMs: () => ASK_TIMEOUT_MS }))
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
     routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
-    routes.post(`/:accountKey/${action}`, forward)
+    routes.post(`/:accountKey/${action}`, submit)
   }
   if (guards) {
     routes.post('/:accountKey/strategy-move/prepare', forwardWith({ guard: guards.strategyMove.prepare }))
-    routes.post('/:accountKey/strategy-move', forwardWith({ guard: guards.strategyMove.submit }))
+    routes.post('/:accountKey/strategy-move', forwardWith({ is: 'send', guard: guards.strategyMove.submit }))
   }
   return routes
 }

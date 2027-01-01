@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { encodeFunctionData, formatEther, getAddress, isAddress, isAddressEqual, isHash, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
-import type { AccountContext, Address, BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, MigrateV4Input, OwnerSignature } from '@mamoru/domain'
+import type { AccountContext, Address, ApprovalAnswer, ApprovedMove, BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, MigrateV4Input, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry, entryPointV07Abi, erc20Abi, ethereumRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { a1ExpiresAt, buildA1CallData, buildMigrateV4, mamoruActionPolicyV4Abi, mamoruV4HelperAbi, smartSessionV4Abi, v4Children, type A1Intent } from '@mamoru/account/one-auth'
 import { GAS_CAPS_V2_BY_CHAIN, oneAuthV4Deployment } from '@mamoru/policy'
@@ -21,6 +21,7 @@ import { attestationValid, burnMatches, CCTP_DOMAIN_BASE, CCTP_DOMAIN_ETHEREUM, 
 import type { BundlerGuard } from './bundler.ts'
 import { L1Bundler, MAX_CONSTANT_FEE, PaymasterError, RATE_SLACK_BPS, RpcRefused, type Erc20Paymaster, type GasPrice } from './paymaster.ts'
 import { Lock } from './lock.ts'
+import { approvalId, preparedAt } from './approvals.ts'
 import { HttpError } from './operator.ts'
 import { logErr, RELAYER_READ_MS, RelayerWatch, shortAddress, type RelayerBalance } from './metrics.ts'
 import { SIGNED_KEPT } from './relayer.ts'
@@ -479,6 +480,16 @@ type PreparedSibling = { prepareId: string; accountKey: string; live: LiveAccoun
 /** What the owner signs for the sibling: the Safe tx, the plain lines, and the builder's input (the Worker rebuilds it). */
 export type SiblingToSign = { safe: Address; chainId: number; safeTxHash: Hex; summary: string[]; expiresAt: string; prepareId: string; built: { input: MigrateV4Input; safeTxHash: Hex } }
 /** `offered`: the account may set up its sibling now (in the one-authorization scope, V4 pinned on Ethereum, none yet). */
+/**
+ * otto/mamoru#680: the last moves of an account whose row a later one was written over, by their approval, as they were then. `since`:
+ * of one prepared until then that is not here nothing is known, as an earlier version kept none, or it was among those let go.
+ */
+type Ended = { since: number; by: Record<string, { since?: number; rows: (ApprovedMove & { id: string })[] }> }
+/** How many of them are kept for each account. */
+export const ENDED_KEPT = 50
+const endedOf = (e: Ended | undefined): Ended | null => (e && Number.isFinite(e.since) && e.by && typeof e.by === 'object' ? e : null)
+/** What the question about an approval needs of the moves from Ethereum (approvals.ts). */
+export type Moves = Pick<BridgeOut, 'approvalSent' | 'dropApproval' | 'mayHaveSent'>
 export type SiblingView = { state: 'none' | StoredSibling['state']; offered: boolean; safe?: Address; l1Tx?: Hex; sessionKey?: Address }
 
 /**
@@ -501,7 +512,42 @@ function sentForAccount(v: unknown): SentForAccount | null {
   return sentOk && opsOk && (earlier === undefined || earlier === true) && !Object.keys(more).length ? (v as SentForAccount) : null
 }
 
-type Journal = { onEthereum?: Record<string, SentForAccount>; onEthereumVersion?: number; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]>; /** By Safe, what stopped its recoveries on that day. */ stops?: { day: string; safes: Record<string, { n: number; made: number; wei: string }>; /** How often ops was told what they take. */ told?: number } }
+type Journal = { ended?: Ended; onEthereum?: Record<string, SentForAccount>; onEthereumVersion?: number; siblings?: Record<string, StoredSibling>; converts?: Record<string, StoredConvert>; convertDays?: Record<string, { day: string; n: number }>; reservations?: Record<string, Reservation>; cctpBurns?: Record<string, string[]>; routes: Record<string, Stored>; spent: { day: string; wei: string }; moves: Record<string, { day: string; n: number }>; mintDays?: Record<string, { n: number; wei: string }>; cctpNonces?: Record<string, string[]>; /** By Safe, what stopped its recoveries on that day. */ stops?: { day: string; safes: Record<string, { n: number; made: number; wei: string }>; /** How often ops was told what they take. */ told?: number } }
+
+const JOURNAL = 'bridge-out.json'
+
+/** The move that an approval of this account became, by the rows of the journal. */
+function moveOf(j: Pick<Journal, 'routes' | 'converts' | 'siblings' | 'ended'>, accountKey: string, id: string): ApprovalAnswer | null {
+  const rows = [
+    { kind: 'bridge-out', ...j.routes[accountKey] },
+    { kind: 'eth-convert', ...j.converts?.[accountKey] },
+    { kind: 'ethereum-sibling', ...j.siblings?.[accountKey] },
+    ...(j.ended?.by[accountKey]?.rows ?? []),
+  ] as (Partial<Stored> & ApprovedMove)[]
+  const r = rows.find((x) => x.id === id)
+  return r ? { state: 'sent', prepareId: id, move: { kind: r.kind, state: r.state } } : null
+}
+function mayHaveMoved(ended: Ended | undefined, accountKey: string, id: string): boolean {
+  const at = preparedAt(id)
+  return at !== null && at <= Math.max(ended?.since ?? Infinity, ended?.by[accountKey]?.since ?? 0)
+}
+
+/**
+ * otto/mamoru#680: what was moved from Ethereum, for an operator that starts without it: it moves nothing, and the journal is still there. Of what
+ * the journal does not say, or if it cannot be read, nothing is known up to now. Null where there is none, as on Monad: nothing was moved.
+ */
+export function keptMoves(stateDir: string, now = Date.now()): Moves | null {
+  const file = join(stateDir, JOURNAL)
+  if (!existsSync(file)) return null
+  let j: Partial<Journal> = {}
+  try {
+    j = (JSON.parse(readFileSync(file, 'utf8')) as Partial<Journal> | null) ?? {}
+  } catch (e) {
+    logErr('[bridge-out] what was moved from Ethereum cannot be read, and is not known here:', e)
+  }
+  const kept = { ...j, routes: j.routes ?? {}, ended: endedOf(j.ended) ?? { since: now, by: {} } }
+  return { approvalSent: (accountKey, id) => moveOf(kept, accountKey, id), mayHaveSent: (accountKey, id) => mayHaveMoved(kept.ended, accountKey, id), dropApproval: () => {} }
+}
 
 const NON_TERMINAL = new Set<BridgeOutRoute['state']>(['sending', 'deposited', 'unconfirmed', 'expired'])
 
@@ -681,15 +727,15 @@ export class BridgeOut {
   }
 
   private get file(): string {
-    return join(this.stateDir, 'bridge-out.json')
+    return join(this.stateDir, JOURNAL)
   }
 
   private droppedReservations = 0
-  /** Accounts were marked as sent for by an earlier version, and the journal does not say so yet. */
+  /** Accounts were marked as sent for by an earlier version, or it kept no ended moves, and the journal does not say so yet. */
   private marked = false
 
   private load(): Journal {
-    const empty: Journal = { onEthereum: {}, onEthereumVersion: ON_ETHEREUM_VERSION, routes: {}, spent: { day: '', wei: '0' }, moves: {} }
+    const empty: Journal = { ended: { since: 0, by: {} }, onEthereum: {}, onEthereumVersion: ON_ETHEREUM_VERSION, routes: {}, spent: { day: '', wei: '0' }, moves: {} }
     if (!existsSync(this.file)) return empty
     // An unreadable journal stops the operator from starting: starting empty would forget moves under way and the
     // day's spend.
@@ -711,7 +757,9 @@ export class BridgeOut {
       for (const accountKey of [j.siblings, j.routes, j.converts, j.onEthereum].flatMap((rows) => Object.keys(rows ?? {}))) onEthereum[accountKey] = { ...onEthereum[accountKey], earlier: true }
       this.marked = true
     }
-    return { onEthereum, onEthereumVersion: ON_ETHEREUM_VERSION, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations, ...(j.stops ? { stops: j.stops } : {}) }
+    const ended = endedOf(j.ended) ?? { since: this.now(), by: {} }
+    if (!endedOf(j.ended)) this.marked = true
+    return { ended, onEthereum, onEthereumVersion: ON_ETHEREUM_VERSION, siblings: j.siblings ?? {}, routes: j.routes ?? {}, converts, convertDays: j.convertDays ?? {}, spent: j.spent ?? empty.spent, moves: j.moves ?? {}, mintDays: j.mintDays ?? {}, cctpNonces: j.cctpNonces ?? {}, cctpBurns: j.cctpBurns ?? {}, reservations, ...(j.stops ? { stops: j.stops } : {}) }
   }
 
   private save(): void {
@@ -722,6 +770,13 @@ export class BridgeOut {
 
   private day(): string {
     return new Date(this.now()).toISOString().slice(0, 10)
+  }
+
+  /** A new move is the account's row from here. */
+  private install(accountKey: string, route: Stored): void {
+    this.ends(accountKey, 'bridge-out', this.journal.routes[accountKey], route.id)
+    this.journal.routes[accountKey] = route
+    this.write(accountKey, route)
   }
 
   /** Writes a route only if it is still the account's current one: a late answer about an older move changes nothing. */
@@ -872,6 +927,32 @@ export class BridgeOut {
     // This answer counts: asked again, a node behind it could still name an owner that is gone.
     if (refused) throw refused
     return p
+  }
+
+  /** otto/mamoru#680: the move that an approval of this account became, as its row says now, or said when a later one took its place. */
+  approvalSent(accountKey: string, id: string): ApprovalAnswer | null {
+    return moveOf(this.journal, accountKey, id)
+  }
+
+  /** What was prepared for this account under that id is not taken any more. */
+  dropApproval(accountKey: string, id: string): void {
+    for (const of of [this.prepared, this.preparedConvert, this.preparedSibling]) if (of.get(id)?.accountKey === accountKey) of.delete(id)
+  }
+
+  /** Whether the approval `id` may be one of the moves that are not kept. */
+  mayHaveSent(accountKey: string, id: string): boolean {
+    return mayHaveMoved(this.journal.ended, accountKey, id)
+  }
+
+  /** A new row is about to take the place of `was`, which is kept by its approval. The next save writes both. */
+  private ends(accountKey: string, kind: ApprovedMove['kind'], was: { id: string; state: ApprovedMove['state'] } | undefined, id: string): void {
+    if (!was || was.id === id || preparedAt(was.id) === null) return
+    const ended = (this.journal.ended ??= { since: this.now(), by: {} })
+    const mine = ended.by[accountKey] ?? { rows: [] }
+    const rows = [...mine.rows, { id: was.id, kind, state: was.state }]
+    const gone = rows.splice(0, Math.max(0, rows.length - ENDED_KEPT)).map((r) => preparedAt(r.id)!)
+    const since = Math.max(mine.since ?? 0, ...gone)
+    ended.by[accountKey] = { ...(since ? { since } : {}), rows }
   }
 
   /** otto/mamoru#613 (spec 018 RC-33): drops what is prepared here for the account and not submitted yet. */
@@ -1074,7 +1155,7 @@ export class BridgeOut {
     await this.assertHome(ctx, live, deployed)
     const tx = ownerSafeTx(bridgeCalls(live.safe, deposit), nonce)
     const safeTxHash = safeTxHashOf(live, tx)
-    const prepareId = toHex(randomBytes(16)).slice(2)
+    const prepareId = approvalId(this.now())
     const expires = this.now() + PREPARE_TTL_MS
     this.remember({ prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash, deposit, deployed, expires })
     const fee = deposit.amount - deposit.outputAmount
@@ -1182,7 +1263,7 @@ export class BridgeOut {
       throw gasDown()
     }
     const challenge = safeOpHash(op, ETHEREUM_CHAIN_ID, 0, validUntil)
-    const prepareId = toHex(randomBytes(16)).slice(2)
+    const prepareId = approvalId(this.now())
     const expires = this.now() + PREPARE_TTL_MS
     // tx/safeTxHash keep their meaning for the relayer path; here the passkey signs the SafeOp hash. `deposit` carries
     // amount and output for the stored route whatever the bridge.
@@ -1397,8 +1478,7 @@ export class BridgeOut {
     // Apart from the route, which the next move writes over: what says later that this one can no longer be mined.
     this.onEthereum(ctx.accountKey, ({ userOps, ...was }) => ({ ...was, userOps: [...(userOps ?? []).filter((o) => BigInt(o.nonce) > u.op.nonce || o.until > u.validUntil), { hash, nonce: u.op.nonce.toString(), until: u.validUntil }] }))
     // The hash is on disk before the bundler sees the userOp: whatever happens next, status() can ask for it.
-    this.journal.routes[ctx.accountKey] = route
-    this.write(ctx.accountKey, route)
+    this.install(ctx.accountKey, route)
     this.sending = { accountKey: ctx.accountKey, route }
     try {
       const sent = await this.handOver(aa, op, !!now.create)
@@ -1684,8 +1764,7 @@ export class BridgeOut {
       outputUsdc: p.deposit.outputAmount.toString(),
       at: '',
     }
-    this.journal.routes[ctx.accountKey] = route
-    this.write(ctx.accountKey, route)
+    this.install(ctx.accountKey, route)
     try {
       if (!p.deployed) {
         const d = deployCall(p.live)
@@ -1783,6 +1862,7 @@ export class BridgeOut {
   }
 
   private writeConvert(accountKey: string, c: StoredConvert): void {
+    this.ends(accountKey, 'eth-convert', this.journal.converts?.[accountKey], c.id)
     c.at = new Date(this.now()).toISOString()
     this.journal.converts = { ...(this.journal.converts ?? {}), [accountKey]: c }
     this.save()
@@ -1815,7 +1895,7 @@ export class BridgeOut {
     await this.assertHome(ctx, live, deployed)
     const tx = ownerSafeTx([convertCall(live.safe, amountIn, minOut, nowSec + CONVERT_DEADLINE_SEC)], nonce)
     const safeTxHash = safeTxHashOf(live, tx)
-    const prepareId = toHex(randomBytes(16)).slice(2)
+    const prepareId = approvalId(this.now())
     const expires = this.now() + PREPARE_TTL_MS
     const p: PreparedConvert = { prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash, amountIn, minOut, deployed, expires }
     if (!admitPrepare(this.preparedConvert, p, MAX_PREPARED, this.now())) throw new HttpError(503, 'BRIDGE_BUSY', 'too many moves are waiting for approval, try again in a minute')
@@ -2146,7 +2226,7 @@ export class BridgeOut {
     const tx: SafeTx = { to: built.safeTx.to, value: 0n, data: built.safeTx.data, operation: built.safeTx.operation, nonce: state.nonce }
     // The builder hashes with the chain's domain; the account's own view of the same tx must agree.
     if (safeTxHashOf(live, tx) !== built.safeTxHash) throw new Error('sibling: safeTxHash mismatch between the builder and the account')
-    const prepareId = toHex(randomBytes(16)).slice(2)
+    const prepareId = approvalId(this.now())
     const expires = this.now() + PREPARE_TTL_MS
     const p: PreparedSibling = { prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash: built.safeTxHash, permissionId: built.permissionId, sessionKey, capUsdc: cap, deployed: state.deployed, expires, addOwners, guardians }
     if (!admitPrepare(this.preparedSibling, p, MAX_PREPARED, this.now())) throw new HttpError(503, 'BRIDGE_BUSY', 'too many approvals are waiting, try again in a minute')
@@ -2433,6 +2513,7 @@ export class BridgeOut {
   private installSibling(accountKey: string, c: StoredSibling): void {
     const cur = this.journal.siblings?.[accountKey]
     if (cur && cur.state !== 'failed' && cur.id !== c.id) throw new Error('sibling: a live row is already installed')
+    this.ends(accountKey, 'ethereum-sibling', cur, c.id)
     c.at = new Date(this.now()).toISOString()
     this.journal.siblings = { ...(this.journal.siblings ?? {}), [accountKey]: c }
     this.save()
@@ -2950,8 +3031,7 @@ export class BridgeOut {
           cctp: { maxFee: '0', minFinality: FINALITY_STANDARD, message: cctpMessageKey(sent[0]!.args.message), sender: d.policy },
           at: '',
         }
-        this.journal.routes[accountKey] = route
-        this.write(accountKey, route)
+        this.install(accountKey, route)
       }
     }
     leg.state = 'done'
