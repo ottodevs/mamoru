@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, dropsExclusivity, MAX_QUOTE_AHEAD_SEC, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, dropsExclusivity, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -108,11 +108,10 @@ describe('bridge-out quote check (#133)', () => {
     expect(depositIdFrom({ logs: [event(word(relayer)) as never] }, safe, d)).toBeNull()
   })
 
-  test('a quote dated ahead of now is refused past a few seconds; the age limit holds on the other side (#684)', () => {
+  test('a quote dated ahead of now is refused, even by a second; the age limit holds on the other side (#684)', () => {
     // depositV3 reverts when the block's time is before the quote's timestamp
-    expect(MAX_QUOTE_AHEAD_SEC).toBeLessThan(12)
-    expect(refused(good({ timestamp: String(NOW + MAX_QUOTE_AHEAD_SEC) }))).toBe('accepted')
-    expect(refused(good({ timestamp: String(NOW + MAX_QUOTE_AHEAD_SEC + 1) }))).toContain('future')
+    expect(refused(good({ timestamp: String(NOW) }))).toBe('accepted')
+    expect(refused(good({ timestamp: String(NOW + 1) }))).toContain('future')
     expect(refused(good({ timestamp: String(NOW + 600) }))).toContain('future')
     expect(refused(good({ timestamp: String(NOW - 600) }))).toBe('accepted')
     expect(refused(good({ timestamp: String(NOW - 601) }))).toContain('stale')
@@ -302,7 +301,7 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
     }
     const bo = new BridgeOut({} as import('viem').PublicClient, { address: relayer.address, send: async () => Promise.reject(new Error('unused')) }, dir, fetcher as typeof fetch, o.now, undefined, () => true, null, { client, relayer: relayer as unknown as BaseMinter['relayer'] })
     const j = () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8'))
-    const priv = bo as unknown as { cctpMint(k: string, r: object): Promise<void>; pickLeg(a: bigint, k: string): Promise<{ bridge: string; dropped?: boolean; burn?: { maxFee: bigint } }> }
+    const priv = bo as unknown as { cctpMint(k: string, r: object): Promise<void>; pickLeg(a: bigint, k: string): Promise<{ bridge: string; drop?: string; burn?: { maxFee: bigint } }> }
     return { bo, priv, sent, j }
   }
   const route = (id: string, l1Tx: Hex, maxFee: bigint) => ({ id, safe: SAFE, safeNonce: '0', fromBlock: '0', state: 'deposited', bridge: 'cctp', amountUsdc: AMT.toString(), outputUsdc: AMT.toString(), l1Tx, cctp: { maxFee: maxFee.toString(), minFinality: 2000, message: cctpMessageKey(message(0n, maxFee)) }, at: new Date(0).toISOString() })
@@ -333,15 +332,25 @@ describe('the CCTP mint on Base (#180): replayed attestations and the admission-
       expect((await pick({})).bridge).toBe('across')
       const kept = await pick({ exclusiveRelayer: RELAYER, exclusivityDeadline: T + 300 })
       expect(kept.bridge).toBe('across')
-      expect(kept.dropped).toBeUndefined()
+      expect(kept.drop).toBeUndefined()
     })
 
     test('a dropped exclusivity does not beat CCTP; Across is for when CCTP cannot carry the move', async () => {
       const far = { exclusiveRelayer: RELAYER, exclusivityDeadline: T + 4 * 3600 }
-      expect((await pick(far)).bridge).toBe('cctp')
+      // picking a leg writes nothing to the log: the line belongs to the send, with the move's id, so a quote nobody signs leaves none
+      const logged: string[] = []
+      const was = console.log
+      console.log = (...a: unknown[]) => void logged.push(a.join(' '))
+      try {
+        expect((await pick(far)).bridge).toBe('cctp')
+      } finally {
+        console.log = was
+      }
+      expect(logged.filter((l) => l.includes('exclusivity dropped'))).toEqual([])
       const only = await pick(far, { noCctp: true })
       expect(only.bridge).toBe('across')
-      expect(only.dropped).toBe(true)
+      expect(only.drop).toContain('exclusivity dropped')
+      expect(only.drop).not.toMatch(/0x/i)
       // a dropped offset, as Across sends some
       expect((await pick({ exclusiveRelayer: RELAYER, exclusivityDeadline: 10 })).bridge).toBe('cctp')
     })
