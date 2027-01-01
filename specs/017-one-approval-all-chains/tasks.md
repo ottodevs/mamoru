@@ -32,9 +32,13 @@ reviewer per round, recorded with `bun run verdict`.
   It replaces r1's `MamoruOwnerOps`, which is not written. Left for T2b: the CREATE2 deploy script with an `EXPECTED`
   address check and a pinned build. Must not: add storage beyond the epoch and the count, an owner or a pause to the
   validator, or deploy it.
-- **T3 Set engine and recovery through an approval, on forks.** OA-12, OA-13, OA-27, OA-28. OAS-24, OAS-25, OAS-25c,
+- **T3 Set engine and recovery through an approval, on forks.** OA-04b, OA-12, OA-13, OA-27, OA-28. OAS-13d, OAS-24, OAS-25, OAS-25c,
   OAS-26, OAS-26c. Today's Start, Stop and cancel-recovery batches as an operation's calls, with a real V4 session and a
-  signed, unsent ENABLE payload. T2 covers removing one session only. Must not: change V4.
+  signed, unsent ENABLE payload. T2 covers removing one session only. Must not: change V4. Accepted when the fork tests show:
+  - an ordinary Stop that also removes the session ids of a pending set-engine leaves no live session, both when that leg
+    landed just before it and when it never landed (OA-28, OAS-26c);
+  - a cancel leg validated before a finalize and run after it, in one bundle, changes nothing, because its calls revert once no
+    request exists in the deployed recovery module (OA-04b, OAS-13d).
 
 ## Product
 
@@ -42,10 +46,11 @@ reviewer per round, recorded with `bun run verdict`.
   digest, the batch with its first call, the gas of the first epoch write, export format, and parity tests against Solidity. Must not: import any new dependency.
 - **T4b Install.** OA-20, OA-35, OA-39. OAS-44, OAS-45. The batch for existing accounts and the setup contract for new ones, with the
   registry, attesters and threshold compared before and after, and the address of a new account computed and checked on forks. Must not: change the address or setup of an existing account.
+  Accepted when the batch has `revokeAll` first, as a `CALL` (OA-35).
 - **T5 Wallet checks.** OA-21. OAS-80, OAS-81, recorded in `results/`. Must not: enable wallet owners on the validator
   before MetaMask and Rabby pass; Coinbase Wallet stays on per-chain transactions until it passes.
-- **T6 App, Worker and operator.** OA-04b, OA-15, OA-17 to OA-20, OA-28 to OA-31, OA-35, OA-36, OA-38. OAS-26b, OAS-40 to
-  OAS-47. The owner-operation
+- **T6 App, Worker and operator.** OA-04b, OA-15, OA-17 to OA-20, OA-28 to OA-31, OA-35, OA-36, OA-38, OA-39. OAS-13 to
+  OAS-13c, OAS-26b, OAS-40 to OAS-47, OAS-49, OAS-50. The owner-operation
   flow, the D1 tables, `checkOwnerOp`, per-chain leg submission and verification, Stop on every chain (legs and
   per-chain transactions for V4 remotes), `revokeAll` in every ordinary Stop, owner change, install and uninstall, in the first
   owner transaction of an account made without an approval and in the first one after a recovery, and the Worker's refusal of
@@ -53,7 +58,15 @@ reviewer per round, recorded with `bun run verdict`.
   (OA-36), the runbook line for a front compromise (plan, "Flow"), a monitor of `ApprovalsRevoked`, export and
   `scripts/walkaway/owner-ops-submit.html`, which build the same calls, the sibling rule for changed owners, and `optionalChains` widened to the
   account's chains for the per-chain fallback. Behind an `/ops` flag, off by default. New screens or copy need the owner's and the product lead's OK before
-  merge. Must not: remove today's per-chain flows (they stay the fallback, OA-20), or enable the flag for any account.
+  merge. Must not: remove today's per-chain flows (they stay the fallback, OA-20), or enable the flag for any account. Accepted when:
+  - with a recovery waiting on one chain, the Worker refuses to prepare, and to store, any approval on any chain but the
+    cancel, and the app does not ask; a Stop goes by ordinary transactions (OA-04b, OAS-13b, OAS-13c);
+  - the recovery delay is read on each chain and an account whose delay is not longer than `MAX_WINDOW` gets no approvals
+    (OA-04b, OAS-13b);
+  - the first owner transaction after a recovery, the hand-over, calls `revokeAll` first (OA-04b);
+  - `checkBuilt` refuses the validator as a target of a session, a policy or a module (OA-39, OAS-49);
+  - an account made without an approval gets money only after its first `revokeAll` and a read-back of its owners, modules,
+    validators and fallback handler (OA-35, OAS-50).
 - **T7 Review and audit.** Two independent reviews of T2, T3 and T4b at the high-stakes level, then an external audit of
   the validator and the setup contract before any mainnet deploy. Candide's audit covers the original, not this port. Must not: deploy before the audit report and the owner's GO.
 

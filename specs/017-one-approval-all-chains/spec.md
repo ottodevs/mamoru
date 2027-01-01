@@ -107,15 +107,17 @@ public bytes of a pending leg and of the owner's ordinary Stop, and send one bun
 the Stop, then the leg. Without more, the engine starts after the Stop. So the account also has a count that only
 `revokeAll` raises, and the first call of every operation the app builds is `requireNotRevoked(count)`, with the count read
 when the tree was built (OA-38). After a `revokeAll` it reverts, and the whole batch with it. This protects the operations
-the app builds. A hidden one would leave the call out, but whoever holds one that is valid can land it before the Stop
-anyway, with calls of their choice, so the bundle gives them nothing new.
+the app builds. It gives nobody a new authority, and it takes none from a hidden operation: one that leaves the call out
+keeps the ability it had to run after a Stop in the same bundle, and so to put back what the Stop just cleared.
 
 What stays, and the app must not promise otherwise:
 
 - Until one of the two lands **on a chain**, a hidden operation works there, now or on any later day its window names. A
   compromised front can do that today as well, one prompt per chain.
-- The count knows `revokeAll` and nothing else. A recovery, or an owner change made in another app, does not raise it: a
-  leg validated before it in the same bundle still runs after it.
+- The count knows `revokeAll` and nothing else. A recovery, or an owner change or an uninstall made in another app, does not
+  raise it: a leg validated before it in the same bundle still runs after it.
+- A leg the app built that lands just **before** an ordinary Stop, in the same bundle or in the transaction before, runs. The
+  contract cannot stop it; the Stop has to undo it (OA-28).
 - A chain that the honest operation did not touch keeps its epoch. Only a Stop or an owner operation there ends what was
   signed for it.
 - Where the account does not exist yet, its epoch is 0 and nobody can call `revokeAll` for it. An account made by an
@@ -174,11 +176,23 @@ OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
   account, nonce, init code, calls, gas limits, fees, paymaster, EntryPoint and chain id, so nothing of an operation is
   outside the approval; `epoch` is `epochOf(account)` on that chain. A tree of one leaf uses the same leaf. Pairs are
   hashed in ascending order; the tree is at most 10 deep.
-- **OA-04b** An approval is checked against the owners of the moment it lands: an owner removed by any path can no longer
-  approve, and its pending approvals are void. Another owner's pending approval ends with the epoch: an owner change by an
-  ordinary Safe transaction calls `revokeAll` (OA-35). A recovery cannot: it replaces every owner, but what a new owner
-  signed before it, for today's epoch, becomes good with it. So the first owner step after a recovery, on every chain, is
-  `revokeAll`. While a recovery waits, the app asks for no approval but the one that cancels it.
+- **OA-04b** Owners are checked when an operation is validated, against the Safe's owners at that moment. An owner removed
+  before that cannot approve. A leg validated before the removal, in the same bundle, still runs, unless the removal calls
+  `revokeAll` (OA-35, OA-38). Another owner's pending approval ends with the epoch.
+
+  A recovery calls no `revokeAll`. Anyone can finalize it once its delay is over, and its new owner list may keep an old
+  owner. So:
+  - While a recovery waits on **any** chain of the account, the app asks for no approval on any chain, except the one that
+    cancels it. The Worker reads this on every chain when it prepares an operation and again before it stores the signature,
+    and the app before it asks.
+  - The rule rests on a recovery delay longer than `MAX_WINDOW` (one day): then what the app had signed before the recovery
+    started has expired when the recovery can be finalized. The Worker checks the delay on each chain, in the code of every
+    recovery module the Safe has, and an account with a shorter one gets no approvals.
+  - The cancel leg can be validated before a finalize and run after it. After its first call it holds only calls that revert
+    once no request exists, so it then changes nothing. A chain where no recovery waits gets no leg.
+  - A Stop while a recovery waits goes by ordinary Safe transactions, one per chain (OA-28).
+  - The first owner transaction after a recovery, on each chain, calls `revokeAll`. It protects from the moment it runs: what
+    a new owner signed earlier, for the same epoch, can land between the finalize and that transaction.
 - **OA-05** The app builds each chain's calldata from the same typed arguments and that chain's state (`prevOwner`
   included).
 - **OA-06** The Worker sets `validAfter` 60 seconds in the past and `validUntil` one hour later. The validator refuses a
@@ -200,12 +214,17 @@ OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
   arguments and its own reads of the chains, and compares the root. A chain sees only its own leaf, so a harmful one for
   another chain shows nowhere else.
 - **OA-35** Every transaction the app builds outside an approval that installs or removes the validator, changes owners or
-  guardians, or stops the engine, calls `revokeAll()` in the same batch, and the Worker refuses one without it. So does the
-  first owner transaction of any account made without an approval, before money goes there: a sibling, or a first account
-  with the validator in its setup. So does the first one on every chain after a recovery (OA-04b). The Worker checks it as
-  operation 0 (`CALL`), value 0, to the validator's address, with code there on that chain: a `DELEGATECALL`, or a call to an
-  address with no code, succeeds and revokes nothing. An operation under an approval needs no `revokeAll`: the contract
-  changes the epoch.
+  guardians, or stops the engine, calls `revokeAll()` in the same batch, and the Worker refuses one without it. The app puts
+  it **first** in the batch, so nothing pending is good while the other calls run. The batch reverts whole, so what it ends
+  does not depend on the position; the fork tests have it first and last. The Worker checks that it is a `CALL`, with value 0,
+  to the validator's address, and that there is code there on that chain: a `DELEGATECALL`, or a call to an address with no
+  code, succeeds and revokes nothing. An operation under an approval needs no `revokeAll`: the contract changes the epoch.
+  Two more transactions call it:
+  - the first owner transaction after a recovery, on each chain (OA-04b);
+  - the first owner transaction of any account made without an approval: a sibling, or a first account with the validator in
+    its setup. An operation signed for epoch 0 can land between the creation and that transaction, so after it the app reads
+    back the owners and threshold, the modules, the validators and the fallback handler, and money goes there only when they
+    are what the setup and that transaction left.
 - **OA-38** Every operation the app builds under an approval is one `execute` in Safe7579's batch mode that reverts whole
   (call type `0x01`, exec type `0x00`). Its first call goes to the validator, with value 0:
   `requireNotRevoked(revocationsOf(account))`, with the count of that chain read when the tree is built. The Worker refuses
@@ -232,8 +251,9 @@ OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
   has no pre-validation hooks. A later adapter with hooks that can replace the hash or the signature must not be used with
   this validator unless the account has none installed. The Safe is 1.4.1. Safe 1.5.0 still has this `checkSignatures`, but
   it ignores the preimage and asks contract owners (passkeys) over the hash: not tested, so not supported.
-- **OA-39** No session policy allows a call to the validator, and no executor module makes one for the account. A session that
-  calls `revokeAll` voids a pending Stop, and a direct `validateUserOp` call spends an approval without running it.
+- **OA-39** No session policy allows a call to the validator, and no Safe module, executor or other, makes one for the
+  account. A session that calls `revokeAll` voids a pending Stop, and a direct `validateUserOp` call spends an approval
+  without running it. `checkBuilt` refuses the validator as a target, except for the calls of OA-35 and OA-38.
 
 ### Engine operations
 
@@ -252,8 +272,12 @@ off chain, as today.
 - **OA-28** A Stop sent as an ordinary Safe transaction (today's path, or by the owner with Mamoru off) also calls
   `revokeAll` (OA-35), so no pending approval the app built can start the engine again, not even one validated in the same
   bundle (OA-38). The exception of OA-08 holds here too: an approval signed when the next epoch was already known ends with
-  the operation or `revokeAll` after the Stop. A leg signed earlier can land just before a Stop that came through an
-  approval and take its nonce: the app then sends the Stop as an ordinary Safe transaction.
+  the operation or `revokeAll` after the Stop. Two things the contract does not stop:
+  - A pending set-engine that lands just before an ordinary Stop starts its sessions, and a Stop that lists only the sessions
+    live when it was built leaves them running. So the ordinary Stop also removes the session ids of every set-engine that is
+    pending, and the app reads back that no session is live (OA-31).
+  - A leg signed earlier can land just before a Stop that came through an approval and take its nonce. The app then sends the
+    Stop as an ordinary Safe transaction.
 
 ### Signers
 

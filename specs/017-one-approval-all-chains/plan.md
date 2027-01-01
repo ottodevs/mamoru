@@ -91,15 +91,16 @@ submission, a timeout reconciles the same leg, `failed` needs proof.
 ### Flow
 
 1. The app asks the Worker to prepare an operation from typed arguments (for example "add this key").
-2. The Worker reads each chain (owners, nonce, epoch, revocation count, validator installed and with code, live sessions),
-   builds each chain's operation, with its first call (OA-38), and the tree, with the window of OA-06, and stores it as
-   `prepared`.
-3. The app rebuilds every leaf itself (OA-32), shows the operation in plain words and asks for one approval: a passkey
+2. The Worker reads each chain (owners, nonce, epoch, revocation count, validator installed and with code, live sessions, the
+   recovery modules, their delay and whether a recovery waits), builds each chain's operation, with its first call (OA-38),
+   and the tree, with the window of OA-06, and stores it as `prepared`. If a recovery waits on any chain, it prepares the
+   cancel and nothing else; if a delay is not longer than `MAX_WINDOW`, it prepares nothing (OA-04b).
+3. The app rebuilds every leaf itself (OA-32), checks again that no recovery waits, shows the operation in plain words and asks for one approval: a passkey
    assertion with the digest as challenge, or `eth_signTypedData_v4` for a wallet. A threshold of 2 asks the second
    signer the same way.
 4. The Worker rebuilds the tree from the typed arguments, the same window and a fresh read of the chains, compares the
-   root with what was signed, refuses an operation whose first call is not the one of OA-38, and stores the signature
-   (`authorized`). This catches a compromised front, not a compromised Worker (threats.md).
+   root with what was signed, refuses an operation whose first call is not the one of OA-38, refuses all of them when a
+   recovery now waits on any chain and this is not its cancel (OA-04b), and stores the signature (`authorized`). This catches a compromised front, not a compromised Worker (threats.md).
 5. Each chain's operator simulates its leg and submits it from its relayer (`submitted`, `confirmed`), then reads the
    result back (`verified`). A leg that fails in simulation is not sent, so its nonce is not spent. Each `handleOps` holds
    one account, or the relayer sends the others again after a `FailedOp` (OA-36).
@@ -163,12 +164,12 @@ Safe7579 asks the ERC-7484 registry about a validator when it installs it, and n
 every execution too, so the registry must not stay off). Nobody has attested this validator, so both ways in have to deal with that. Each is a fork test.
 
 - **An existing account** (Base, Ethereum siblings, design-C Safes): one owner transaction per chain, a `MultiSend` of
-  calls of the Safe to itself: `setRegistry(0, [], 0)`, `installModule(1, validator, "")`, `setRegistry(registry,
-  attesters, threshold)`, and then `validator.revokeAll()`. The last one is not optional: every account starts at epoch 0,
-  so an approval signed before the install would work after it, and a reinstall would bring back the ones from before the
-  uninstall. Like every `revokeAll`, it is operation 0 to a validator that has code on that chain (OA-35). The registry is off only inside that batch and no third party takes part. It is folded into the next
-  owner transaction on that chain (a migration, the sibling setup of #309, a policy renewal), or is one step of its own.
-  Whoever builds the batch
+  calls: first `validator.revokeAll()`, then three of the Safe to itself: `setRegistry(0, [], 0)`, `installModule(1,
+  validator, "")` and `setRegistry(registry, attesters, threshold)`. The first one is not optional: every account starts at
+  epoch 0, so an approval signed before the install would work after it, and a reinstall would bring back the ones from before
+  the uninstall. Like every `revokeAll`, it is a `CALL` to a validator that has code on that chain (OA-35). The registry is
+  off only inside that batch and no third party takes part. It is folded into the next owner transaction on that chain (a
+  migration, the sibling setup of #309, a policy renewal), or is one step of its own. Whoever builds the batch
   chooses the attesters it puts back, so the Worker reads the registry, the attesters and the threshold before, and
   refuses a batch that leaves others, unless the change is the operation itself (OA-27).
   - The path the engine's policies use today also works (register the module, trust the Safe itself, self-attest,
@@ -179,9 +180,10 @@ every execution too, so the registry must not stay off). Nobody has attested thi
   `initializeAccount` with both validators and no registry, as `MamoruRemoteInit` does for V4 remotes, and then
   `setRegistry` with the registry and its attesters, all inside `Safe.setup`. It does not call `revokeAll`: an approval that
   creates the account has to name its epoch, 0, and changes it in the same operation. An account created any other way calls
-  it in its first owner transaction, before money goes there (OA-35). The tests carry a
+  it in its first owner transaction, and gets money only after the app has read back its owners, modules, validators and
+  fallback handler (OA-35). The tests carry a
   helper for it; the production one is part of T4b. It changes the address of new accounts only.
-- **Taking it out:** `uninstallModule` and `revokeAll`, one ordinary owner transaction per chain, with Mamoru off. Sessions
+- **Taking it out:** `revokeAll` and `uninstallModule`, one ordinary owner transaction per chain, with Mamoru off. Sessions
   go on.
 - An account without the validator on some chain still works: those legs fall back to today's per-chain Safe
   transaction, and the app counts the prompts honestly.

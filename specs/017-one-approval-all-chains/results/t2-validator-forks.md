@@ -1,8 +1,8 @@
 # 017 T2: the validator on forks
 
-1 January 2027, revised the same day after two rounds of review (below). `contracts/owner-ops/src/Safe7579MultiChainValidator.sol`
+1 January 2027, revised the same day after three rounds of review (below). `contracts/owner-ops/src/Safe7579MultiChainValidator.sol`
 on forks of Base (block 73,305,000), Monad (132,713,000) and Ethereum (26,678,000) in one test process, Foundry 1.7.1.
-Anvil semantics, never a live chain: nothing is deployed. 63 tests, 63 pass: 40 in `MultiChainValidatorFork.t.sol`, 18 in
+Anvil semantics, never a live chain: nothing is deployed. 64 tests, 64 pass: 40 in `MultiChainValidatorFork.t.sol`, 19 in
 `MultiChainRevocationFork.t.sol`, 5 in `MultiChainValidatorErc7562Fork.t.sol`. Each runs on the three forks but one, the
 trace checker's own test, which runs on Base.
 
@@ -39,9 +39,20 @@ owner change and after an uninstall.
 The account now has a count that only `revokeAll` raises, and the first call of every operation the app builds is
 `requireNotRevoked(count)`. After a `revokeAll` it reverts and the leg's calls with it
 (`test_aStop_endsAValidatedLeg`, `test_anOwnerChange_endsAValidatedLeg`, `test_anUninstall_endsAValidatedLeg`). In each test the
-same leg without that call still runs, so the call is what stops it. Two limits: a front that hides a leg leaves the call
-out, and it can land that leg before the Stop anyway; and an owner change that does not call `revokeAll` (a recovery,
-another app) does not raise the count, which the second test also shows.
+same leg without that call still runs, so the call is what stops it. Three limits:
+
+- It gives nobody a new authority and takes none away: a hidden leg that leaves the call out can still run after a Stop.
+- A recovery, or an owner change or an uninstall made in another app, does not call `revokeAll` and does not raise the count.
+  The second test shows it for an owner change.
+- A leg that lands just before an ordinary Stop runs. The Stop has to undo it (OA-28), which T3 tests.
+
+### Round 3: no change to the contract
+
+Both reviewers passed it. The tests now tie each failure to the first call. Safe7579 answers `ExecutionFailed()` for a batch that
+reverts and drops the reason, so the EntryPoint's event cannot show `Revoked(c, c + 1)`. The tests read the leg's own calls
+instead: the Safe asked for count `c`, the validator read `c + 1` and reverted, the Safe made no call after that, and the same
+question asked directly reverts with `Revoked(c, c + 1)`. `revokeAll` is also tested first in the batch, where the app puts it,
+for a Stop and for an install.
 
 ## Fixture
 
@@ -69,9 +80,9 @@ canonical creation there. The session's policy says yes to one call: its limits 
 | The same tree after `incrementNonce`: alive. After `revokeAll` in an ordinary Stop: dead | `test_aHiddenTree_outlivesIncrementNonce_andEndsWithRevokeAll` | OAS-12, OAS-26c in part |
 | It also dies when the operation fails after validation | `test_aFailedOperationEndsItToo` | OAS-12, OAS-32 |
 | Two operations of one approval on one chain: refused in one bundle and one after the other | `test_oneOperationPerChain_inOneBundleToo` | OAS-12b |
-| An approval from before the install, or from before an uninstall: dead when the install calls `revokeAll`, alive when it does not | `test_install_endsWhatWasSignedBefore`, `test_uninstallAndReinstall` | OAS-12c |
+| An approval from before the install, or from before an uninstall: dead when the install calls `revokeAll`, first or last in its batch, alive when it does not | `test_install_endsWhatWasSignedBefore`, `test_uninstallAndReinstall` | OAS-12c |
 | The limits: a tree signed when the next epoch was already known outlives that one change, and ends with the next operation | `test_revokeAll_canBeNamedOneBlockAhead`, `test_aTreeCanNameAnEarlierSignature` | OAS-12d |
-| **The second P1.** An ordinary Stop, owner change or uninstall, then a leg validated before it, in one bundle of a stranger: the leg's calls do not run; without their first call they do | `test_aStop_endsAValidatedLeg`, `test_anOwnerChange_endsAValidatedLeg`, `test_anUninstall_endsAValidatedLeg` | OAS-12f, OAS-26c in part |
+| **The second P1.** An ordinary Stop, owner change or uninstall, then a leg validated before it, in one bundle of a stranger: the leg's calls do not run; without their first call they do | `test_aStop_endsAValidatedLeg`, `test_aStopWithRevokeAllFirst_endsAValidatedLeg`, `test_anOwnerChange_endsAValidatedLeg`, `test_anUninstall_endsAValidatedLeg` | OAS-12f, OAS-26c in part |
 | `requireNotRevoked` takes the caller's own count and no other, and operations do not change it; `revokeAll` raises it by one and announces it | `test_requireNotRevoked_takesOneCount`, `test_revokeAll_isAnnounced`, `_isTheCallersOwn` | OAS-12i |
 | An owner contract whose signature is the same bytes every time still cannot sign a tree that runs twice | `test_aFixedSignature_cannotChainATree` | OAS-12 |
 | A refused validation changes nothing, seen without the EntryPoint's revert; sent early or late, an operation keeps its epoch and nonce and runs in its window | `test_aRefusedValidation_changesNothing`, `test_earlyOrLate_changesNothing` | OAS-12g |
@@ -101,7 +112,7 @@ operation creates its account, STO-022 asks for a staked factory; Safe's factory
 
 ## Mutations
 
-Each change below was made alone to the contract, which was then built and run against the 58 fork tests. All 48 make at
+Each change below was made alone to the contract, which was then built and run against the 59 fork tests. All 48 make at
 least one fail.
 
 | Change | Tests that fail | One of them |
@@ -117,29 +128,29 @@ least one fail.
 | until before after allowed | 2 | `test_refuses_aWindowThatIsNotBounded` |
 | no window limit | 1 | `test_refuses_aWindowThatIsNotBounded` |
 | window limit one lower | 1 | `test_theEdgesOfTheWindow` |
-| leaf taken from the signature | 37 | `test_aFailedExecutionSpendsTheApproval` |
+| leaf taken from the signature | 38 | `test_aFailedExecutionSpendsTheApproval` |
 | epoch is not in the leaf | 9 | `test_aFailedOperationEndsItToo` |
 | an operation keeps the epoch | 6 | `test_aFailedOperationEndsItToo` |
 | the epoch is a counter | 2 | `test_aHiddenTree_endsWithTheNextOperation` |
 | the epoch is a hash of the last one | 2 | `test_aHiddenTree_endsWithTheNextOperation` |
 | the epoch is the one of revokeAll | 2 | `test_aHiddenTree_endsWithTheNextOperation` |
-| revokeAll does nothing | 10 | `test_aHiddenTree_outlivesIncrementNonce_andEndsWithRevokeAll` |
+| revokeAll does nothing | 11 | `test_aHiddenTree_outlivesIncrementNonce_andEndsWithRevokeAll` |
 | revokeAll is a counter | 2 | `test_revokeAll_canBeNamedOneBlockAhead` |
 | revokeAll keeps the epoch | 6 | `test_aHiddenTree_outlivesIncrementNonce_andEndsWithRevokeAll` |
-| revokeAll does not raise the count | 7 | `test_aStop_endsAValidatedLeg` |
+| revokeAll does not raise the count | 8 | `test_aStopWithRevokeAllFirst_endsAValidatedLeg` |
 | revokeAll is silent | 1 | `test_revokeAll_isAnnounced` |
 | the event has no epoch | 1 | `test_revokeAll_isAnnounced` |
-| the call takes any count | 4 | `test_aStop_endsAValidatedLeg` |
-| the call takes an older count | 4 | `test_aStop_endsAValidatedLeg` |
+| the call takes any count | 5 | `test_aStopWithRevokeAllFirst_endsAValidatedLeg` |
+| the call takes an older count | 5 | `test_aStopWithRevokeAllFirst_endsAValidatedLeg` |
 | the call takes a later count | 1 | `test_requireNotRevoked_takesOneCount` |
-| an operation raises the count | 28 | `test_aHiddenTree_endsWithTheNextOperation` |
+| an operation raises the count | 29 | `test_aHiddenTree_endsWithTheNextOperation` |
 | install resets the count | 1 | `test_uninstallAndReinstall` |
 | uninstall resets the count | 2 | `test_anUninstall_endsAValidatedLeg` |
 | a refused validation moves the epoch | 1 | `test_aRefusedValidation_changesNothing` |
 | the epoch is a hash with the operation's hash | 2 | `test_aHiddenTree_endsWithTheNextOperation` |
 | the epoch is a hash with the root | 2 | `test_aHiddenTree_endsWithTheNextOperation` |
 | the epoch is a hash with the owners' signatures | 2 | `test_aFixedSignature_cannotChainATree` |
-| install resets the epoch | 1 | `test_uninstallAndReinstall` |
+| install resets the epoch | 2 | `test_install_endsWhatWasSignedBefore` |
 | uninstall resets the epoch | 1 | `test_uninstallAndReinstall` |
 | layout is not checked | 6 | `test_aRefusedValidation_changesNothing` |
 | bits above the owner allowed | 1 | `test_refuses_bitsAboveTheOwner` |
@@ -153,7 +164,7 @@ least one fail.
 | until is not returned | 3 | `test_earlyOrLate_changesNothing` |
 | after is not returned | 3 | `test_earlyOrLate_changesNothing` |
 | ERC-1271 accepts | 1 | `test_neverSignsMessages` |
-| chain id in the domain | 26 | `test_aFailedExecutionSpendsTheApproval` |
+| chain id in the domain | 27 | `test_aFailedExecutionSpendsTheApproval` |
 
 "The epoch is the one of `revokeAll`" is the second row of the table under "Round 1", moved into
 validation: the test that kills it names the next epoch one block ahead.
@@ -190,7 +201,8 @@ about 22,000: 2,483 for the check, the rest because Safe7579 runs a batch in pla
 - No live chain, no bundler. The ERC-7562 check applies OP-011, OP-012, OP-061 and STO-010/021 to a trace; it is not a
   bundler's own verdict, and OP-041 and the reputation rules are not in it.
 - A recovery in the same bundle as a pending leg: the owner change without `revokeAll` stands for it.
-- The Worker's refusals (OA-35, OA-38): they are T6, and no code here checks them.
+- A leg that lands just before an ordinary Stop, and a cancel that runs after a finalize (T3).
+- The Worker's refusals (OA-04b, OA-35, OA-38, OA-39): they are T6, and no code here checks them.
 - Set engine with a real V4 session, a signed ENABLE payload, and recovery through an approval (T3).
 - What MetaMask, Rabby and Coinbase Wallet show for this typed data, or whether they sign it without a `chainId` (T5).
 - The hostile registration of the plan ("Installing the validator") was read in the registry's code, not run.
