@@ -72,7 +72,8 @@ describe('#598 SafeWebAuthnSignerFactory v0.2.1 replay on Monad', () => {
 describe('#598 the CLI never falls back to a default on a flag it did not understand', () => {
   for (const bad of [['--version'], ['--version', '--execute'], ['--version', '0.3.0'], ['--version='], ['--versoin', '0.2.1'], ['--version', '0.2.0', '--version', '0.2.1'], ['--rpc'], ['--exec'], ['0.2.1']]) {
     test(bad.join(' '), () => {
-      const run = Bun.spawnSync(['bun', `${import.meta.dir}/webauthn-factory-cli.ts`, ...bad])
+      // Never with a deployer key: if the reader ever lets one of these through, it must not be able to send.
+      const run = Bun.spawnSync(['bun', `${import.meta.dir}/webauthn-factory-cli.ts`, ...bad], { env: { PATH: process.env.PATH ?? '' } })
       expect(run.exitCode).not.toBe(0)
       expect(run.stdout.toString()).toBe('')
       expect(run.stderr.toString()).toContain('ABORT')
