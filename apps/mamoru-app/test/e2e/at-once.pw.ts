@@ -340,54 +340,62 @@ async function said(page: Page, text: string) {
   }
 }
 
-/** How far the buttons of the page are from where they were, frame by frame, for a second and a half after `act`: how far in the end, in how many steps on the way, and for how long. */
-async function movedAfter(page: Page, act: () => Promise<void>): Promise<{ by: number; steps: number; ms: number }> {
+/**
+ * What the line on top does as `act` closes the sheet, with its time in the hand of the test: a busy machine draws few frames, so none is counted.
+ * `steps`: how far the buttons of the page are from where they were as it begins, half way and at its end, and `after`, once it is over. `ms`: how
+ * long it takes. `sheet`: how long the sheet takes that is leaving in that moment; null where none is.
+ */
+async function lineComes(page: Page, act: () => Promise<void>): Promise<{ steps: [number, number, number]; ms: number; sheet: number | null; after: number }> {
   await page.evaluate(() => {
-    const w = window as unknown as { path?: [number, number][] }
     const at = () => new Map([...document.querySelectorAll('main button, main a, nav a')].filter((e) => !e.closest('dialog')).map((e) => [e, e.getBoundingClientRect()] as const).filter(([, r]) => r.width > 0))
-    document.addEventListener(
-      'click',
-      () => {
-        const first = at()
-        const path: [number, number][] = [[performance.now(), 0]]
-        const look = () => {
-          const t = performance.now()
-          path.push([t, Math.max(...[...at()].map(([e, r]) => Math.abs((first.get(e) ?? r).top - r.top)))])
-          if (t - path[0]![0] < 1_500) requestAnimationFrame(look)
-          else w.path = path
-        }
-        requestAnimationFrame(look)
-      },
-      { capture: true, once: true },
-    )
+    let first = at()
+    document.addEventListener('click', () => void (first = at()), { capture: true, once: true })
+    const moved = () => Math.max(...[...at()].map(([e, r]) => Math.abs((first.get(e) ?? r).top - r.top)))
+    const took = (a: Animation | undefined) => Number(a?.effect?.getComputedTiming().duration ?? 0)
+    new MutationObserver((_, o) => {
+      const line = document.querySelector('.soft')
+      if (!line) return
+      o.disconnect()
+      const leaves = document.querySelector('dialog[popover]')
+      const a = line.getAnimations()[0]
+      const ms = took(a)
+      a?.pause()
+      const steps = [0, 0.5, 1].map((part) => {
+        if (a) a.currentTime = part * ms
+        return moved()
+      })
+      if (a) a.currentTime = 0
+      a?.play()
+      const sheet = leaves && took(leaves.getAnimations().find((x) => (x as CSSAnimation).animationName === 'sheet-leave'))
+      Object.assign(window, { came: Promise.resolve(a?.finished).then(() => ({ steps, ms, sheet, after: moved() })) })
+    }).observe(document.body, { childList: true, subtree: true })
   })
   await act()
-  await page.waitForFunction(() => !!(window as unknown as { path?: unknown }).path, null, { timeout: 4_000 })
-  const path = await page.evaluate(() => (window as unknown as { path: [number, number][] }).path)
-  const by = path.at(-1)![1]
-  const from = path.findLastIndex(([, d]) => d < 0.5)
-  const to = path.findLastIndex(([, d]) => Math.abs(d - by) > 1) + 1
-  return { by, steps: to - from - 1, ms: path[to]![0] - path[from]![0] }
+  await page.waitForFunction(() => 'came' in window)
+  return page.evaluate(() => (window as unknown as { came: ReturnType<typeof lineComes> }).came)
 }
 test('the line on top comes with the sheet that leaves: no button moves after it', async ({ page }) => {
   await open(page, `${V7}&slowsend=6000`)
   await withdraw(page)
   await expect(sheet(page)).toContainText(WAY)
-  const m = await movedAfter(page, () => done(page))
+  const m = await lineComes(page, () => done(page))
   await expect(notes(page)).toHaveCount(1)
-  expect(m.by).toBeGreaterThan(10)
-  expect(m.steps).toBeGreaterThan(1)
-  // As long as the sheet takes to leave, 260 ms on a phone and 160 on a wide page, and two frames.
-  expect(m.ms).toBeLessThan((page.viewportSize()!.width >= 760 ? 160 : 260) + 100)
+  const [begins, half, ends] = m.steps
+  expect(ends).toBeGreaterThan(10)
+  expect(begins).toBeLessThan(1)
+  expect([half > 1, half < ends]).toEqual([true, true])
+  // As long as the sheet takes to leave, which is 260 ms on a phone and 160 on a wide page, and nothing moves once it is over.
+  expect([m.ms, m.sheet]).toEqual(page.viewportSize()!.width >= 760 ? [160, 160] : [260, 260])
+  expect(Math.abs(m.after - ends)).toBeLessThan(1)
 })
 test('with reduced motion the line is there at once', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await open(page, `${V7}&slowsend=6000`)
   await withdraw(page)
   await expect(sheet(page)).toContainText(WAY)
-  const m = await movedAfter(page, () => done(page))
-  expect(m.by).toBeGreaterThan(10)
-  expect(m.steps).toBeLessThanOrEqual(1)
+  const m = await lineComes(page, () => done(page))
+  expect(m.after).toBeGreaterThan(10)
+  expect(m.ms).toBeLessThanOrEqual(1)
 })
 // Each is taken, and fails with its sheet open.
 for (const [what, query, doing, failed] of [
