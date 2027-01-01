@@ -79,8 +79,8 @@ test('Working capital drawer holds the page still', async ({ page }) => {
   await checkDrawer(page, () => items.nth(1).dispatchEvent('click'), 'working-capital-drawer')
 })
 
-// Review of PR 532. Browser Back with a History drawer open: History stays mounted but hidden, so its drawer must close
-// and let go of the page; the tab it returns to scrolls.
+// Review of PR 532, and otto/mamoru#634: browser Back with a History drawer open closes the drawer and lets go of the page;
+// Back again goes to the tab before, and it scrolls.
 test('Back with a History drawer open closes it and frees the page', async ({ page }) => {
   await page.goto(`/positions${FIXTURE}`)
   await expect(page.getByTestId('position-open').first()).toBeVisible()
@@ -89,16 +89,18 @@ test('Back with a History drawer open closes it and frees the page', async ({ pa
   await page.locator('.row-open').nth(2).click()
   await expect(page.locator('dialog.drawer[open]')).toBeVisible()
   await page.goBack()
-  await expect(page).toHaveURL(/\/positions/)
   await expect(page.locator('dialog[open]')).toHaveCount(0)
+  await expect(page).toHaveURL(/\/history/)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/positions/)
   expect(await page.evaluate(() => [document.body.style.position, document.documentElement.style.overflow])).toEqual(['', ''])
   const y0 = await page.evaluate(() => window.scrollY)
   await touchScroll(page, 195, 500, 300)
   expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(y0)
 })
 
-// Review of PR 532. Scrolled Positions, a Working capital drawer open, Back then Forward: Positions comes back at the
-// offset it had, not at the top (the router recorded the real offset, not the 0 of a pinned body).
+// Review of PR 532. Scrolled Positions, a Working capital drawer open, Back: the page is where it was. Back and Forward: it comes
+// back at that offset, not at the top (the router recorded the real offset, not the 0 of a pinned body).
 test('Back and Forward with a Working capital drawer open keep Positions where it was', async ({ page }) => {
   await page.goto(`/history${FIXTURE}`)
   await expect(page.locator('.row-open').first()).toBeVisible()
@@ -114,8 +116,11 @@ test('Back and Forward with a Working capital drawer open keep Positions where i
   await item.dispatchEvent('click')
   await expect(page.locator('dialog.drawer[open]')).toBeVisible()
   await page.goBack()
-  await expect(page).toHaveURL(/\/history/)
   await expect(page.locator('dialog[open]')).toHaveCount(0)
+  await expect(page).toHaveURL(/\/positions/)
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(y)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/history/)
   await page.goForward()
   await expect(page).toHaveURL(/\/positions/)
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(y)

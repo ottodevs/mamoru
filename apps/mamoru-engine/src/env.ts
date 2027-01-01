@@ -19,6 +19,10 @@ export type Env = {
   CHAIN_ID: string
   CORE_DRY_RUN: string
   BASE_RPC_PUBLIC: string
+  /** Seconds between reads of the pool event window (default 900). */
+  POOL_HISTORY_REFRESH_S?: string
+  /** Seconds between deployment re-checks of an undeployed account (default: the same 900). */
+  ACCOUNT_DEPLOY_RECHECK_S?: string
   BASE_RPC_URL?: string
   /** Optional eth_getLogs endpoint tried before the public providers. */
   BASE_LOGS_RPC_URL?: string

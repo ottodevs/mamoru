@@ -6,6 +6,7 @@ import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { isRemoveOwnerOnly, ownersAfterRemove } from '@mamoru/account/backup-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupAccount, type BackupInFlight, type BackupSubmitBody } from '../src/backup-owner.ts'
+import { rawNode } from './raw-node.ts'
 
 // otto/mamoru#594: the relay's other owner change: `removeOwner(prev, owner, 1)`, built from a fresh read, never for the
 // passkey signer, never one that leaves this Safe without two methods (two owners, or one and a guardian here), sent only
@@ -14,6 +15,8 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupAccount, type BackupIn
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const SAFE = getAddress(`0x${'5a'.repeat(20)}`) as Address
 const RELAYER = getAddress(`0x${'ee'.repeat(20)}`) as Address
+const ONE_KEY = getAddress(`0x5a7e${'c1'.repeat(18)}`) as Address
+const TEAM = getAddress(`0x5a7e${'c2'.repeat(18)}`) as Address
 const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
 const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
 const wallet = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba').address
@@ -35,7 +38,9 @@ function assertion(safeTxHash: Hex, prepareId: string, named: Partial<Pick<Backu
   return { prepareId, ...named, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
-function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
+/** `during`: what happens while a transaction is simulated, and while a signed one waits for its turn. `send`: another relayer than the one here. */
+type World = { owners?: Address[]; guardians?: Address[]; during?: { simulating?: () => void; queued?: () => void }; send?: ReturnType<typeof rawNode>['send'] }
+function world(o: World = {}) {
   const safe = { owners: o.owners ?? [wallet, SIGNER], nonce: 3n, guardians: o.guardians ?? [] }
   const chain = { block: 100n, relayerNonce: 7 }
   const records = new Map<string, BackupInFlight>()
@@ -68,18 +73,24 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
           throw new Error(functionName)
       }
     },
-    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
+    call: async () => (o.during?.simulating?.(), { data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
   } as unknown as PublicClient
+  /** The guardians that stopped counting. */
+  const uncounted = new Set<string>()
   const relay = new BackupOwnerRelay({
     chainId: 8453,
     registry: baseRegistry,
     confirmations: 0n,
     client,
     relayer: () => RELAYER,
+    uncounted: (g) => g === ONE_KEY || uncounted.has(g),
     inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
     send: async (tx, onSigned) => {
-      sent.push(tx.data)
+      if (o.send) return o.send(tx, onSigned)
+      o.during?.queued?.()
+      // When it throws nothing leaves.
       onSigned(`0x${'ab'.repeat(32)}`, chain.relayerNonce)
+      sent.push(tx.data)
       const exec = decodeFunctionData({ abi: safeAbi, data: tx.data })
       const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
       expect(inner.functionName).toBe('removeOwner')
@@ -91,7 +102,7 @@ function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
     },
   })
   const account: BackupAccount = { accountKey: 'acct-5a7e', safe: SAFE, role: 'home', webauthn: passkey }
-  return { safe, relay, account, sent, records }
+  return { safe, relay, account, sent, records, uncounted }
 }
 
 const refusal = async (p: Promise<unknown>) => {
@@ -122,6 +133,90 @@ describe('#594: the relay removes an owner', () => {
     expect(await refusal(world().relay.prepare(world().account, { remove: wallet }))).toBe('SIGNER_LAST_METHOD')
     const w = world({ guardians: [FILE] })
     expect((await w.relay.prepare(w.account, { remove: wallet })).expectedOwners).toEqual([SIGNER])
+  })
+
+  test("the team's Safe that one key controls is no way back to count on: beside it the last second signer stays (#615)", async () => {
+    for (const role of ['home', 'remote', 'sibling'] as const) {
+      const remove = (guardians: Address[], owners = [wallet, SIGNER]) => {
+        const w = world({ guardians, owners })
+        return refusal(w.relay.prepare({ ...w.account, role }, { remove: wallet, ...(role === 'home' ? {} : { intendedOwners: owners.filter((o) => o !== wallet) }) }))
+      }
+      expect([role, await remove([ONE_KEY])]).toEqual([role, 'SIGNER_LAST_METHOD'])
+      expect([role, await remove([FILE, ONE_KEY])]).toEqual([role, 'none'])
+      expect([role, await remove([ONE_KEY], [wallet2, wallet, SIGNER])]).toEqual([role, 'none'])
+    }
+  })
+
+  test('one that nobody has shown Mamoru whose it is is no way back either, at the prepare and at the send (#613)', async () => {
+    const found = (g: string) => g === FILE
+    const w = world({ guardians: [FILE] })
+    expect(await refusal(w.relay.prepare({ ...w.account, found }, { remove: wallet }))).toBe('SIGNER_LAST_METHOD')
+    const p = await w.relay.prepare(w.account, { remove: wallet })
+    expect([await refusal(w.relay.submit({ ...w.account, found }, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet }))), w.sent.length]).toEqual(['SIGNER_LAST_METHOD', 0])
+    const both = world({ guardians: [FILE, TEAM] })
+    expect(await refusal(both.relay.prepare({ ...both.account, found }, { remove: wallet }))).toBe('none')
+  })
+
+  test("the team's Safe that stops counting between the prepare and the send: the last second signer stays, and nothing is sent (#615)", async () => {
+    for (const role of ['home', 'remote', 'sibling'] as const) {
+      const sends = async (guardians: Address[], stops: boolean, owners = [wallet, SIGNER]) => {
+        const w = world({ guardians, owners })
+        const by = { ...w.account, role }
+        const p = await w.relay.prepare(by, { remove: wallet, ...(role === 'home' ? {} : { intendedOwners: owners.filter((o) => o !== wallet) }) })
+        if (stops) w.uncounted.add(TEAM)
+        return [role, await refusal(w.relay.submit(by, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet }))), w.sent.length]
+      }
+      expect(await sends([TEAM], true)).toEqual([role, 'SIGNER_LAST_METHOD', 0])
+      expect(await sends([TEAM], false)).toEqual([role, 'none', 1])
+      // The file beside it, or another signer, is enough.
+      expect(await sends([FILE, TEAM], true)).toEqual([role, 'none', 1])
+      expect(await sends([TEAM], true, [wallet2, wallet, SIGNER])).toEqual([role, 'none', 1])
+    }
+  })
+
+  test("the same while it is simulated, while the home is read again and while it waits for its turn: nothing is recorded or sent (#615)", async () => {
+    for (const role of ['home', 'remote', 'sibling'] as const) {
+      for (const when of ['simulating', 'queued', 'beforeSend'] as const) {
+        const sends = async (guardians: Address[]) => {
+          const during: World['during'] = {}
+          const w = world({ guardians, during })
+          const stops = () => void w.uncounted.add(TEAM)
+          const by = { ...w.account, role, ...(when === 'beforeSend' ? { beforeSend: async () => stops() } : {}) }
+          const p = await w.relay.prepare(by, { remove: wallet, ...(role === 'home' ? {} : { intendedOwners: [SIGNER] }) })
+          if (when !== 'beforeSend') during[when] = stops
+          return [role, when, await refusal(w.relay.submit(by, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet }))), w.sent.length, w.records.size, w.safe.owners.length]
+        }
+        expect(await sends([TEAM])).toEqual([role, when, 'SIGNER_LAST_METHOD', 0, 0, 2])
+        expect(await sends([FILE, TEAM])).toEqual([role, when, 'none', 1, 0, 1])
+      }
+    }
+  })
+
+  test('over the real relayer: what is refused once it is signed does not leave, and one the node may have is not said to have changed nothing (#615)', async () => {
+    const quiet = console.error
+    console.error = () => {}
+    const chain = rawNode()
+    try {
+      const sends = async (reading: (w: ReturnType<typeof world>) => void, takes = true) => {
+        chain.raw.length = 0
+        const w = world({ guardians: [TEAM], send: chain.send })
+        const p = await w.relay.prepare(w.account, { remove: wallet })
+        Object.assign(chain.node, { reading: async () => reading(w), takes })
+        const code = await refusal(w.relay.submit(w.account, assertion(p.safeTxHash, p.prepareId, { namedRemove: wallet })))
+        return [code, chain.raw.map((r) => r.hash), [...w.records.values()].map((r) => r.hash)] as const
+      }
+      expect(await sends((w) => void w.uncounted.add(TEAM))).toEqual(['SIGNER_LAST_METHOD', [], []])
+      const fails = () => {
+        throw new Error('execution reverted')
+      }
+      expect(await sends(fails)).toEqual(['BACKUP_SEND_FAILED', [], []])
+      const [code, left, recorded] = await sends(() => {}, false)
+      expect([code, left.length]).toEqual(['BACKUP_PENDING', 1])
+      expect(recorded).toEqual(left)
+    } finally {
+      chain.stop()
+      console.error = quiet
+    }
   })
 
   test('a follower must end with the home set it was given', async () => {

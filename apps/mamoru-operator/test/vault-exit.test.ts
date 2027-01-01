@@ -28,6 +28,24 @@ describe('planVaultExit', () => {
     expect(p).toEqual({ exits: [{ vault: 'vault:gtUSDCp', mode: 'redeem', assets: 500n * USDC, shares: 4_500n * USDC, all: true }], short: 0n })
   })
 
+  test('Stop takes every share of a MetaMorpho vault, whose maxRedeem reads a rounding under the balance', () => {
+    // As gtUSDCp answers on Base: nothing short, and maxRedeem 887,033,479,621 shares (almost one USDC unit) under the balance.
+    const v = { name: 'vault:gtUSDCp', shares: 123_789_865_887_033_479_621n, assets: 139_374_757n, maxWithdraw: 139_374_757n, maxRedeem: 123_789_865_000_000_000_000n }
+    const all = { vault: v.name, mode: 'redeem' as const, assets: v.assets, shares: v.shares, all: true }
+    expect(planVaultExit([v], null, ORDER)).toEqual({ exits: [all], short: 0n })
+    expect(planVaultExit([v], v.assets, ORDER)).toEqual({ exits: [all], short: 0n })
+    // A large holding whose second floor takes one more share.
+    const large = { ...v, shares: 2_000_000_000_003_552_397_868_561n, assets: 2_252_000_000_003n, maxWithdraw: 2_252_000_000_003n, maxRedeem: 2_000_000_000_002_664_298_401_420n }
+    expect(planVaultExit([large], null, ORDER).exits[0]).toMatchObject({ all: true, shares: large.shares })
+    // One unit short is short, and so is a vault that answers no maximum.
+    expect(planVaultExit([{ ...v, maxWithdraw: v.assets - 1n }], null, ORDER).exits[0]).toMatchObject({ all: false })
+    expect(planVaultExit([{ ...v, maxRedeem: 0n }], null, ORDER).exits).toEqual([])
+    // Any other vault refuses a redeem above maxRedeem: one share under the balance is not the whole, however small.
+    for (const w of [{ shares: 454_545_454n, assets: 499_999_999n }, { shares: 9n, assets: 9n }]) {
+      for (const name of ['vault:waBasUSDC', 'vault:other']) expect(planVaultExit([{ ...w, name, maxWithdraw: w.assets, maxRedeem: w.shares - 1n }], null, ORDER).exits[0]?.all ?? false).toBe(false)
+    }
+  })
+
   test('review of #153: a vault short of liquidity is redeemed under its cap, never at the edge, and counted at the margin', () => {
     // maxWithdraw 120 of 500: redeem 99 % of maxRedeem, counted as 99 % of 120; the rest is short.
     const p = planVaultExit([holding('vault:gtUSDCp', 500n * USDC, { maxWithdraw: 120n * USDC, maxRedeem: 1_080n * USDC })], null, ORDER)

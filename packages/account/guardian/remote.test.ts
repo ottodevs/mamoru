@@ -3,13 +3,14 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionData, getAddress, parseAbi, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
-import { address, monadRegistry, multiSendCallOnlyAbi } from '@mamoru/registry'
+import { address, baseRegistry, monadRegistry, multiSendCallOnlyAbi, type Registry } from '@mamoru/registry'
 import { oneAuthV4Deployment, V4_DOMAIN_BY_CHAIN } from '@mamoru/policy'
 // First: the account modules import one another, and the guardian module must be initialized before its importers.
-import { RECOVERY_MODULE, socialRecoveryModuleAbi, type GuardianRead } from './index.ts'
+import { RECOVERY_MODULE, recoveryModule, socialRecoveryModuleAbi, type GuardianRead } from './index.ts'
 import { execTransactionData, webAuthnSigner, type SafeTx } from '../safe/index.ts'
 import { safeTxHashOf } from '../backup-owner/index.ts'
 import { ownerStateOf, v4Remote, type V4Remote } from '../one-auth/index.ts'
+import { accountSetup, counterfactualAddress } from '../recovery/index.ts'
 import { remoteSafe } from '../remote/index.ts'
 import { fixtureInput } from '../remote/fixture.ts'
 import { isV4RemoteGuardianCall, MAX_REMOTE_GUARDIAN_SIGNATURE_BYTES, planV4RemoteGuardian, remoteHoldsGuardian, v4RemoteGuardianDeploy, v4RemoteGuardianExec, v4RemoteGuardianHash, v4RemoteGuardianTx } from './remote.ts'
@@ -34,11 +35,14 @@ const safeRead = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): 
   modules: [address('Safe7579', reg)],
   moreModules: false,
   guard: '0x0000000000000000000000000000000000000000',
+  module: RECOVERY_MODULE,
+  recoveryModulesOn: over.moduleEnabled ? [RECOVERY_MODULE] : [],
   moduleEnabled: false,
   guardians: [],
   guardianThreshold: 0n,
   recoveryNonce: 0n,
   request: null,
+  requests: over.request ? [{ ...over.request, module: RECOVERY_MODULE }] : [],
   ...over,
 })
 
@@ -137,7 +141,7 @@ describe('planV4RemoteGuardian and the bridge rule (#508)', () => {
     expect(planV4RemoteGuardian(r, [SIGNER], held, FILE, reg)).toMatchObject({ kind: 'present' })
     expect(remoteHoldsGuardian(held, r, [SIGNER], FILE, reg)).toBe(true)
     expect(remoteHoldsGuardian(held, r, [SIGNER], OTHER, reg)).toBe(false)
-    const waiting = { ...held, request: { approvals: 1n, newThreshold: 1n, executeAfter: 1n, newOwners: [OTHER] } } as GuardianRead
+    const waiting = { ...held, requests: [{ module: RECOVERY_MODULE, approvals: 1n, newThreshold: 1n, executeAfter: 1n, newOwners: [OTHER] }] } as GuardianRead
     expect(remoteHoldsGuardian(waiting, r, [SIGNER], FILE, reg)).toBe(false)
     expect(planV4RemoteGuardian(r, [SIGNER], waiting, FILE, reg)).toMatchObject({ kind: 'blocked', reason: 'RECOVERY_PENDING' })
     expect(remoteHoldsGuardian({ ...held, moduleEnabled: false } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
@@ -158,6 +162,9 @@ describe('planV4RemoteGuardian and the bridge rule (#508)', () => {
     expect(remoteHoldsGuardian(held, r, [], FILE, reg)).toBe(false)
     expect(remoteHoldsGuardian({ kind: 'unread', error: 'x' }, r, [SIGNER], FILE, reg)).toBe(false)
     expect(planV4RemoteGuardian(r, [SIGNER], { kind: 'unread', error: 'x' }, FILE, reg)).toMatchObject({ kind: 'blocked', reason: 'NOT_READ' })
+    // One whose home has none holds none: also with the module still on, and not with one that is on besides it.
+    const none = { ...held, guardians: [], guardianThreshold: 0n } as GuardianRead
+    expect([bare, none, held, { ...none, recoveryModulesOn: [RECOVERY_MODULE, OTHER] } as GuardianRead].map((x) => remoteHoldsGuardian(x, r, [SIGNER], [], reg))).toEqual([true, true, false, false])
   })
 })
 
@@ -175,5 +182,34 @@ describe('design-C remote with the guardian in its setup (#508)', () => {
     expect(withG.permissionIds).toEqual(plain.permissionIds)
     // The module refuses a guardian that is an owner, and so does the setup.
     expect(() => remoteSafe({ ...input, guardian: input.owners[1]! })).toThrow()
+  })
+})
+
+describe('another module for new set-ups (#615)', () => {
+  test('moves no address: an account created with its guardian commits to the module of then, on every network', () => {
+    const long = baseRegistry.recoveryModules.find((m) => m.address !== RECOVERY_MODULE)!
+    const later = (r: Registry): Registry => ({ ...r, recoveryModules: [...r.recoveryModules.filter((m) => m.address === RECOVERY_MODULE).map(({ setUp: _, ...m }) => m), { ...long, setUp: true }] })
+    const home = (x: Registry) => counterfactualAddress(accountSetup([SIGNER], 7n, w, x, [], FILE), x)
+    const v4 = (x: Registry) => v4Remote({ home: '0x0000000000000000000000000000000000A11CE0', owners: ownerStateOf([SIGNER], w, x), domain: V4_DOMAIN_BY_CHAIN[143]!, homeDomain: V4_DOMAIN_BY_CHAIN[8453]!, sessionKey: '0x00000000000000000000000000000000005e55e5', capUsd: 1_000_000_000n, deployment: oneAuthV4Deployment(reg)!, registry: x }).address
+    // It takes the registry of its policy's chain itself, which is `reg`: `x` is put in that one, and taken out again.
+    const designC = (x: Registry) => {
+      const was = { ...reg }
+      Object.assign(reg, x)
+      try {
+        return remoteSafe({ ...fixtureInput(), guardian: FILE }).address
+      } finally {
+        Object.assign(reg, was)
+      }
+    }
+    for (const [r, address] of [[baseRegistry, home], [reg, home], [reg, v4], [reg, designC]] as const) {
+      expect([recoveryModule(r), recoveryModule(later(r))]).toEqual([RECOVERY_MODULE, long.address])
+      expect(address(later(r))).toBe(address(r))
+    }
+    // It is in there: without the guardian the address is another one.
+    expect(counterfactualAddress(accountSetup([SIGNER], 7n, w, baseRegistry), baseRegistry)).not.toBe(home(baseRegistry))
+    expect(remoteSafe(fixtureInput()).address).not.toBe(designC(reg))
+    // And the design-C one is derived from what is put in `reg`: another factory there moves it.
+    const factory = { ...reg, entries: reg.entries.map((e) => (e.name === 'SafeProxyFactory_141' ? { ...e, address: OTHER } : e)) }
+    expect(designC(factory)).not.toBe(designC(reg))
   })
 })

@@ -57,6 +57,8 @@ export function buildRouter(history?: RouterHistory) {
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/kitchen', component: lazyRouteComponent(() => import('./lab/kitchen.tsx'), 'KitchenPage') }),
           // otto/mamoru#512: the recovery file as guardian bench, same rule.
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/guardian', component: lazyRouteComponent(() => import('./lab/guardian-dev.tsx'), 'GuardianDevPage') }),
+          // otto/mamoru#617: the strategies stage, each scene by its address, same rule.
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/strategies', component: lazyRouteComponent(() => import('./lab/strategies-dev.tsx'), 'StrategiesDevPage') }),
         ]
       : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
@@ -65,8 +67,13 @@ export function buildRouter(history?: RouterHistory) {
   const router = createRouter({ routeTree, defaultPreload: false, scrollRestoration: true, ...(history ? { history } : {}) })
   // otto/mamoru#546: before the router records the page's scroll (onBeforeLoad, right after this), an open drawer or
   // dialog lets go of the page, so the real offset is recorded and the tab left behind closes its overlays.
-  router.subscribe('onBeforeNavigate', (e) => {
-    if (e.pathChanged) releaseScrollLocks()
+  // Not the event's `pathChanged`: until the first load has ended the router knows no page to come from, and that one is true for a
+  // load of the same path too (an address that drops its `?signin`). It would close what the owner had just opened.
+  let path: string | undefined
+  router.subscribe('onBeforeNavigate', ({ fromLocation, toLocation }) => {
+    const from = fromLocation?.pathname ?? path
+    path = toLocation.pathname
+    if (from !== undefined && from !== path) releaseScrollLocks()
   })
   return router
 }

@@ -8,8 +8,11 @@ import { useKitCopy } from '../lib/kit-copy.ts'
 import { queryKeys, useConfig, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
 import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
 import { createOwnerPasskey, labelPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
-import { rememberCredential } from '../lib/passkey-sign.ts'
+import { inPrompt, rememberCredential } from '../lib/passkey-sign.ts'
+import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
+import { passkeyProblemCopy } from '../components/passkey-problem.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
+import { PasskeyMark } from '../components/ui.tsx'
 import { isPending } from '../lib/second-method.ts'
 import { SecondWayIn } from './second-way-in.tsx'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
@@ -44,18 +47,6 @@ export function CardFrame({ label, testId, children, onClose }: { label: string;
 
 export type CreatePhase = 'idle' | 'creating' | 'authorizing' | 'retry'
 
-/** The key in its circle, as drawn in the v4 design. */
-function KeyMark() {
-  return (
-    <span className="mb-5 grid size-[3.4rem] place-items-center rounded-full bg-[color-mix(in_srgb,var(--color-emerald)_16%,transparent)] text-emerald" aria-hidden="true">
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="7.5" cy="12" r="3.5" />
-        <path d="M11 12h10M17 12v3M20 12v2" />
-      </svg>
-    </span>
-  )
-}
-
 /**
  * otto/mamoru#294 (Rowan, v4): the only account-creation screen. One button runs both ceremonies, the passkey and then
  * the authorization, with the progress said in place. The signed lines stay behind "What you sign" (#41).
@@ -67,7 +58,7 @@ export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = 
   return (
     <div className="enter">
       <p className="ob-step uppercase">{copy.eyebrow}</p>
-      <KeyMark />
+      <PasskeyMark />
       <h1 className="ob-title">{copy.title}</h1>
       <p className="ob-body">{copy.body}</p>
       <ul className="mt-4 mb-0 grid list-none gap-[0.55rem] p-0">
@@ -140,6 +131,8 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   const [restarted, setRestarted] = useState(false)
   const waiting = useQuery({ queryKey: ['onboarding', 'second-method'], queryFn: () => api.secondMethodPending(), enabled: !restarted, staleTime: Infinity, retry: false })
   const [withSecond, setWithSecond] = useState<OwnerResponse | null>(null)
+  // otto/mamoru#587: its passkey dialog goes with this card.
+  const { report } = usePasskeyReporter()
   const owner = useMutation({
     mutationFn: async () => {
       // Fetched ahead while the screen is up; a stale one is replaced first. One challenge is one attempt.
@@ -148,9 +141,10 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
         challengeUsable(readyProof.data) ? readyProof.data : api.possessionChallenge(),
       ])
       try {
-        const { userId, ...made } = await createOwnerPasskey(challenge)
+        // otto/mamoru#587: the two prompts are marked, so only they open the passkey dialog (not createOwner below).
+        const { userId, ...made } = await inPrompt(() => createOwnerPasskey(challenge))
         // otto/mamoru#462: the new passkey signs once before the account (and its deposit address) exists.
-        const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
+        const possession = await inPrompt(() => proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved))
         const second = qc.getQueryData<AppConfig>(queryKeys.config)?.secondMethodRequired === true
         const created = await api.createOwner({ ...made, possession, ...(second ? { secondMethod: true as const } : {}) })
         if (isPending(created)) return { pending: created, userId }
@@ -170,8 +164,22 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
       qc.setQueryData(['onboarding', 'second-method'], 'pending' in o ? o.pending : null)
       return qc.invalidateQueries({ queryKey: queryKeys.session })
     },
-    onError: () => setGo(false),
+    onError: (e) => {
+      setGo(false)
+      // otto/mamoru#587: a closed or failed passkey prompt opens the dialog; Try again restarts this same step from its tap.
+      const problem = promptProblemOf(e)
+      if (!problem) return
+      // This device already holds a Mamoru passkey: trying again never works, signing in does.
+      if (e instanceof DOMException && e.name === 'InvalidStateError') report({ problem, step: 'create', hint: passkeyProblemCopy.createHaveHint, alt: { label: passkeyProblemCopy.createHaveAlt, run: () => onSignIn() } })
+      else report({ problem, step: 'create', retry: () => restartCreate.current() })
+    },
   })
+  const restartCreate = useRef<() => void>(() => undefined)
+  restartCreate.current = () => {
+    setGo(true)
+    owner.reset()
+    owner.mutate()
+  }
   const ready = useRegistrationChallenge(!owner.data)
   const readyProof = usePossessionChallenge(!owner.data)
   // The passkey waiting for its second way in: just made here, or found again after a reload.
@@ -185,29 +193,36 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
     setGo(true)
     void qc.invalidateQueries({ queryKey: queryKeys.session })
   }
-  const act = useOwnerAction(created?.accountKey, 'activate')
-  const { prepare, approve, prepared, busy, error, result } = act
+  // The account exists by now: the dialog for this step says so, not "nothing changed".
+  const act = useOwnerAction(created?.accountKey, 'activate', { lead: passkeyProblemCopy.authorizeStopped })
+  const { prepare, approve, prepared, busy, error, stopped, result } = act
   // Once the account exists, the authorization follows on its own: prepare it, then the passkey signs it. A failed or
   // closed step stops here with its error; the retry button resumes from this step and never makes another passkey.
   const inflight = useRef(false)
   const step = () => {
     inflight.current = true
-    const next = prepared ? approve().then((op) => (op ? navigate({ to: '/add' }) : undefined)) : prepare()
+    const next = prepared ? approve() : prepare()
     void Promise.resolve(next).finally(() => {
       inflight.current = false
     })
   }
   useEffect(() => {
     if (!created || !go || busy !== null || result || inflight.current) return
-    if (error) {
+    if (stopped) {
       setGo(false)
       return
     }
     step()
-  }, [created, go, busy, result, error, prepared])
+  }, [created, go, busy, result, stopped, prepared])
+
+  // The approval went through, from the effect or from the dialog's Try again: on to the deposit, once.
+  useEffect(() => {
+    if (result) void navigate({ to: '/add' })
+  }, [result, navigate])
 
   const phase: CreatePhase = !created ? (owner.isPending ? 'creating' : 'idle') : go || busy !== null ? 'authorizing' : 'retry'
   const start = () => {
+    if (result) return
     if (!created) {
       setGo(true)
       owner.mutate()
@@ -225,7 +240,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
       await api.ackRecovery(o.accountKey).catch(() => undefined)
     },
   })
-  const shownError = created ? error : owner.error ? errorText(owner.error) : null
+  const shownError = created ? error : owner.error && !promptProblemOf(owner.error) ? errorText(owner.error) : null
 
   if (!created && pendingCred) {
     return (

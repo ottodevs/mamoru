@@ -12,15 +12,18 @@
 .tr-btn { all: unset; box-sizing: border-box; cursor: pointer; user-select: none; display: inline-flex; align-items: center; justify-content: center; gap: 10px; flex: 0 0 190px; min-width: max-content; height: 44px; padding: 0 16px; border: 1.5px solid var(--color-ink); border-bottom-width: 4px; background-color: #e6dfd0; background-image: linear-gradient(var(--color-ink), var(--color-ink)); background-repeat: no-repeat; background-position: bottom; background-size: 100% 0; font-family: var(--font-mono); font-size: 13px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); transition: background-size .28s cubic-bezier(.22, 1, .36, 1), color .2s, transform .12s, border-bottom-width .12s; }
 .tr-btn .ic { flex: none; transition: transform .25s cubic-bezier(.22, 1, .36, 1); }
 .tr-btn.dark { background-color: #1d1c1a; background-image: linear-gradient(var(--color-emerald), var(--color-emerald)); border-bottom-color: #000; color: var(--color-paper); }
-.tr-btn:not(:disabled):hover { background-size: 100% 100%; color: var(--color-paper); }
-.tr-btn.dark:not(:disabled):hover { border-color: var(--color-emerald); border-bottom-color: #000; }
-.tr-btn.dark:not(:disabled):hover .ic { transform: translateY(2px); }
-.tr-btn:not(.dark):not(:disabled):hover .ic { transform: translateY(-2px); }
-.tr-btn:not(:disabled):active { transform: translateY(2px); border-bottom-width: 2px; }
+/* Only with a mouse: on a phone the hover of the last tap stays on. */
+@media (hover: hover) and (pointer: fine) {
+  .tr-btn:not(:disabled):hover { background-size: 100% 100%; color: var(--color-paper); }
+  .tr-btn.dark:not(:disabled):hover { border-color: var(--color-emerald); border-bottom-color: #000; }
+  .tr-btn.dark:not(:disabled):hover .ic { transform: translateY(2px); }
+  .tr-btn:not(.dark):not(:disabled):hover .ic { transform: translateY(-2px); }
+}
+.tr-btn:not(:disabled):active { background-size: 100% 100%; color: var(--color-paper); transform: translateY(2px); border-bottom-width: 2px; transition-duration: var(--t-press); }
 .tr-btn:disabled { opacity: .45; cursor: not-allowed; }
 .tr-rep { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); }
 .tr-rep span { border-bottom: 1.5px solid transparent; padding-bottom: 2px; }
-.tr-rep:hover span { border-bottom-color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .tr-rep:hover span { border-bottom-color: var(--color-ink); } }
 .tr-btn:focus-visible, .tr-rep:focus-visible, .tr-eye:focus-visible, .tr-pill:focus-visible, .tr-tabs button:focus-visible, .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 
 /* Two near-equal columns; the chart runs from the TOTAL VALUE line to the APR labels (v32). */
@@ -36,7 +39,7 @@
 .tr-eye { all: unset; box-sizing: border-box; cursor: pointer; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: 76px; height: 26px; border: 1px solid #c9c1af; border-radius: 14px; font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; color: var(--color-ink); }
 .tr-eye svg { flex: none; width: 16px; height: 16px; }
 .tr-eye .t { display: inline-block; width: 34px; text-align: left; }
-.tr-eye:hover { border-color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .tr-eye:hover { border-color: var(--color-ink); } }
 .tr-dep { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 .tr-dep b { color: var(--color-ink); font-weight: 400; }
 
@@ -56,9 +59,7 @@
 /* The list: the floating-card look of the breakdown and Settings (.tr-card), square, under the token. */
 /* The rows' token text starts at the token's left edge: border 1 + padding 10 + tick 12 + gap 8 = 31 px to the left.
    As wide as the token column needs (the widest token), so it covers as little of the pill as it can. */
-.tr-bmenu { position: absolute; left: -31px; top: calc(100% + 10px); z-index: var(--z-popover); display: flex; flex-direction: column; width: max-content; padding: 6px 0; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); transform-origin: 31px 0; transition: opacity .15s cubic-bezier(.23, 1, .32, 1), transform .15s cubic-bezier(.23, 1, .32, 1); }
-@starting-style { .tr-bmenu { opacity: 0; transform: translateY(-4px); } }
-@media (prefers-reduced-motion: reduce) { .tr-bmenu { transition: none; } }
+.tr-bmenu { position: absolute; left: -31px; top: calc(100% + 10px); z-index: var(--z-popover); display: flex; flex-direction: column; width: max-content; padding: 6px 0; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); transform-origin: 31px 0; }
 .tr-bmenu button { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 9px 14px 9px 10px; font-family: var(--font-mono); font-size: 12px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; color: var(--color-muted); }
 .tr-bmenu button .ck { flex: none; width: 12px; color: var(--color-ink); }
 .tr-bmenu button[aria-checked="true"] { font-weight: 700; color: var(--color-ink); }
@@ -78,19 +79,24 @@
    thick ink arrow, darker on hover and press, filled ink and turned half a turn while the breakdown is open. */
 .tr-pill .chev { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin-left: 10px; border-radius: 50%; border: 1.5px solid var(--color-ink); background: var(--color-paper); color: var(--color-ink); transition: background .15s, color .15s; }
 .tr-pill .chev svg { width: 20px; height: 13px; transition: transform .2s ease; }
-.tr-pill:hover .chev { background: #e6dfd0; }
+@media (hover: hover) and (pointer: fine) { .tr-pill:hover .chev { background: #e6dfd0; } }
 .tr-pill:active .chev { background: #d9d0bd; }
 .tr-pill .chev.is-open { background: var(--color-ink); color: var(--color-paper); }
 .tr-pill .chev.is-open svg { transform: rotate(180deg); }
 @media (prefers-reduced-motion: reduce) { .tr-pill .chev, .tr-pill .chev svg { transition: none; } }
 .tr-pill.na { cursor: default; padding: 10px 0; font-size: 40px; color: var(--color-muted); }
 /* otto/mamoru#519: the figures' skeletons (FigSkeleton), each the size of the figure it stands for. */
-.tr-sk-pill { width: 4.2em; height: .9em; }
-.tr-sk-apr { width: 2.6em; height: .8em; }
+.tr-pill.wait { cursor: default; padding-left: 0; border: 1px solid transparent; }
+.tr-pill.wait .chev { visibility: hidden; min-height: 1.1em; }
+.tab-skel-fig.tr-sk-pill { width: 4.2em; height: .9em; }
+.tab-skel-fig.tr-sk-apr { width: 2.6em; height: .8em; }
+.tr-apr .n .tr-sk-apr { vertical-align: top; margin-top: .1em; }
 .tr-cap { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 
 /* The breakdown card (v32), to the right of the pill on desktop, under it on a phone. One size for every row. */
-.tr-card { position: absolute; left: calc(100% + 16px); top: 50%; transform: translateY(-30%); width: 340px; z-index: 5; padding: 18px 20px; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); font-family: var(--font-mono); color: var(--color-ink); }
+/* Beside its button on a wide screen, under it on a phone. `scale` comes after `transform`: the corner it hangs from is where
+   that leaves it, so 0 0 here and in report.css. */
+.tr-card { --pop-from: -6px 0; position: absolute; left: calc(100% + 16px); top: 50%; transform: translateY(-30%); transform-origin: 0 0; width: 340px; z-index: 5; padding: 18px 20px; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); font-family: var(--font-mono); color: var(--color-ink); }
 .tr-ph { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; letter-spacing: .18em; text-transform: uppercase; }
 .tr-x { all: unset; cursor: pointer; font-weight: 400; font-size: 16px; color: var(--color-stone); line-height: 1; padding: 0 2px; }
 .tr-card table { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 14px; }
@@ -156,7 +162,7 @@
   .tr-pill .chev svg { width: 17px; height: 11px; }
   .tr-pill.na { font-size: 18px; padding: 6px 0; }
   .tr-cap { margin-top: 6px; font-size: 11.5px; }
-  .tr-card { left: 0; top: calc(100% + 10px); transform: none; width: min(340px, calc(100vw - 2.5rem)); }
+  .tr-card { --pop-from: 0 -6px; left: 0; top: calc(100% + 10px); transform: none; transform-origin: 40px 0; width: min(340px, calc(100vw - 2.5rem)); }
   .tr-aprs { gap: 34px; margin-top: 18px; }
   .tr-apr .n { font-size: 20px; }
   .tr-apr .c { margin-top: 4px; font-size: 10px; }

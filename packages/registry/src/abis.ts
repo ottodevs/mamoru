@@ -102,6 +102,7 @@ export const safeAbi = parseAbi([
   'function swapOwner(address prevOwner, address oldOwner, address newOwner)',
   'function changeThreshold(uint256 threshold)',
   'function enableModule(address module)',
+  'function disableModule(address prevModule, address module)',
   'function setGuard(address guard)',
   'function setFallbackHandler(address handler)',
   // Safe 1.4.1 indexes the Safe tx hash: topics[1], the data holds only the payment.

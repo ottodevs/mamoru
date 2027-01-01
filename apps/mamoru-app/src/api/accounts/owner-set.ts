@@ -6,26 +6,65 @@ import type { Env } from '../env.ts'
 import { fundingRpcUrls, rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { settleRemoval } from './owner-removal.ts'
+import { removalOf, settleRemoval } from './owner-removal.ts'
 
 // otto/mamoru#498: the account's owner set (account_owner_sets.owners_json), recorded only as the set its proven backup's
 // add gives, and only once the Worker's own read of the home Safe shows it. Written by the backup submit and, when that
 // could not (a confirmation that came later, a lagging read), by the next reader that needs it (a sibling's build check).
 
-/** getOwners() of `safe` from the first provider of `urls` that answers; null when none does. */
-export async function readSafeOwners(fetcher: ChainFetch, urls: readonly string[], safe: Address): Promise<Address[] | null> {
+/** What a provider has to answer in before the next one is asked too. Its own answer still counts when it comes. */
+export const OWNERS_NEXT_MS = 700
+
+/**
+ * getOwners() of `safe` from the first provider of `urls` that answers; null when none does. The next one is asked when the
+ * one before failed, or was slow (otto/mamoru#675: one that hung held up every signer change by seconds). Their order still
+ * decides: a later one may be a block behind, so its answer waits for those before it, unless it is `expects`. That is only
+ * for a read that records nothing and ends no session, against a set already confirmed: a signer that was added and removed
+ * leaves the set from before, so a provider that is far behind says the set after a change that has not run.
+ */
+export async function readSafeOwners(fetcher: ChainFetch, urls: readonly string[], safe: Address, expects?: readonly Address[]): Promise<Address[] | null> {
   const data = encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' })
-  for (const [i, url] of urls.slice(0, MAX_PROVIDERS).entries()) {
+  const pool = urls.slice(0, MAX_PROVIDERS)
+  const one = async (i: number): Promise<Address[] | null> => {
     try {
-      const raw = await rpc(fetcher, url, 'eth_call', [{ to: safe, data }, 'latest'])
+      const raw = await rpc(fetcher, pool[i]!, 'eth_call', [{ to: safe, data }, 'latest'])
       const owners = decodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', data: raw as Hex }) as readonly string[]
-      if (owners.length) return owners.map((o) => getAddress(o))
+      return owners.length ? owners.map((o) => getAddress(o)) : null
     } catch {
       // The URL carries a key and a foreign error may quote it: the provider is named by its place in the list.
       console.error('backup-owner owners read failed', `provider ${i + 1} of ${urls.length}`)
+      return null
     }
   }
-  return null
+  return new Promise((resolve) => {
+    /** What each one said, in their order: null failed, undefined not yet. */
+    const said: (Address[] | null | undefined)[] = pool.map(() => undefined)
+    let asked = 0
+    let settled = false
+    let slow: ReturnType<typeof setTimeout> | undefined
+    const done = (owners: Address[] | null) => {
+      settled = true
+      clearTimeout(slow)
+      resolve(owners)
+    }
+    const next = () => {
+      clearTimeout(slow)
+      if (settled || asked === pool.length) return
+      const i = asked++
+      if (asked < pool.length) slow = setTimeout(next, OWNERS_NEXT_MS)
+      void one(i).then((owners) => {
+        if (settled) return
+        said[i] = owners
+        if (owners && expects && sameOwners(owners, expects)) return done(owners)
+        const first = said.find((s) => s !== null)
+        if (first) return done(first)
+        if (said.every((s) => s === null)) return done(null)
+        if (!owners) next()
+      })
+    }
+    if (pool.length) next()
+    else resolve(null)
+  })
 }
 
 /**
@@ -45,6 +84,26 @@ export async function ownerSetRow(db: Env['DB'], row: AccountRow): Promise<{ bac
   const recorded = set.owners_json ? (JSON.parse(set.owners_json) as string[]).map((o) => getAddress(o)) : null
   const backup = getAddress(set.backup)
   return { backup, recorded, signed: signedOwnerSet(recorded ?? ownersOf(row), backup) }
+}
+
+/**
+ * otto/mamoru#675: the home's owner set when D1 has it confirmed and no change is under way: the only one that a read which
+ * records nothing takes from any provider (readSafeOwners `expects`). Undefined while an add or a removal may be running.
+ */
+export async function confirmedOwners(db: Env['DB'], row: AccountRow): Promise<Address[] | undefined> {
+  const [removal, set] = await Promise.all([removalOf(db, row.account_key), ownerSetRow(db, row)])
+  if (removal?.state === 'named') return undefined
+  if (!set) return ownersOf(row)
+  return set.recorded && sameOwners(set.recorded, set.signed) ? set.recorded : undefined
+}
+
+/**
+ * The owner sets that a Safe which follows the home can have been made with, as this side knows them: the last confirmed one and the one of
+ * the creation. Its address is that of the owners it was made with, whoever owns it since.
+ */
+export async function ownerSetsOf(db: Env['DB'], row: AccountRow): Promise<Address[][]> {
+  const recorded = (await ownerSetRow(db, row))?.recorded
+  return [...(recorded ? [recorded] : []), ownersOf(row)]
 }
 
 /** Whether the recorded owner set can be built on now. `unsettled`: a proven backup's add may have run and the home could not say. */

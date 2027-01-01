@@ -2,7 +2,7 @@
 // complete net deposited. Writer: one row per chain and account, replaced on every pull. Reader: coverComplete, used by
 // value-series.ts. When in doubt the answer is partial: a reader shows n/a then, never a baseline that can claim a
 // false gain.
-import type { Db } from './env.ts'
+import type { Db, DbStatement } from './env.ts'
 import type { FlowWire } from './flows-ledger.ts'
 
 export type FlowCoverWire = { from: number; through?: number; open: string[]; mints: { block: number; t: number; usdc: string }[] }
@@ -20,8 +20,27 @@ function valid(c: FlowCoverWire | undefined): c is FlowCoverWire {
 /** The flows writeFlows stores (flows-ledger.ts): a dated row, in/out with a positive amount, gap with none. */
 const storable = (f: FlowWire) => Number.isFinite(f.t) && typeof f.usdc === 'string' && /^\d+$/.test(f.usdc) && (f.kind === 'gap' ? BigInt(f.usdc) === 0n : (f.kind === 'in' || f.kind === 'out') && BigInt(f.usdc) > 0n)
 
+/**
+ * The same upsert for the writer behind `ledger_together`, with one rule for which cover stands (otto/mamoru#633): when both rows have a
+ * `through_block`, the newer block wins; at the same block, or when either has none, the pull that started later wins (`updated_at` is the pull's own
+ * time: a cover taken back at the same block, its `open` or its mints cleared, is the newer word, and an older pull of the same block that ends late is not). An older pull
+ * that ends late never takes out an `open` or a mint that a newer one wrote.
+ */
+const UPSERT_FORWARD = `${UPSERT} WHERE excluded.through_block > account_flow_cover.through_block
+  OR ((excluded.through_block IS NULL OR account_flow_cover.through_block IS NULL OR excluded.through_block = account_flow_cover.through_block) AND excluded.updated_at >= account_flow_cover.updated_at)`
+
+/**
+ * The cover row of one account as a statement, or null when it is not to be written: a malformed cover, or one whose flows writeFlows
+ * would skip (it would vouch for a flow D1 does not hold): the row left behind falls behind the next read and reads as partial.
+ */
+export function coverStatement(db: Db, chainId: number, accountKey: string, r: { cover?: FlowCoverWire; flows?: FlowWire[] }, now: Date, forward = false): DbStatement | null {
+  if (!valid(r.cover) || !(r.flows ?? []).every(storable)) return null
+  const c = r.cover
+  return db.prepare(forward ? UPSERT_FORWARD : UPSERT).bind(chainId, accountKey, c.from, c.through ?? null, JSON.stringify(c.open), JSON.stringify(c.mints), now.toISOString())
+}
+
 /** Replaces the cover row of every account of the snapshot that carries one. Call only after its flows were written. */
-export async function writeCover(db: Db, snapshot: { chainId: number; receipts?: { safe: string; cover?: FlowCoverWire; flows?: FlowWire[] }[] }, now: Date, resolve: Resolve): Promise<number> {
+export async function writeCover(db: Db, snapshot: { chainId: number; receipts?: { safe: string; cover?: FlowCoverWire; flows?: FlowWire[] }[] }, now: Date, resolve: Resolve, together = false): Promise<number> {
   const stmts = []
   for (const r of snapshot.receipts ?? []) {
     // A malformed cover is not written, nor one whose flows writeFlows would have skipped (it would vouch for a flow D1
@@ -30,7 +49,7 @@ export async function writeCover(db: Db, snapshot: { chainId: number; receipts?:
     const account = await resolve(snapshot.chainId, r.safe.toLowerCase())
     if (!account) continue
     const c = r.cover
-    stmts.push(db.prepare(UPSERT).bind(snapshot.chainId, account.accountKey, c.from, c.through ?? null, JSON.stringify(c.open), JSON.stringify(c.mints), now.toISOString()))
+    stmts.push(db.prepare(together ? UPSERT_FORWARD : UPSERT).bind(snapshot.chainId, account.accountKey, c.from, c.through ?? null, JSON.stringify(c.open), JSON.stringify(c.mints), now.toISOString()))
   }
   if (stmts.length) await db.batch(stmts)
   return stmts.length
@@ -56,7 +75,16 @@ const LP_DRIFT = 100
 /** Raw USDC under one cent: an empty chain (value-series.ts EMPTY). Leading rows under it are not the first valued day. */
 export const EMPTY_USDC = 10_000
 /** Seconds before a chain's latest read within which a flow may still be in a later block (block time vs the operator's clock). */
-const READ_SKEW_S = 60
+/**
+ * How far before a read's `read_at` a movement may be dated and still be missing from the value of an older read that a Worker puts back.
+ * The snapshot reads the chain head at the START of a read and stamps `read_at` at its END (operator snapshot.ts: getBlockNumber ... new
+ * Date()); the loop starts a read one interval (default 5 minutes, MAMORU_SNAPSHOT_MS) after the one before ended, and a read never outlasts its
+ * interval. A value of the read before can therefore lack a movement dated from that read's block to this read's end: at most one interval
+ * (between the starts) plus the time of this read plus the time of that one, under 2 intervals; plus 60 s for the operator's clock against
+ * the block's time (the 60 s that were here) and the block time. 2 x 300 + 60 = 660 s: the figure may wait about 11 minutes after a
+ * deposit or a withdrawal, never show it as a loss or a gain.
+ */
+export const READ_SPAN_S = 2 * 300 + 60
 
 /**
  * The first row with value (close of at least one cent) of a chain's daily rows in day order: rows before it hold
@@ -74,7 +102,7 @@ const MINT_FEE_MAX = 100
  * the positions' principal and accrued fees in that close), its latest read (block, unix seconds) and what it places on
  * the series' last day (after the transfers between the owner's Safes, value-series.ts bridgeMoves; raw USDC).
  */
-export type ChainValue = { chainId: number; firstDay: string; firstBlock: number; firstCloseBlock: number; firstClose: number; firstLp: number; firstFees: number; latestBlock: number | null; latestT: number | null; placedNow: number }
+export type ChainValue = { chainId: number; firstDay: string; firstBlock: number; firstCloseBlock: number; firstClose: number; firstLp: number; firstFees: number; latestBlock: number | null; latestT: number | null; placedNow: number; /** The latest row's total (raw USDC). */ latestTotal?: number }
 export type CoverRow = { chain_id: number; from_block: number; through_block: number | null; open_json: string; mints_json: string }
 export type CoverFlow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
 export type CoverBridge = { direction: 'out' | 'home'; amount_usdc: number; state: string; burn_at: string | null; burn_block: number | null; minted_block: number | null }
@@ -112,12 +140,23 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     if (open.length) return { complete: false, why: `open:${c.chainId}:${open[0]}` }
     if (row.from_block > c.firstBlock) return { complete: false, why: `cover-late:${c.chainId}` }
     if (row.through_block === null || c.latestBlock === null || row.through_block < c.latestBlock) return { complete: false, why: `cover-behind:${c.chainId}` }
+    // A cover at the block read, or past it, vouches for no movement dated inside the span before that read (READ_SPAN_S): a value put back
+    // from an older read may lack it while the flows hold it (a loss), or hold what the flows lack (a gain). One whose time is inside the
+    // span counts as after, whatever the cover says.
+    const after = (t: number) => c.latestT === null || t >= c.latestT - READ_SPAN_S
+    // A chain that is empty by its latest row and by what it places, and no longer read after its withdrawal, would stay inside the span for good
+    // (and keep the owner's other chains with it): a withdrawal dated at or before its last read is in that empty read. One later than it needs a
+    // deposit or a mint before it, and those are not excused.
+    // The block of a read is from its START, `latestT` from its end: a mint and the withdrawal of it inside one read would be excused with the burn already out
+    // of the other chain, a false gain. So no excuse while a transfer towards this chain is not minted at or before the block read, or when the transfers are unknown.
+    const towards = bridges === null || bridges.some((b) => legs(b).dst === c.chainId && b.state !== 'failed' && (b.minted_block === null || b.minted_block > c.latestBlock!))
+    const empty = c.latestTotal !== undefined && c.latestTotal < EMPTY_USDC && c.placedNow < EMPTY_USDC && !towards
+    const counts = (f: CoverFlow) => !(empty && f.kind === 'out' && c.latestT !== null && f.t_s <= c.latestT)
+    if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s) && counts(f))) return { complete: false, why: `flows-after-read:${c.chainId}` }
     if (row.through_block > c.latestBlock) {
       if (c.placedNow >= EMPTY_USDC) return { complete: false, why: `cover-unread:${c.chainId}` }
-      // A flow is dated by its block's time, the read by the operator's clock: one within READ_SKEW_S of the read may be
-      // in a later block, so it counts as after. A mint carries its block, compared exactly.
-      const after = (t: number) => c.latestT === null || t >= c.latestT - READ_SKEW_S
-      if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s)) || mints.some((m) => m.block > c.latestBlock! || after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
+      // A mint carries its block, compared exactly.
+      if (mints.some((m) => m.block > c.latestBlock!)) return { complete: false, why: `flows-after-read:${c.chainId}` }
     }
     if (mints.length && !bridges) return { complete: false, why: `bridges-unknown:${c.chainId}` }
     const used = new Set<CoverBridge>()

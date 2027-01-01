@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { getAddress } from 'viem'
 import type { MigrateV4Input } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { baseRegistry, ethereumRegistry, monadRegistry, registryFor } from '@mamoru/registry'
@@ -6,11 +7,13 @@ import { pinTestA1 } from '../../../../packages/account/one-auth/pin-fixture.ts'
 import type { RemoteSpec } from '@mamoru/domain'
 import { liveWmonUsdcMonadV6 } from '@mamoru/policy'
 import { remoteInput, remoteSafe } from '@mamoru/account/remote'
+import { guardianFollow, RECOVERY_MODULE, type GuardianFollow, type GuardiansHeld } from '@mamoru/account/guardian'
 import { withPinnedV3 } from '../../../../packages/account/remote/fixture.ts'
 import { accountContext } from '../../src/api/accounts/operator.ts'
 import { upsertRemoteSleeve } from '../../src/api/remote.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { harness, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+import { modulesAnswer, type OnModules } from './recovery-modules.ts'
 
 // otto/mamoru#311 (#295, #333): the Worker rebuilds every one-authorization Safe tx with buildMigrateV4 before the
 // owner is asked to sign it, and forwards the Ethereum sibling's routes.
@@ -33,7 +36,13 @@ const SPEC: RemoteSpec = { chainId: 143, policyId: liveWmonUsdcMonadV6.policyId,
 // #356 review P1-2: the remote session key the Monad operator gives for the account (`POST remote-key` there).
 const MONAD_PIN = '0x000000000000000000000000000000000000f00d'
 
-async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean; pin?: string | null; scope?: 'mine' | 'other' } = {}) {
+/**
+ * `holds`: what the recovery modules hold for the home, as the Worker's own nodes say it; `there`: the same of the Safe on Ethereum. By
+ * default nothing, and no Safe there. Null: those nodes do not answer. `second`: what the second one says, where it is another thing.
+ */
+type Reads = { holds?: OnModules | 'none' | null; there?: OnModules | 'none' | null; second?: { holds?: OnModules | 'none'; there?: OnModules | 'none' }; /** The file the account was created with. */ created?: string }
+
+async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean; pin?: string | null; scope?: 'mine' | 'other' } & Reads = {}) {
   let base!: AccountRow
   const seen: string[] = []
   const operatorFetch = async (url: string, init: RequestInit) => {
@@ -49,10 +58,22 @@ async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boole
     }
     return json({ state: 'none' })
   }
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET }, operatorFetch, remoteRegistry: () => withPinnedV3() })
+  const says = { holds: {}, there: 'none' as const, ...opts }
+  const chainFetch = async (url: string, init: RequestInit) => {
+    const [node, network] = new URL(url).hostname.split('.') as [string, 'home' | 'ethereum']
+    const which = network === 'home' ? 'holds' : 'there'
+    const on = (node === 'two' ? opts.second?.[which] : undefined) ?? says[which]
+    seen.push(`read ${network}`)
+    if (on === null) return new Response('down', { status: 503 })
+    const { id, params } = JSON.parse(String(init.body)) as { id: number; params: [{ data: `0x${string}` }] }
+    return Response.json({ jsonrpc: '2.0', id, result: modulesAnswer(params[0].data, on, network === 'home' ? 8453 : 1) })
+  }
+  const urls = (network: string) => ['one', 'two'].map((node) => `https://${node}.${network}.test/rpc`).join(',')
+  const h = harness(undefined, { chainFetch, env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET, BASE_RPC_URLS: urls('home'), ETHEREUM_RPC_URLS: urls('ethereum'), ETH_RPC_URL: 'https://two.ethereum.test/rpc' }, operatorFetch, remoteRegistry: () => withPinnedV3() })
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
   const { accountKey } = (await res.json()) as { accountKey: string }
+  if (opts.created) h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(opts.created, accountKey)
   base = h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(accountKey) as AccountRow
   if (opts.scope)
     h.db.raw
@@ -236,6 +257,90 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
       return { ...o, input: { ...o.input, addOwners: [B1] } }
     })
     expect((await onBase.call('/migrate-v4/prepare', { method: 'POST', body: '{}' })).status).toBe(502)
+  })
+
+  describe('#613: a sibling is set up with exactly the guardians the Worker itself reads on the home', () => {
+    const [FILE, OTHER, LEFT] = ['0f11', '0bad', '01ef'].map((x) => getAddress(`0x5a7e${x.padStart(36, '0')}`)) as [`0x${string}`, `0x${string}`, `0x${string}`]
+    const KEY = RECOVERY_MODULE.toLowerCase()
+    const holds = (...guardians: `0x${string}`[]): OnModules => ({ [KEY]: { guardians } })
+    const held = (...guardians: `0x${string}`[]): GuardiansHeld => ({ module: RECOVERY_MODULE, moduleEnabled: true, recoveryModulesOn: [RECOVERY_MODULE], guardians, guardianThreshold: guardians.length ? 1n : 0n, requests: [] })
+    /** The change an honest operator works out for a home that holds `named`, with no Safe on Ethereum yet. */
+    const change = (named: `0x${string}`[], created: `0x${string}` | null = null) => guardianFollow('not-made', held(...named), created, registryFor(1))
+    const adding = (guardians: GuardianFollow | null, over: (b: AccountRow) => MigrateV4Input = sibling) => (b: AccountRow) => {
+      const o = offer({ ...over(b), ...(guardians ? { guardians } : {}) })
+      return { ...o, built: { input: o.input, safeTxHash: o.safeTxHash } }
+    }
+    const asked = async (prepare: (b: AccountRow) => unknown, opts: Reads, path = '/ethereum-sibling/prepare') => {
+      const res = await (await world(prepare, opts)).call(path, { method: 'POST', body: '{}' })
+      return [res.status, ((await res.json()) as { code?: string }).code]
+    }
+    const [OK, NO, UNREAD] = [[200, undefined], [502, 'BUILD_MISMATCH'], [503, 'SIBLING_UNAVAILABLE']]
+
+    test('the same ones pass, in whichever order the home lists them', async () => {
+      expect(await asked(adding(change([FILE])), { holds: holds(FILE) })).toEqual(OK)
+      for (const on of [holds(FILE, OTHER), holds(OTHER, FILE)]) expect(await asked(adding(change([OTHER, FILE])), { holds: on })).toEqual(OK)
+      // The Safe that is there already has them: nothing to change.
+      expect(await asked(adding(null), { holds: holds(FILE), there: holds(FILE) })).toEqual(OK)
+    })
+
+    test('any other is refused, and nothing is left to sign: one the home does not have, fewer than it has', async () => {
+      for (const [named, on] of [[[OTHER], [FILE]], [[FILE, OTHER], [FILE]], [[FILE], []], [[FILE], [FILE, OTHER]]] as const) expect([named, on, await asked(adding(change([...named])), { holds: holds(...on) })]).toEqual([named, on, NO])
+      expect(await asked(adding({ ...change([FILE])!, enable: false }), { holds: holds(FILE) })).toEqual(NO)
+    })
+
+    test('an operator that says nothing of them is refused as well, unless there is nothing to say', async () => {
+      expect(await asked(adding(null), { holds: holds(FILE) })).toEqual(NO)
+      // The file the account was created with is not on the home any more, and would come back on Ethereum.
+      expect(await asked(adding(null), { created: LEFT, holds: holds() })).toEqual(NO)
+      expect(await asked(adding(null), { created: LEFT, holds: holds(FILE) })).toEqual(NO)
+      expect(await asked(adding(change([FILE], LEFT)), { created: LEFT, holds: holds(FILE) })).toEqual(OK)
+      expect(await asked(adding(change([], LEFT)), { created: LEFT, holds: holds() })).toEqual(OK)
+      // Nothing to say: the home has none, or is as its creation left it, deployed or not.
+      expect(await asked(adding(null), {})).toEqual(OK)
+      for (const on of [holds(LEFT), 'none' as const]) expect(await asked(adding(null), { created: LEFT, holds: on })).toEqual(OK)
+    })
+
+    test('the file of the creation does not go back on a Safe that is there without it, whoever says the home has it', async () => {
+      const back: GuardianFollow = { module: RECOVERY_MODULE, enable: false, drop: [], add: [LEFT] }
+      for (const on of [holds(LEFT), 'none' as const]) for (const named of [back, { ...back, enable: true }, null]) expect([on, named, await asked(adding(named), { created: LEFT, holds: on, there: holds() })]).toEqual([on, named, NO])
+      // Another one does.
+      expect(await asked(adding({ ...back, add: [FILE] }), { created: LEFT, holds: holds(FILE), there: holds() })).toEqual(OK)
+    })
+
+    test('one that signs a later nonce is there: providers that find no Safe have not read it, and it does not start as it was created', async () => {
+      const later = (b: AccountRow) => ({ ...sibling(b), safeNonce: '1' })
+      const there = guardianFollow(held(), held(FILE), null, registryFor(1))
+      expect(await asked(adding(there, later), { holds: holds(FILE), there: holds() })).toEqual(OK)
+      for (const named of [change([FILE]), there, null]) expect([named, await asked(adding(named, later), { holds: holds(FILE), there: 'none' })]).toEqual([named, UNREAD])
+      // The home says for itself whether it is made.
+      expect(await asked(adding(null, later), { created: LEFT, holds: 'none', there: holds(LEFT) })).toEqual(OK)
+    })
+
+    test('a Safe that cannot be read, or of which two nodes say different things: nothing is passed on, with or without a change in it', async () => {
+      for (const named of [change([FILE]), null])
+        for (const reads of [{ holds: null }, { holds: holds(FILE), there: null }, { holds: holds(FILE), second: { holds: holds() } }, { holds: holds(FILE), second: { there: holds(OTHER) } }] as Reads[]) expect([named, reads, await asked(adding(named), reads)]).toEqual([named, reads, UNREAD])
+    })
+
+    test('a home, or a Safe there, that is not as Mamoru leaves it, is no measure: refused', async () => {
+      for (const reads of [{ holds: { [KEY]: { guardians: [FILE], waits: true } } }, { holds: { [KEY]: { guardians: [FILE], on: false } } }, { holds: holds(FILE), there: holds(OTHER) }] as Reads[])
+        for (const named of [change([FILE]), null]) expect([reads, await asked(adding(named), reads)]).toEqual([reads, NO])
+    })
+
+    test('no other step takes any, even the ones the home has, and none of them asks for it', async () => {
+      const onBase = (guardians: GuardianFollow | null) => (b: AccountRow) => {
+        const o = offer(home(b))
+        return guardians ? { ...o, input: { ...o.input, guardians } } : o
+      }
+      const said: string[] = []
+      // Only the refusals of this step: what another file's tests left running can write a line of its own here.
+      const log = spyOn(console, 'error').mockImplementation((line: unknown) => void (String(line).startsWith('one-authorization prepare refused') && said.push(String(line).split(': ')[1]!)))
+      expect(await asked(onBase(change([FILE])), { holds: holds(FILE) }, '/migrate-v4/prepare')).toEqual(NO)
+      log.mockRestore()
+      // Before anything is built with them.
+      expect(said).toEqual(['guardians'])
+      const plain = await world(onBase(null), { holds: null, there: null })
+      expect([(await plain.call('/migrate-v4/prepare', { method: 'POST', body: '{}' })).status, plain.seen.filter((x) => x.startsWith('read'))]).toEqual([200, []])
+    })
   })
 
   test('review r1 of #239: migrate-v4/prepare without the builder input is refused', async () => {

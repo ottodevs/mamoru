@@ -1,8 +1,10 @@
 export * from './types.ts'
+export * from './strategy.ts'
 export { bridgeOutGrant, CCTP_DOMAIN_MONAD, CCTP_FINALITY_STANDARD, grantKey, grantKeyFor, manageAnyGrants, pairGrants, vaultSupplyGrant, type BridgeOutSpec, type PairSpec, type VaultSupplySpec } from './grants.ts'
 export { conservadorLabV6, conservadorLiveV6, preferenceTotal, V6_POOLS } from './policies-v6.ts'
 export { conservadorLabV7, conservadorLiveV7, V7_VAULTS, v7EnginePolicy } from './policies-v7.ts'
 export { conservadorLabV8, conservadorLiveV8, V8_MIGRATES_FROM, V8_POOLS } from './policies-v8.ts'
+export { conservadorLabV9, conservadorLiveV9, V9_CHOSEN_FROM, V9_POOLS } from './policies-v9.ts'
 export { conservadorV1, conservadorLabV1, conservadorLabGuardsV1, conservadorLabGeometryV1, FALL_FREEZE_DEFAULTS, conservadorLiveV1, conservadorLiveV2, labWethUsdcV1, POLICIES, hasManageAny, withTestOverrides } from './policies.ts'
 export {
   assertPolicyChain,
@@ -42,7 +44,7 @@ export {
   type ChainExit,
   type RerangeSetting,
 } from './engine-settings.ts'
-export { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, SESSION_FLAG_FIELDS, type OpsFlagName } from './ops-flags.ts'
+export { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, SESSION_FLAG_FIELDS, type OpsFlagName } from './ops-flags.ts'
 export {
   decodeGasCapsV2,
   decodeInitV4,

@@ -1,10 +1,11 @@
 import type { Hex0x, OpView, OwnerSignature, OwnerTxToSign, TransferPlan, TransferRequest } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { PasskeyError } from './passkey.ts'
-import { isPasskeyCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
 
 const USDC_DECIMALS = 6
 
@@ -27,13 +28,13 @@ export function isAddress(s: string): s is Hex0x {
 }
 
 export function errorText(e: unknown): string {
-  if (isPasskeyCancel(e)) return flowCopy.cancelled
+  if (isPromptCancel(e)) return flowCopy.cancelled
   if (e instanceof ApiRequestError || e instanceof PasskeyError) return e.message
   return e instanceof Error && e.message ? e.message : flowCopy.apiFailed
 }
 
 export type OwnerKind = 'activate' | 'transfer' | 'stop' | 'renew'
-type Prepared = { tx: OwnerTxToSign; reduce?: TransferPlan['reduce']; receive?: TransferPlan['receive']; divergence?: TransferPlan['divergence'] }
+type Prepared = { tx: OwnerTxToSign; reduce?: TransferPlan['reduce']; receive?: TransferPlan['receive']; divergence?: TransferPlan['divergence']; held?: TransferPlan['held'] }
 
 const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
   activate: (api) => api.activate,
@@ -42,7 +43,7 @@ const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
   renew: (api) => api.renew,
 }
 
-const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence })
+const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence, held: plan.held })
 
 /**
  * otto/mamoru#155 (security review on 1c54819): the only thing ever allowed out of `accept` and into the submit
@@ -57,6 +58,13 @@ export function withAcceptance(sig: OwnerSignature, accept?: Pick<OwnerSignature
   const acceptDivergence = (accept as { acceptDivergence?: OwnerSignature['acceptDivergence'] } | null | undefined)?.acceptDivergence
   return acceptDivergence ? { ...sig, acceptDivergence } : sig
 }
+
+/**
+ * A withdrawal refused because what the owner reviewed is no longer what it would do: the price moved past the accepted
+ * quote, or (otto/mamoru#618, spec 020 HB-14) the engine bought or sold held bitcoin meanwhile. Nothing was sent: the review
+ * shows the new numbers.
+ */
+export const planIsStale = (e: unknown): boolean => e instanceof ApiRequestError && (e.code === 'PRICE_DIVERGENCE_STALE' || e.code === 'HOLD_STALE')
 
 /**
  * otto/mamoru#155: what `approve()`'s catch does on a 409 PRICE_DIVERGENCE_STALE (the owner's accepted quote
@@ -102,23 +110,31 @@ export class RequestGate {
  * One owner action: the API prepares a Safe transaction, the passkey signs its safeTxHash, the API submits it.
  * Preparing and signing are two taps, so the passkey prompt always runs inside a user gesture.
  */
-export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) {
+export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string } = {}) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<Prepared | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  // otto/mamoru#587: the step stopped on a passkey prompt that is told in the dialog, not in `error`.
+  const [stopped, setStopped] = useState(false)
   const [result, setResult] = useState<OpView | null>(null)
   // otto/mamoru#155: kept so a PRICE_DIVERGENCE_STALE on submit can re-prepare with the same inputs and show
   // the fresh warning, instead of just failing. Irrelevant, and never read, for any kind but 'transfer'.
   const lastTransferBody = useRef<TransferRequest | undefined>(undefined)
   const gate = useRef(new RequestGate())
+  // otto/mamoru#587: the passkey dialog this flow opened goes with the flow: unmounted, or its plan moved on.
+  const { report, forget } = usePasskeyReporter()
+  const latest = useRef({ accountKey, prepared })
+  latest.current = { accountKey, prepared }
+  useEffect(() => forget, [accountKey, prepared, forget])
 
   const prepare = useCallback(
     async (body?: TransferRequest) => {
       if (!accountKey) return null
       const id = gate.current.begin()
       setError(null)
+      setStopped(false)
       setBusy('preparing')
       // otto/mamoru#155: clear whatever was prepared (and so whatever was ticked) before requesting a fresh
       // plan. Normally already null here (the form isn't shown while a Review is up), but this makes it true
@@ -156,9 +172,24 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
         return null
       }
       setError(null)
+      setStopped(false)
       setBusy('signing')
       try {
-        const sig = await signOwnerTx(prepared.tx, storedCredential(accountKey))
+        // otto/mamoru#587: only the prompt may open the passkey dialog. The submit below has its own error: a request that
+        // fails after the signature is not "you closed the prompt", and Try again must never sign and send twice.
+        let sig: OwnerSignature
+        try {
+          sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
+        } catch (e) {
+          const problem = promptProblemOf(e)
+          if (!problem) throw e
+          setStopped(true)
+          report(
+            { problem, step: 'sign', retry: () => void approveRef.current?.(accept), ...(opts.lead ? { lead: opts.lead } : {}) },
+            () => latest.current.accountKey === accountKey && latest.current.prepared === prepared,
+          )
+          return null
+        }
         const op = await SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept))
         setPrepared(null)
         setResult(op)
@@ -171,8 +202,13 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
         // otto/mamoru#155: the accepted quote went stale between prepare and this submit. Never refused and
         // never executed at a worse price than what was shown; never left submittable on the old numbers
         // either. See recoverFromStaleDivergence for exactly what "cleared first" means here.
-        if (kind === 'transfer' && e instanceof ApiRequestError && e.code === 'PRICE_DIVERGENCE_STALE' && lastTransferBody.current) {
+        if (kind === 'transfer' && planIsStale(e) && lastTransferBody.current) {
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
+          return null
+        }
+        // otto/mamoru#618 (H-06): a Stop prepared before the engine bought or sold held bitcoin. It is prepared again, for the owner to read and sign.
+        if (kind === 'stop' && planIsStale(e)) {
+          await prepare()
           return null
         }
         setError(errorText(e))
@@ -181,16 +217,51 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
         setBusy(null)
       }
     },
-    [accountKey, api, kind, prepared, qc],
+    [accountKey, api, kind, prepare, prepared, qc, report, opts.lead],
   )
+
+  const approveRef = useRef<typeof approve | null>(null)
+  approveRef.current = approve
 
   const reset = useCallback(() => {
     gate.current.cancel()
     setPrepared(null)
     setError(null)
+    setStopped(false)
     setResult(null)
     setBusy(null)
   }, [])
 
-  return { prepared, busy, error, result, prepare, approve, reset }
+  return { prepared, busy, error, stopped: stopped || error !== null, result, prepare, approve, reset }
+}
+
+/** The operator holds no such approval any more (it ran out, or the operator started again): nothing was sent, and the same file takes a new one. */
+export const approvalGone = (e: unknown): boolean => ['PREPARE_EXPIRED', 'PREPARE_NOT_FOUND'].includes(codeOf(e))
+const codeOf = (e: unknown): string => String((e as { code?: unknown } | null)?.code)
+
+/**
+ * otto/mamoru#615: what the operator refuses on what a node just told it, before it uses the approval. The node may be behind, so
+ * the very same approval can pass a moment later.
+ */
+const MAY_BE_BEHIND = ['GUARDIAN_STALE', 'RECOVERY_PENDING', 'NO_RECOVERY_PENDING', 'GUARDIAN_READ_UNAVAILABLE']
+/** The operator says that this approval is used up (it has no field for it yet): it is not sent again. */
+const usedUp = (e: unknown): boolean => /\bused up\b/i.test(e instanceof Error ? e.message : '')
+/** The operator says itself that nothing changed and that nothing of it can land later, also with a status that would leave it open. */
+export const toldUnchanged = (e: unknown): boolean => [...MAY_BE_BEHIND, 'GUARDIAN_SEND_FAILED'].includes(codeOf(e))
+
+/**
+ * Sends an approval of the recovery (set-up, removal, cancel), and once more after `waitMs` when the refusal may be a node behind:
+ * no second passkey prompt for it. The operator uses an approval once, so the second send never makes a second transaction. When it
+ * had been used up after all, what the first answer said stands.
+ */
+export async function sendApproval<T>(send: () => Promise<T>, waitMs = 3_000): Promise<T> {
+  try {
+    return await send()
+  } catch (first) {
+    if (!MAY_BE_BEHIND.includes(codeOf(first)) || usedUp(first)) throw first
+    await new Promise((r) => setTimeout(r, waitMs))
+    return send().catch((e: unknown) => {
+      throw approvalGone(e) ? first : e
+    })
+  }
 }

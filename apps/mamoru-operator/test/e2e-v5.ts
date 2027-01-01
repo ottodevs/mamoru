@@ -279,8 +279,11 @@ try {
   check((await engineOps()).filter((o) => o.state === 'confirmed').length === confirmedBefore, 'paused: no engine op confirmed')
   {
     let shown = false
-    // Read with the chain usage, at most CHAIN_USAGE_TTL_MS (10 min) old; the signed renewal summary reads it live.
-    for (const until2 = Date.now() + 700_000; !shown && Date.now() < until2; ) {
+    // Read with the chain usage, at most CHAIN_USAGE_TTL_MS (an hour) old; the signed renewal summary reads it live. The
+    // last read is made old here, so the next poll of the row reads the chain again.
+    const usage = (op.operator as unknown as { chainUsage: Map<string, { at: number }> }).chainUsage.get(ctx.accountKey)
+    if (usage) usage.at = 0
+    for (const until2 = Date.now() + 600_000; !shown && Date.now() < until2; ) {
       shown = (await funding()).approval?.paused === true
       if (!shown) await Bun.sleep(5_000)
     }

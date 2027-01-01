@@ -50,8 +50,10 @@ export function chainLegOf(o: {
   reserveTarget?: string
   /** The engine's last reason for leaving USDC idle on this chain. */
   why?: MoneyWhy
+  /** otto/mamoru#618: the token the account's policy holds outside every position. */
+  heldToken?: string
 }): MoneyChain {
-  const idle = idleTokens(o.r, o.registry).map((t) => (t.token === 'USDC' && o.why ? { ...t, why: o.why } : t))
+  const idle = idleTokens(o.r, o.registry, o.heldToken).map((t) => (t.token === 'USDC' && o.why ? { ...t, why: o.why } : t))
   const positions = [...o.held.map((p) => positionView(p, o.r, o.registry)), ...(o.extraPositions ?? [])].map((p) => ({ ...p, chainId: o.chainId }))
   const total = idle.reduce((s, t) => s + BigInt(t.valueUsdc), 0n) + positions.reduce((s, p) => s + BigInt(p.valueUsdc ?? '0'), 0n)
   return {

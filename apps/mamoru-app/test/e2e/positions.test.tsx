@@ -65,6 +65,6 @@ describe('positions of every pool', () => {
     expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true, usdc: '0', idle: [], engine: { placing: false, nextReviewAt: '2026-10-27T10:00:00.000Z' } })).toContain('is out of range. Mamoru will put it back to work soon.')
     // The price came back since the last review: the row is in range, so the status line no longer names the hold.
     const back = held('DECIDE_RANGE_BELOW_COST')
-    expect(engineLine({ ...back, active: true, usdc: '0', idle: [], positions: back.positions.map((p) => ({ ...p, inRange: true })) })).toContain('All your money is working')
+    expect(engineLine({ ...back, active: true, usdc: '0', idle: [], positions: back.positions.map((p) => ({ ...p, inRange: true })) })).toContain('Your money is working')
   })
 })

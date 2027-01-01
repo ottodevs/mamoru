@@ -1,11 +1,12 @@
 import { Link, Outlet } from '@tanstack/react-router'
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys, useSession } from '../api/queries.ts'
+import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
+import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
 import { Toast } from '../components/toast.tsx'
 import { Brand } from '../components/ui.tsx'
 
@@ -19,13 +20,16 @@ export function RootLayout() {
         <p className="m-0 bg-ink px-4 py-1 text-center font-mono text-[0.68rem] tracking-[0.05em] text-rice">Fixture data. Not from Mamoru's API.</p>
       ) : null}
       {import.meta.env.VITE_BETA === '1' ? (
-        <p className="m-0 bg-alert px-4 py-1 text-center font-mono text-[0.68rem] tracking-[0.05em] text-rice">
-          BETA · real funds · separate sign-in from app.mamoru.lol
+        <p className="beta-mark" data-testid="beta-mark">
+          <span aria-hidden="true">Beta</span>
+          <span className="sr-only">Beta. Real funds, and its own sign-in, apart from app.mamoru.lol.</span>
         </p>
       ) : null}
       <OpsViewBanner />
       <Toast />
       <LockGate />
+      {/* Last: a sibling before the page would shift its ids (useId follows the tree path). */}
+      <PasskeyProblemHost />
     </div>
   )
 }
@@ -70,11 +74,14 @@ function LockGate() {
  */
 export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
   if (change === 'locked') {
-    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+    // Every read in flight is cancelled first, then the account's reads go: a rejection or a slow step later leaves nothing behind.
+    await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
+    dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     return
   }
-  await qc.cancelQueries()
-  qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+  // The reads that are dropped are cancelled; the session and config reads, which are kept, finish (the first config read must not be left cancelled).
+  await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
+  dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
   // Reset, not remove: the mounted session reader goes back to "not read yet" (nothing paints) and reads again.
   await qc.resetQueries({ queryKey: queryKeys.session })
 }

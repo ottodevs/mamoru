@@ -42,7 +42,7 @@ import { minOut, PROVIDE_TOLERANCE_TICKS, providedAt, quoteProvide } from '@mamo
 import { diverges, swapMinimum, twapFloor as deviationFloor, twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { DEFAULT_BAND_FACTOR_BPS, decreaseMinsInRange, exitRange as v4ExitRange, oracleFromObserve, priceRange, swapBoundsInRange, type OracleRead, type PriceAnchor, type PriceRange } from '@mamoru/uniswap-v3/policy-bounds'
 import { applyPrincipal, harvestRow, ledgerTotal, positionEvents, type Pair, type SavingsLogRow } from '@mamoru/projector'
-import { MemoryJournal, type DecisionRecord, type OpRecord } from './journal.ts'
+import { MemoryJournal, SIGN_WITHIN_MS, type DecisionRecord, type OpRecord } from './journal.ts'
 
 /** Spec 007 (#151) T4: the two MamoruActionPolicy views precheck's mirror needs that are not already read for T3's
  * bounds (`swapBounds`/`decreaseMins`, which the engine never calls directly — see `@mamoru/uniswap-v3/policy-bounds`'s
@@ -493,8 +493,11 @@ export type EngineConfig = {
   historyLean?: () => boolean
   /** otto/mamoru#461: blocks the positions of `historyLean` were minted in, by tokenId (the operator's record of this engine's mints). */
   mintedAt?: Readonly<Record<string, string>>
-  /** Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage limits count them. */
-  priorIncluded?: { permissionId: Hex; calls: Execution[] }[]
+  /**
+   * Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage
+   * limits count them. `userOpHash`: the op each is of, so one that is carried as well is not counted again (otto/mamoru#624).
+   */
+  priorIncluded?: { permissionId: Hex; calls: Execution[]; userOpHash?: Hex }[]
   /**
    * otto/mamoru#140 (Sol review round 2 of #64): ops a previous engine of this account signed whose bytes may still be
    * included (see `carried()`): watched from the start like `released`, so a restart or a renewal never drops them.
@@ -570,6 +573,12 @@ export type EngineConfig = {
    * to what is held again (`Observation.savings`). Undefined: no savings, set as absent. Absent: none (Monad).
    */
   savings?: (balances: Observation['balances'], vaults: Observation['vaults'], block: bigint) => Observation['savings'] | undefined
+  /**
+   * otto/mamoru#618 (spec 020): what the operator's book says is left to buy of the token the policy holds, for this very
+   * observation (its savings books included). Asked last, only for a policy with `hold`; a throw means nothing is bought in
+   * this review and its USDC waits. Absent: nothing is bought.
+   */
+  hold?: (obs: Observation) => Promise<Observation['hold'] | undefined>
 
   /**
    * otto/mamoru#215: the account's value on other chains for the policy's `remoteBuckets` (its sleeve there valued at the
@@ -965,7 +974,10 @@ export class Engine {
     this.depositsAfter = cfg.depositsAfter
     this.historyFromBlock = cfg.historyFromBlock ?? cfg.depositsAfter
     for (const s of cfg.sessions) this.addSession(s)
-    for (const u of cfg.priorIncluded ?? []) this.ledger.recordIncluded(u.permissionId, u.calls)
+    for (const u of cfg.priorIncluded ?? []) {
+      this.ledger.recordIncluded(u.permissionId, u.calls)
+      if (u.userOpHash) this.used.add(u.userOpHash.toLowerCase())
+    }
     for (const op of cfg.carried ?? []) if (op.userOpHash && op.nonce !== undefined && op.prepareBlock !== undefined) this.released.push(op)
     for (const [name, series] of cfg.guardHistory?.series ?? []) this.guardSeries.set(name, series)
     this.outOfRangeSeed = cfg.outOfRangeSeed
@@ -1230,6 +1242,15 @@ export class Engine {
     // otto/mamoru#413: the savings books, read after the balances and vaults they are kept within.
     const books = this.cfg.savings?.(obs.balances, obs.vaults, obs.block.number)
     if (books) obs = { ...obs, savings: books }
+    if (this.cfg.policy.hold && this.cfg.hold) {
+      try {
+        const hold = await this.cfg.hold(obs)
+        if (hold) obs = { ...obs, hold }
+      } catch (e) {
+        console.error(`[engine] ${this.cfg.account}: what is left to buy not read, nothing is bought this review: ${thrownSummary(e)}`)
+        obs = { ...obs, hold: { left: { window: 0n, total: 0n }, due: null } }
+      }
+    }
     if (this.outOfRangeSeed) {
       const seed = this.outOfRangeSeed
       this.outOfRangeSeed = undefined
@@ -1275,7 +1296,7 @@ export class Engine {
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
     const op = this.journal.propose(record, decision.proposal.grant)
     const p = decision.proposal
-    this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset)
+    this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset) || (p.kind === 'vault_redeem' && p.hold === true)
     this.capSpending = !this.capFreeing
     if (p.kind === 'enter_mint' || p.kind === 'increase_liquidity' || p.kind === 'rerange') this.cfg.onEntering?.(p.pool)
     // An op settled RECON_UNINCLUDABLE is backed off where it is settled (`settlePending`).
@@ -1321,7 +1342,7 @@ export class Engine {
 
   /**
    * otto/mamoru#212: savings the engine's own operation freed (a re-range, a reduce, a sale of idle volatile, a
-   * converting harvest), which it may put back whatever the cap says: completing a re-range is not new money. Credited
+   * converting harvest, a redeem for a buy of the held token, otto/mamoru#618), which it may put back whatever the cap says: completing a re-range is not new money. Credited
    * only with the idle savings that operation actually added, never more than what left the positions: a price drop,
    * a deposit or an owner operation credits nothing. Placing uses it up; idle savings that fall without an entry (the
    * owner took money out) clear it, and so does any owner operation (resetCapReinvest). In memory: a restart forgets it.
@@ -1375,6 +1396,7 @@ export class Engine {
   }
 
   private async run(op: OpRecord, obs: Observation, decision: Decision): Promise<void> {
+    const started = Date.now()
     const j = this.journal
     const proposal = decision.proposal!
     const session = this.session(proposal.grant)
@@ -1482,6 +1504,12 @@ export class Engine {
       if (refusal) return void j.move(op.opId, 'discarded', 'BRIDGE_JOURNAL_UNAVAILABLE', {}, refusal)
     }
     const signed = await this.signUserOp(proposal, userOp, hash, session.permissionId)
+    // otto/mamoru#624: asked with nothing awaited up to the move, which stores the row: past PROPOSAL_STALE_MS its reader takes it for dropped.
+    const took = Date.now() - started
+    if (took >= SIGN_WITHIN_MS) {
+      if (proposal.kind === 'bridge_out') this.neverSent(hash)
+      return void j.move(op.opId, 'discarded', 'OP_DECISION_STALE', {}, `${Math.round(took / 1000)} s from its start to its signature: never sent`)
+    }
     j.move(op.opId, 'signed', 'OP_SIGNED', { userOp: signed, userOpHash: hash })
 
     // send: the same bytes to a standard ERC-4337 endpoint.
@@ -1661,13 +1689,15 @@ export class Engine {
       return await signSessionUserOp(userOp, this.cfg.chainId, permissionId, this.cfg.sessionKey, this.registry)
     } catch (e) {
       // Journaled but never signed: nothing can land, so the journal must not keep it in flight.
-      if (proposal.kind === 'bridge_out') {
-        try {
-          this.hooks.bridgeUnsigned?.(hash)
-        } catch {}
-      }
+      if (proposal.kind === 'bridge_out') this.neverSent(hash)
       throw e
     }
+  }
+
+  private neverSent(hash: Hex): void {
+    try {
+      this.hooks.bridgeUnsigned?.(hash)
+    } catch {}
   }
 
   /**
@@ -1925,11 +1955,18 @@ export class Engine {
     }
   }
 
-  /** The op's session use, into the ledger once (`useRecorded`). */
+  /** Ops whose session use this engine's ledger has, by hash: the ones of `priorIncluded` and its own. */
+  private readonly used = new Set<string>()
+
+  /**
+   * The op's session use, into the ledger once: whatever is retried after, whoever counted it first (otto/mamoru#624: the
+   * operator settles a carried op too), and however many records have its hash (one signed again unchanged is the same op).
+   */
   private recordUse(op: OpRecord, calls: Execution[]): void {
-    if (op.useRecorded) return
+    const key = (op.userOpHash ?? op.opId).toLowerCase()
+    if (this.used.has(key)) return
     this.ledger.recordIncluded(op.permissionId!, calls)
-    op.useRecorded = true
+    this.used.add(key)
   }
 
   private async entryPointNonce(blockNumber: bigint): Promise<bigint> {

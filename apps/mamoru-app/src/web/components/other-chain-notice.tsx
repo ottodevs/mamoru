@@ -6,7 +6,7 @@ import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
 import { errorText } from '../lib/owner-flow.ts'
-import { signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
+import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
 import { localTime } from '../lib/time.ts'
 import { signatureCopy } from '../lib/signature.ts'
@@ -150,7 +150,7 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(prepared, storedCredential(accountKey))
+      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
       const view = await api.bridgeOut(accountKey, sig)
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)
@@ -231,7 +231,7 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(prepared, storedCredential(accountKey))
+      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
       const view = await api.ethConvert(accountKey, sig)
       setPrepared(null)
       qc.setQueryData(queryKeys.bridgeOut(accountKey), view)

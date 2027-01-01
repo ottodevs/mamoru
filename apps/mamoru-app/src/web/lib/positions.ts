@@ -54,6 +54,9 @@ export function vaultAddress(vault: string): string | null {
 /** otto/mamoru#472: a `vault:*` name (the Stable bucket's lending vault), never a pool. */
 export const isVault = (pool: string | undefined): pool is string => !!pool && pool.startsWith('vault:')
 
+/** otto/mamoru#617: "Morpho · Gauntlet USDC Prime": the vault's registry label; its name when unknown. */
+export const vaultLabel = (vault: string): string => ENTRIES.find((e) => e.kind === 'vault' && e.name === vault)?.label ?? vault.replace(/^vault:/, '')
+
 /** otto/mamoru#472: "Morpho", "Aave": the vault's protocol, the first part of its registry label; null when unknown. */
 export function vaultProtocol(vault: string | undefined): string | null {
   const label = vault ? ENTRIES.find((e) => e.kind === 'vault' && e.name === vault)?.label : undefined

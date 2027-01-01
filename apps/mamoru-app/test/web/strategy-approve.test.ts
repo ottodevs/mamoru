@@ -1,0 +1,156 @@
+import { describe, expect, test } from 'bun:test'
+import type { StrategyView } from '@mamoru/domain'
+import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
+import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
+import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
+import { approveStrategy, askToSign, outcomeOf, pendingApproval, type Asked } from '../../src/web/lib/strategy-approve.ts'
+import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
+import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
+
+// otto/mamoru#617, spec 019 ST-03: an approval ends in what the Worker answers, whatever the browser signed.
+const PROOF = { credentialId: 'Y3JlZA', authenticatorData: 'YQ', clientDataJSON: 'Yg', signature: 'Yw' }
+const soon = () => new Date(Date.now() + 300_000).toISOString()
+const assertion = (askedAt = Date.now(), expiresAt = soon()): Asked => ({ strategy: 'vault', of: 'vault', askedAt, challenge: { challenge: 'YQ', token: 't0', rpId: 'localhost', expiresAt, credentialIds: ['Y3JlZA'] } })
+const input = { policyId: MIX_POLICY } as never
+const transaction = (): Asked => ({ strategy: 'mix', of: '0x01', askedAt: Date.now(), terms: ['It opens no position in any pool'], pauseEnds: false, tx: { safe: '0x5a7e', chainId: 8453, safeTxHash: '0x01', summary: [], expiresAt: soon(), prepareId: 'p0', strategyMove: input } })
+const seen = (id: number, strategy: 'vault' | 'policy'): StrategyView => {
+  const c = { id, strategy, policyId: strategy === 'policy' ? MIX_POLICY : null, approvedAt: soon() }
+  return { choice: c, keptPools: false, choices: [c] }
+}
+const NONE: StrategyView = { choice: null, keptPools: false, choices: [] }
+
+/** `answer`: what the send does. `after`: what the Worker says when it is read again (null: it could not be read). */
+function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView | null, over: { before?: number; sign?: () => Promise<typeof PROOF>; signal?: AbortSignal } = {}) {
+  const sent: unknown[] = []
+  let reads = 0
+  const send = (kind: string) => (_k: string, body: unknown) => {
+    sent.push([kind, body])
+    return answer()
+  }
+  const api = { strategyChoose: send('choose'), strategyMove: send('move') } as unknown as ApiClient
+  const run = approveStrategy({
+    api, accountKey: 'k', asked, before: over.before ?? 0, signal: over.signal ?? new AbortController().signal, sign: over.sign ?? (async () => PROOF),
+    read: async () => {
+      reads++
+      return after
+    },
+  })
+  return run.then((result) => ({ result, sent, reads }))
+}
+const refuse = (status: number, code?: string) => () => Promise.reject(new ApiRequestError(status, code ? { error: `said ${code}`, code } : null))
+const lost = () => Promise.reject(new TypeError('Failed to fetch'))
+const yes = async () => ({ state: 'submitted' })
+const unsure = (message: string) => ({ ok: false as const, sent: true as const, unsure: true as const, message })
+
+describe('an assertion', () => {
+  test('is sent with the choice and its token, and is done once the Worker has it', async () => {
+    const { result, sent, reads } = await world(assertion(), yes, seen(1, 'vault'))
+    expect(result).toEqual({ ok: true, sent: true })
+    expect(sent).toEqual([['choose', { strategy: 'vault', token: 't0', ...PROOF }]])
+    expect(reads).toBe(1)
+  })
+  test('whose answer was lost is done if it was taken, and unsure if not', async () => {
+    expect((await world(assertion(), lost, seen(4, 'vault'), { before: 3 })).result).toEqual({ ok: true, sent: true })
+    for (const after of [NONE, null, seen(3, 'vault'), seen(4, 'policy')]) expect((await world(assertion(), lost, after, { before: 3 })).result).toEqual(unsure(copy.unsure))
+  })
+  test('refused says why, after the strategy was read again', async () => {
+    const { result, reads } = await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_EXPIRED'), NONE)
+    expect(result).toEqual({ ok: false, sent: true, message: 'said STRATEGY_CHALLENGE_EXPIRED' })
+    expect(reads).toBe(1)
+    // It could not be read: nobody knows yet, so it is not asked for again.
+    expect((await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_EXPIRED'), null)).result).toEqual(unsure(copy.unsure))
+    // Sent twice by the network: the first one was taken.
+    expect((await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_USED'), seen(1, 'vault'))).result.ok).toBe(true)
+  })
+  test('an answer that is not the Worker\'s says nothing of what happened', async () => {
+    for (const answer of [refuse(502), refuse(500, 'INTERNAL'), refuse(409), refuse(503, 'OPERATOR_ERROR')]) expect((await world(assertion(), answer, NONE)).result).toEqual(unsure(copy.unsure))
+    expect((await world(assertion(), refuse(503, 'STRATEGY_SECURITY_NOT_READ'), NONE)).result).toMatchObject({ message: 'said STRATEGY_SECURITY_NOT_READ' })
+  })
+  test('accepted but not there when read again is never called done', async () => {
+    for (const after of [NONE, null]) expect((await world(assertion(), yes, after)).result).toEqual(unsure(copy.unsaved))
+  })
+})
+
+describe('the first 70 / 30', () => {
+  test('sends the transaction it was prepared with, and the passkey that signed', async () => {
+    const { result, sent } = await world(transaction(), yes, seen(1, 'policy'))
+    expect(result).toEqual({ ok: true, sent: true })
+    expect(sent).toEqual([['move', { prepareId: 'p0', ...PROOF, strategyMove: input }]])
+  })
+  test('whose answer was lost may not have left, even if the choice was kept', async () => {
+    expect((await world(transaction(), lost, seen(1, 'policy'))).result).toEqual(unsure(copy.unsure))
+  })
+  test('that did not run is never called done, even if the choice was kept', async () => {
+    const failed = async () => ({ state: 'failed' })
+    expect((await world(transaction(), failed, seen(1, 'policy'))).result).toEqual({ ok: false, sent: true, message: copy.review.failed })
+    expect((await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), seen(1, 'policy'))).result).toEqual({ ok: false, sent: true, message: 'said PAUSE_STATE_CHANGED' })
+  })
+})
+
+describe('nothing is sent', () => {
+  const none = async (asked: Asked, over: Parameters<typeof world>[3]) => {
+    const { result, sent, reads } = await world(asked, yes, NONE, over)
+    expect([sent.length, reads, result.sent]).toEqual([0, 0, false])
+    return result
+  }
+  test('when it is about to expire, before the passkey is asked for', async () => {
+    let prompts = 0
+    const sign = async () => {
+      prompts++
+      return PROOF
+    }
+    expect(await none(assertion(Date.now() - 4 * 60_000), { sign })).toMatchObject({ message: copy.review.expired })
+    expect(prompts).toBe(0)
+  })
+  test('when the prompt is closed: the passkey dialog says it', async () => {
+    const closed = () => inPrompt(() => Promise.reject(new DOMException('closed', 'NotAllowedError')))
+    expect(await none(assertion(), { sign: closed })).toMatchObject({ message: null, prompt: { kind: 'cancelled' } })
+  })
+  test('when the stage closes over the prompt, answered or not', async () => {
+    for (const end of [async () => PROOF, () => Promise.reject(new DOMException('gone', 'AbortError'))]) {
+      const c = new AbortController()
+      const sign = () => {
+        c.abort()
+        return end()
+      }
+      expect(await none(assertion(), { sign, signal: c.signal })).toEqual({ ok: false, sent: false, message: null })
+    }
+  })
+})
+
+describe('the transaction to sign', () => {
+  const asks = (tx: object) => askToSign({ strategyMovePrepare: async () => ({ safeTxHash: '0x01', summary: ['It opens no position in any pool'], expiresAt: soon(), prepareId: 'p', strategyMove: input, ...tx }) } as unknown as ApiClient, 'k', 'mix', true)
+  test('says what it does, and apart from the rest that it ends a pause', async () => {
+    expect(await asks({})).toMatchObject({ strategy: 'mix', of: '0x01', terms: ['It opens no position in any pool'], pauseEnds: false })
+    // Wherever the line is.
+    const paused = await asks({ summary: ['It opens no position in any pool', PAUSE_ENDS_LINE], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } })
+    expect(paused).toMatchObject({ terms: ['It opens no position in any pool'], pauseEnds: true })
+    expect(copy.review.pauseEnds).toBe(PAUSE_ENDS_LINE)
+  })
+  test('is not one when what it built, what it does or what it ends is not said', async () => {
+    for (const tx of [{ strategyMove: undefined }, { summary: [] }, { summary: [' '] }, { summary: [`${PAUSE_ENDS_LINE} `] }, { summary: [` ${PAUSE_ENDS_LINE}`], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE], strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { strategyMove: { policyId: MIX_POLICY, pauseEnds: true } }, { summary: [PAUSE_ENDS_LINE] }]) await expect(asks(tx)).rejects.toThrow(copy.review.failed)
+  })
+})
+
+describe('what became of an approval nobody answered for', () => {
+  const at = Date.now()
+  const p = (strategy: 'vault' | 'mix') => ({ state: 'unsure' as const, strategy, before: 3, move: strategy === 'mix', message: '', at })
+  test('an assertion is done when its choice is there, and never happened when it is not', () => {
+    expect([outcomeOf(p('vault'), seen(4, 'vault'), null, at), outcomeOf(p('vault'), seen(3, 'vault'), 'vault', at), outcomeOf(p('vault'), NONE, null, at)]).toEqual(['done', 'none', 'none'])
+  })
+  test('a transaction is done when the account shows it; its choice alone says nothing until a minute went by', () => {
+    expect(outcomeOf(p('mix'), seen(4, 'policy'), 'mix', at)).toBe('done')
+    for (const v of [seen(4, 'policy'), NONE]) expect([outcomeOf(p('mix'), v, null, at + 59_000), outcomeOf(p('mix'), v, null, at + 60_000)]).toEqual(['unsure', 'none'])
+  })
+})
+
+test('an approval on its way is there for whoever opens the stage again', () => {
+  let told = 0
+  const stop = pendingApproval.subscribe(() => told++)
+  pendingApproval.set('k', { state: 'sending' })
+  expect([pendingApproval.get('k'), pendingApproval.get('other')]).toEqual([{ state: 'sending' }, null])
+  pendingApproval.set('k', null)
+  stop()
+  pendingApproval.set('k', null)
+  expect([pendingApproval.get('k'), told]).toEqual([null, 2])
+})

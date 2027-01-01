@@ -134,7 +134,7 @@ async function readConfigs(client: Reader, account: Address, grants: readonly { 
   return handles
 }
 
-const POLICY_BUDGET_ABI = parseAbi([
+export const POLICY_BUDGET_ABI = parseAbi([
   'struct Config { uint32 twapWindow; uint32 twapShortWindow; uint24 bandTicks; uint64 generation; bool budgetIn1; uint32 budgetWindow; int24 anchorTick; uint24 anchorBand; uint128 perWindow; uint128 total; bytes32 initHash; }',
   'function configOf(address account, address pool) view returns (Config)',
   'function budgetLeft(address account, address pool) view returns (uint256 window, uint256 total)',

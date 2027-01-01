@@ -2,72 +2,85 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import { usd } from '../lib/money.ts'
 import { AMOUNT, maskDigits, useAmountsHidden } from '../lib/mask.ts'
 
-/** Server render has no layout pass: the plain effect there, the layout one in the browser (no flash of the end value). */
-const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
-
 export function reducedMotion(): boolean {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-const easeOut = (t: number) => 1 - Math.pow(1 - t, 4)
+/** Two figures of one shape differ only in digits: those can turn in place. */
+export const sameShape = (a: string, b: string): boolean => a.replace(/\d/g, '0') === b.replace(/\d/g, '0')
+/** The turn is 480 ms and the colour of the digits that changed 1100 ms (styles.css, `.rl`). */
+const TURN_MS = 1200
 
-/**
- * A number that glides to each new value instead of jumping (#226). The first render shows the value itself (server
- * render and tests read it); with `countUp` the browser starts it from 0 before the first paint. Reduced motion: no glide.
- */
-export function useTween(value: number, { ms = 900, countUp = false }: { ms?: number; countUp?: boolean } = {}): number {
-  const [shown, setShown] = useState(value)
-  const from = useRef(countUp ? 0 : value)
-  const frame = useRef(0)
-  useIsoLayoutEffect(() => {
-    const start = from.current
-    if (reducedMotion() || start === value) {
-      from.current = value
-      setShown(value)
-      return
-    }
-    setShown(start)
-    const t0 = performance.now()
-    const step = (now: number) => {
-      const t = Math.min(1, (now - t0) / ms)
-      const v = start + (value - start) * easeOut(t)
-      from.current = v
-      setShown(v)
-      if (t < 1) frame.current = requestAnimationFrame(step)
-    }
-    frame.current = requestAnimationFrame(step)
-    return () => cancelAnimationFrame(frame.current)
-  }, [value, ms])
-  return shown
+/** One digit of a figure that turns: ten of them in a column, moved to the one it is. It starts at the one it was. */
+function Digit({ from, to }: { from: string; to: string }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const [at, setAt] = useState(from)
+  useLayoutEffect(() => {
+    // The place it was is drawn before it leaves, or there is nothing to move from.
+    void ref.current?.offsetHeight
+    setAt(to)
+  }, [to])
+  return <span ref={ref} className="rl-s" style={{ transform: `translateY(${-Number(at) * 10}%)` }} />
 }
 
-/** The previous value of a prop, so a change can say which way it went. */
-function useDirection(value: number): { dir: 'up' | 'down' | null; n: number } {
-  const prev = useRef(value)
-  const [tick, setTick] = useState<{ dir: 'up' | 'down' | null; n: number }>({ dir: null, n: 0 })
+/**
+ * A figure that says what changed (otto/mamoru#634): only the digits that are new turn, green when it grew. One with another
+ * number of digits is written again. It is plain text always, for a screen reader and to copy; the digits that turn are drawn
+ * over it for as long as they do, so nothing beside it moves. Reduced motion: the new text, and no more. `arrives`, read as it
+ * mounts: it comes in the place of a loading shape, with a short fade. `of`: what it is a figure of; with another one it did not
+ * grow, whatever it says.
+ */
+function Roll({ text, value, of = '', arrives = false, className = '' }: { text: string; value: number; of?: string; arrives?: boolean; className?: string }) {
+  const [at, setAt] = useState({ was: text, text, value, of, up: false, n: 0, again: 0 })
+  if (at.text !== text) setAt({ was: at.text, text, value, of, up: of === at.of && value > at.value, n: at.n + 1, again: at.again + (sameShape(at.text, text) ? 0 : 1) })
+  else if (at.of !== of) setAt({ ...at, value, of })
+  const [came] = useState(arrives)
+  const [over, setOver] = useState(0)
   useEffect(() => {
-    const prior = prev.current
-    if (value === prior) return
-    prev.current = value
-    setTick((t) => ({ dir: value > prior ? 'up' : 'down', n: t.n + 1 }))
-  }, [value])
-  return tick
-}
-
-/**
- * A USDC amount in base units, gliding between readings, with a short glow on each change: green when it grew,
- * ink when it fell. The text is always a valid `usd()` string, so a screen reader never hears a half-way figure
- * as anything but a number. Masked (otto/mamoru#486) while the owner has hidden the amounts.
- */
-export function TweenUsd({ raw, prefix = '', countUp = false, className }: { raw: bigint | string; prefix?: string; countUp?: boolean; className?: string }) {
-  const target = Number(raw)
-  const v = useTween(target, { countUp })
-  const { dir, n } = useDirection(target)
+    if (at.n === over) return
+    const t = setTimeout(() => setOver(at.n), TURN_MS)
+    return () => clearTimeout(t)
+  }, [at.n, over])
+  const turns = at.n !== over && sameShape(at.was, at.text) && !reducedMotion()
   return (
-    <span key={n} className={`num-tick${dir ? ` num-${dir}` : ''}${className ? ` ${className}` : ''}`}>
-      <Fig text={prefix + usd(BigInt(Math.round(v)))} />
+    <span key={at.again} className={`fig rl${at.again ? ' is-again' : came ? ' is-in' : ''}${className ? ` ${className}` : ''}`} data-turns={turns || undefined}>
+      <span className="rl-t">{text}</span>
+      {turns ? (
+        <span className={`rl-o${at.up ? ' is-up' : ''}`} aria-hidden="true">
+          {Array.from(at.text, (c, i) =>
+            /\d/.test(c) ? (
+              <span key={i} className={`rl-c rl-d${at.was[i] === c ? '' : ' is-new'}`}>
+                <Digit from={at.was[i]!} to={c} />
+              </span>
+            ) : (
+              <span key={i} className="rl-c" data-c={c} />
+            ),
+          )}
+        </span>
+      ) : null}
     </span>
   )
+}
+
+/** True for what is drawn first where a loading shape was: that fades in, and what was already read is just there. */
+export function useArrival(waiting: boolean): boolean {
+  const was = useRef(waiting)
+  useEffect(() => {
+    was.current = waiting
+  })
+  return was.current && !waiting
+}
+
+/** A USDC amount in base units, whose digits turn when it changes. Masked (otto/mamoru#486) while the owner has hidden the amounts. */
+export function RollUsd({ raw, prefix = '', of, arrives, className }: { raw: bigint | string; prefix?: string; of?: string; arrives?: boolean; className?: string }) {
+  const value = Number(raw)
+  const text = prefix + usd(BigInt(Math.round(value)))
+  return useAmountsHidden() ? <Fig text={text} /> : <Roll text={text} value={prefix === '−' ? -value : value} of={of} arrives={arrives} className={className} />
+}
+
+/** A percentage with one decimal, whose digits turn like those of RollUsd. */
+export function RollPct({ value, arrives }: { value: number; arrives?: boolean }) {
+  return <Roll text={`${value.toFixed(1)}%`} value={value} arrives={arrives} />
 }
 
 /** What a screen reader hears for a masked amount. */
@@ -124,17 +137,6 @@ export function MaskText({ text, amount }: { text: string; amount?: string }) {
   if (!parts.length) return <>{text}</>
   if (last < text.length) parts.push(text.slice(last))
   return <>{parts}</>
-}
-
-/** A percentage with one decimal, gliding like TweenUsd. */
-export function TweenPct({ value, countUp = false }: { value: number; countUp?: boolean }) {
-  const v = useTween(value, { countUp, ms: 1100 })
-  const { dir, n } = useDirection(value)
-  return (
-    <span key={n} className={`num-tick${dir ? ` num-${dir}` : ''}`}>
-      {`${v.toFixed(1)}%`}
-    </span>
-  )
 }
 
 /** One chevron for every fold on Home: a thin stroke in a ring, turning half a turn when it opens. */

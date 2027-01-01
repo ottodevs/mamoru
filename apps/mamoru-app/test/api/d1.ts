@@ -22,6 +22,9 @@ class Statement implements DbStatement {
   run1(): unknown {
     return this.db.query(this.sql).run(...this.values)
   }
+  all1(): unknown[] {
+    return this.db.query(this.sql).all(...this.values)
+  }
 }
 
 /** In-memory D1 stand-in with every migrations/d1/*.sql applied in order. */
@@ -33,6 +36,6 @@ export function memoryD1(): Db & { raw: Database } {
     raw: db,
     prepare: (sql) => new Statement(db, sql),
     // D1's batch is one transaction: a statement that throws leaves none of the others.
-    batch: async (statements) => db.transaction(() => statements.map((st) => (st as Statement).run1()))(),
+    batch: async (statements) => db.transaction(() => statements.map((st) => ({ results: (st as Statement).all1() })))(),
   }
 }

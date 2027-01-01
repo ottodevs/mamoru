@@ -3,7 +3,7 @@ import type { Address, Hex } from '@mamoru/domain'
 import { baseRegistry, address, safeProxyFactoryAbi, smartSessionAbi, type Registry } from '@mamoru/registry'
 import { createProxyCall, safeInitializer, setupDelegate, type SafeSetup, type WebAuthnSigner } from '../safe/index.ts'
 import type { SmartSessionStruct } from '../sessions/index.ts'
-import { recoveryModule } from '../guardian/module.ts'
+import { RECOVERY_MODULE, recoveryModulePin } from '../guardian/module.ts'
 
 /** SmartSession's install mode that enables the sessions in its init data with no owner signature (the Safe's setup is the owner's act). */
 export const SMART_SESSION_UNSAFE_ENABLE: Hex = '0x02'
@@ -45,8 +45,12 @@ export function accountSetup(
   if (owners.length === 0) throw new Error('at least one owner')
   const setup: SafeSetup = { owners, threshold: 1n, validators: [{ module: address('SmartSession', registry), initData: smartSessionInstallData(sessions) }], saltNonce }
   if (webauthn) setup.webauthn = { ...webauthn }
-  // otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule, from the Safe's first block.
-  if (guardian) setup.guardian = { module: recoveryModule(registry), guardian: getAddress(guardian) }
+  // otto/mamoru#512: the recovery file as guardian of the SocialRecoveryModule, from the Safe's first block. The address
+  // commits to this module: it stays the one those accounts were created with, whatever new set-ups use (otto/mamoru#615).
+  if (guardian) {
+    if (!recoveryModulePin(RECOVERY_MODULE, registry)) throw new Error(`SocialRecoveryModule was not read on chain ${registry.chainId}`)
+    setup.guardian = { module: RECOVERY_MODULE, guardian: getAddress(guardian) }
+  }
   setupDelegate(setup, registry)
   return setup
 }
@@ -92,7 +96,7 @@ export type RecoveryKit = {
     attesterThreshold: number
   }
   owners: Address[]
-  /** otto/mamoru#512: the guardian the setup gives the recovery module (Candide SocialRecoveryModule, 7 days). Absent: none. */
+  /** otto/mamoru#512: the guardian the setup gives the recovery module (Candide SocialRecoveryModule). Absent: none. */
   guardian?: { module: Address; address: Address; threshold: '1' }
   permissionIds: Hex[]
   tokenIds: string[]

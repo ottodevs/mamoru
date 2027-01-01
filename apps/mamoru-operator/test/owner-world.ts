@@ -1,18 +1,24 @@
 // otto/mamoru#140 (part2 #3-#7): a small fake Base for the owner-flow hardening tests (owner-hardening.test.ts): one
 // counterfactual Safe, its USDC and ETH, position NFTs in the USDC/cbBTC 0.05% pool, the relayer, and optional
 // trusted providers. Kept apart from over-cap.test.ts's world so the two evolve without stepping on each other.
-import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, getAddress, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
-import type { AccountContext, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, getAddress, isAddressEqual, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import type { AccountContext, Address, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { baseRegistry, address, entry, nonfungiblePositionManagerAbi, uniswapV3PoolAbi } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
 import { quoterV2Abi, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { deployCall, liveAccountFromContext } from '@mamoru/account/live'
+import { RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { passkeyOwner, SIGNER_FACTORY, signerFactoryAbi } from '@mamoru/account/passkey-owner'
+import { recoveryModuleCode } from '../../../packages/scenarios/recovery-module/index.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
-import type { AccountState, StateStore } from '../src/state.ts'
+import { StateStore, type AccountState } from '../src/state.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
 
 export const RELAYER = `0x${'7'.repeat(40)}` as const
@@ -125,6 +131,23 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
     /** otto/mamoru#446: what eth_estimateGas of the owner's pre-validated execTransaction answers (null: refused), and each request. */
     ownerEstimate: null as bigint | ((data: Hex) => bigint) | null,
     estimates: [] as { account: unknown; to: string; data: Hex; blockNumber?: bigint }[],
+    /**
+     * otto/mamoru#613: the Safe's owners now (null: the ones it was created with; 'down': unreadable), code at an address other
+     * than the Safe's own answer ('0x': none), and a createSigner whose transaction reverts.
+     */
+    owners: null as Address[] | 'down' | null,
+    code: new Map<string, Hex>(),
+    createOk: true,
+    /** Reads of code that answer "none" at an address before the chain shows it: a provider a few blocks behind. */
+    lag: new Map<string, number>(),
+    /** What was asked about owners and code, in order: 'getOwners', 'getThreshold', 'code:<address>'. */
+    asked: [] as string[],
+    /** Set: the Safe answers the recovery module's reads (guardian.ts, backup-owner.ts). */
+    module: null as { enabled: boolean; guardians: Address[]; request: { newOwners: Address[]; executeAfter: bigint } | null } | null,
+    /** Runs once, as the next simulation of an owner transaction answers: a change behind the checks made before it. */
+    afterSim: null as (() => void) | null,
+    /** What the Safe's execTransaction does to this world, beyond spending its nonce. */
+    onExec: null as (() => void) | null,
   }
   const npmCalls: string[] = []
   /** Canonical block hashes, and the height each one is at. */
@@ -178,7 +201,16 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
       const inRange = (l: { blockNumber: bigint }) => !knobs.rangeFiltered || (l.blockNumber >= (r.fromBlock ?? 0n) && l.blockNumber <= (r.toBlock ?? 0n))
       return knobs.rangeLogsLag ? [] : knobs.safeLogs.filter(inRange).map((l) => ({ blockHash: hashOf(l.blockNumber), ...l }))
     },
-    getCode: async () => (chain.deployed ? '0x01' : undefined),
+    getCode: async (a: { address?: string } = {}) => {
+      const at = a.address?.toLowerCase() ?? ''
+      knobs.asked.push(`code:${at}`)
+      const behind = knobs.lag.get(at) ?? 0
+      if (behind > 0 && knobs.code.get(at) !== '0x') {
+        knobs.lag.set(at, behind - 1)
+        return '0x'
+      }
+      return knobs.code.get(at) ?? (at && recoveryModuleCode(at as Address)) ?? (chain.deployed ? '0x01' : undefined)
+    },
     getBalance: async ({ address: at }: { address: string }) => (at.toLowerCase() === RELAYER.toLowerCase() ? knobs.relayerWei : at.toLowerCase() === SAFE.toLowerCase() ? chain.safeEth : 0n),
     getTransactionCount: async () => 5,
     readContract: async ({ address: at, functionName, args, blockNumber }: { address: string; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => {
@@ -189,6 +221,11 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
         if (tick === null) throw new Error('execution reverted: OLD')
         return [[0n, BigInt(tick) * 1800n], [0n, 0n]]
       }
+      if (functionName === 'getOwners' || functionName === 'getThreshold') knobs.asked.push(functionName)
+      if (functionName === 'getOwners') {
+        if (knobs.owners === 'down') throw new Error('HTTP request failed. Status: 503')
+        return knobs.owners ?? owners
+      }
       if (functionName === 'nonce') return blockNumber !== undefined && knobs.nonceAt ? knobs.nonceAt(blockNumber) : chain.nonce
       if (functionName === 'balanceOf' && at.toLowerCase() === npm) {
         if (knobs.npmDown) throw new Error('HTTP request failed. Status: 503')
@@ -198,6 +235,20 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
       if (functionName === 'isPermissionEnabled') return enabled(args?.[0])
       // otto/mamoru#434: SmartSession's own list of what is enabled on the Safe.
       if (functionName === 'getPermissionIDs') return listed()
+      const m = knobs.module
+      if (m) {
+        const safe7579 = address('Safe7579', baseRegistry)
+        if (functionName === 'getThreshold') return 1n
+        if (functionName === 'getModulesPaginated') return [m.enabled ? [RECOVERY_MODULE, safe7579] : [safe7579], '0x0000000000000000000000000000000000000001']
+        if (functionName === 'getStorageAt') return `0x${'0'.repeat(64)}`
+        // Of the registry's recovery modules, the 7-day one: the other is off and holds nothing.
+        const other = !isAddressEqual((functionName === 'isModuleEnabled' ? args![0] : at) as Address, RECOVERY_MODULE)
+        if (functionName === 'isModuleEnabled') return m.enabled && !other
+        if (functionName === 'getGuardians') return m.guardians
+        if (functionName === 'threshold') return BigInt(m.guardians.length)
+        const q = other ? null : m.request
+        if (functionName === 'getRecoveryRequest') return { guardiansApprovalCount: q ? 1n : 0n, newThreshold: q ? 1n : 0n, executeAfter: q?.executeAfter ?? 0n, newOwners: q?.newOwners ?? [] }
+      }
       throw new Error(`unexpected read ${functionName}`)
     },
     request: async ({ method, params }: { method?: string; params: [{ blockStateCalls: [{ calls: { from?: string; to: string; data: Hex }[] }] }] }) => {
@@ -226,6 +277,7 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
         }
       }
       const last = calls.length - 1
+      simulated()
       // A payout's recipient balance probe: read first and last from the Safe, around the batch.
       const probed = knobs.payoutGain !== null && last > 0 && calls[0]!.data.startsWith('0x70a08231') && calls[last]!.data === calls[0]!.data
       return [
@@ -249,6 +301,12 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
         const word = (v: bigint) => toHex(v, { size: 32 })
         return {
           data: answerAggregate3(data, (target, callData) => {
+            // otto/mamoru#613: createSigner and the owner's execTransaction in one call.
+            if (target.toLowerCase() === SIGNER_FACTORY.toLowerCase()) return '0x'
+            if (target.toLowerCase() === SAFE.toLowerCase() && knobs.call === 'ok') {
+              simulated()
+              return TRUE
+            }
             if (target.toLowerCase() === npm) {
               npmCalls.push(callData.slice(0, 10))
               if (knobs.npmDown) throw new Error('execution reverted')
@@ -288,9 +346,15 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
       }
       if (knobs.call === 'revert') throw Object.assign(new Error('execution reverted: GS026'), { code: 3, data: '0x08c379a0' })
       if (knobs.call === 'down') throw new Error('HTTP request failed. Status: 429')
+      simulated()
       return { data: knobs.call === 'empty' ? '0x' : TRUE }
     },
   } as unknown as PublicClient
+  const simulated = () => {
+    const then = knobs.afterSim
+    knobs.afterSim = null
+    then?.()
+  }
   /** #60's grant sweeps: a permission reads enabled while the operator's own record has it (grants or superseded). */
   const enabled = (id: unknown) => {
     if (knobs.grantsDown) throw new Error('HTTP request failed. Status: 429')
@@ -305,15 +369,28 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
   const recorded = (id: unknown) => Object.values(state.accounts).some((a) => [...a.grants.map((g) => g.permissionId), ...(a.superseded ?? [])].some((x) => x.toLowerCase() === String(id).toLowerCase()))
   const relayer = {
     address: RELAYER,
-    send: async (tx: { to: string; data?: Hex; value?: bigint }, onSent?: (h: Hex) => void, onSending?: (maxFeeWei: bigint, signed: { hash: Hex; nonce: number }) => void) => {
+    send: async (tx: { to: string; data?: Hex; value?: bigint }, onSent?: (h: Hex) => void, onSending?: (maxFeeWei: bigint, signed: { hash: Hex; nonce: number }) => void, onSigned?: (hash: Hex, nonce: number) => void) => {
+      const nth = sent.length + 1
+      const hash = toHex(nth, { size: 32 })
+      onSending?.(0n, { hash, nonce: 4 + nth })
+      onSigned?.(hash, 4 + nth)
+      // Out only now: what one of the two throws stops it before it leaves.
       sent.push(tx)
-      const hash = toHex(sent.length, { size: 32 })
-      onSending?.(0n, { hash, nonce: 4 + sent.length })
       onSent?.(hash)
+      if (tx.to.toLowerCase() === SIGNER_FACTORY.toLowerCase()) {
+        // createSigner: the proxy of the key in the calldata gets code; the Safe's nonce does not move.
+        const call = decodeFunctionData({ abi: signerFactoryAbi, data: tx.data! })
+        if (call.functionName !== 'createSigner') throw new Error(`unexpected factory call ${call.functionName}`)
+        if (knobs.createOk) knobs.code.set(passkeyOwner(call.args[0], call.args[1]).address.toLowerCase(), '0x01')
+        return { hash, receipt: { transactionHash: hash, status: knobs.createOk ? 'success' : 'reverted', blockNumber: 101n, logs: [], gasUsed: 150_000n, effectiveGasPrice: knobs.gasPrice } as unknown as TransactionReceipt }
+      }
       const isDeploy = tx.to.toLowerCase() === factory.to.toLowerCase()
       if (isDeploy) chain.deployed = true
-      else if (tx.data && knobs.execOk) chain.nonce++
-      const logs = isDeploy || !knobs.execOk ? [] : [{ address: SAFE, topics: [EXECUTION_SUCCESS] }]
+      else if (tx.data && knobs.execOk) {
+        chain.nonce++
+        knobs.onExec?.()
+      }
+      const logs = isDeploy || !knobs.execOk ? [] : [{ address: SAFE, topics: [EXECUTION_SUCCESS], data: '0x' }]
       return { hash, receipt: { transactionHash: hash, status: 'success', blockNumber: 101n, logs, gasUsed: 200_000n, effectiveGasPrice: knobs.gasPrice } as unknown as TransactionReceipt }
     },
   } as unknown as Relayer
@@ -323,7 +400,18 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
   const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...cfgExtra } satisfies OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   ;(op as unknown as { retryMs: number }).retryMs = 0
-  return { op, chain, sent, knobs, factory, state, npmCalls, saves: () => saves }
+  /** otto/mamoru#613: the operator started again from the state file the first one wrote, over the same chain. */
+  const restart = (extra: Partial<OperatorConfig> = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), 'mamoru-owner-world-'))
+    const written = new StateStore(dir)
+    Object.assign(written.state, state)
+    written.save()
+    const read = new StateStore(dir)
+    const next = new Operator({ ...cfg, ...extra }, client, relayer, read)
+    ;(next as unknown as { retryMs: number }).retryMs = 0
+    return { op: next, state: read.state }
+  }
+  return { op, chain, sent, knobs, factory, state, npmCalls, saves: () => saves, restart, client, relayer }
 }
 
 function der(r: bigint, s: bigint): Uint8Array {

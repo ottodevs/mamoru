@@ -339,7 +339,7 @@ function ethereum(chain: Chain, o: { busy?: boolean } = {}): NonNullable<Operato
     },
   } as unknown as PublicClient
   const send = landing(chain)
-  return { client, relayer: () => `0x${'8'.repeat(40)}` as Address, send: (tx, onSigned) => send(tx, undefined, undefined, onSigned) as never, busy: async () => o.busy === true }
+  return { client, spendLost: async () => {}, relayer: () => `0x${'8'.repeat(40)}` as Address, send: (tx, onSigned) => send(tx, undefined, undefined, onSigned) as never, busy: async () => o.busy === true, forget: () => {}, unsettled: async () => null, sentFor: () => false, witnesses: () => 'none' }
 }
 
 describe('#508: a second signer on every Safe of the account', () => {
@@ -504,6 +504,7 @@ describe('#594: removing a signer, the account gate', () => {
   test('the recovery file is not removed through Mamoru from an account with a Safe on another network', async () => {
     const base = world({ chain: { owners: [backupKey.address, SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 } })
     base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: DESIGN_C, permissionIds: [], ready: true }
+    base.acc.guardian = { address: strangerAddr, at: 'then', proof: { kind: 'file', nonce: '1' } }
     expect(await code(base.op.prepareGuardianRemove(ctx, { guardian: strangerAddr }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
   })
 })

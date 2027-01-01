@@ -19,6 +19,19 @@ export function placedOf(obs: Observation, policy: PolicyVersion): bigint {
 }
 
 /**
+ * What the account has placed on its other chains, or null when that is not known: a chain that could not be read, or a
+ * sleeve (`obs.remote`) the operator does not say is in that figure or out of it. otto/mamoru#408: every exposure once.
+ * The sleeve is added only when the operator says the peer reads in `elsewhereUsdc` do not hold it; when they do, it is
+ * already there (5a7e0033, 13 Nov: 145 USDC of Monad counted twice left no room and 77 USDC idle).
+ */
+export function elsewhereOf(obs: Observation): bigint | null {
+  const cap = obs.cap
+  if (!cap || cap.elsewhereUsdc === null) return null
+  if (!obs.remote || cap.elsewhereIncludesRemote === true) return cap.elsewhereUsdc
+  return cap.elsewhereIncludesRemote === false ? cap.elsewhereUsdc + obs.remote.value : null
+}
+
+/**
  * otto/mamoru#212: how much more savings the engine may place on this chain without taking what the account has placed
  * across every chain above its cap, or null when the observation carries no cap (backtest, lab). `elsewhereUsdc` null:
  * another chain could not be read, so nothing new is placed (fail closed).
@@ -29,10 +42,7 @@ export function capRoomOf(obs: Observation, policy: PolicyVersion): bigint | nul
   const reinvest = cap.reinvestUsdc ?? 0n
   // otto/mamoru#352: a vault of this chain unread is an unread leg, as another chain is: nothing new.
   const placed = placedOf(obs, policy)
-  // otto/mamoru#408: every exposure once. The sleeve `obs.remote` is added only when the operator says the peer reads
-  // in `elsewhereUsdc` do not hold it; when they do, it is already there (5a7e0033, 13 Nov: 145 USDC of Monad counted
-  // twice left no room and 77 USDC idle). Not known: as another chain unread, nothing new.
-  const elsewhere = cap.elsewhereUsdc === null ? null : !obs.remote ? cap.elsewhereUsdc : cap.elsewhereIncludesRemote === true ? cap.elsewhereUsdc : cap.elsewhereIncludesRemote === false ? cap.elsewhereUsdc + obs.remote.value : null
+  const elsewhere = elsewhereOf(obs)
   let left = elsewhere === null || obs.vaultsUnread?.length ? 0n : cap.capUsdc - elsewhere - placed
   // A remote Safe places within its own cap as well as the account's.
   if (cap.chainCapUsdc !== undefined && cap.chainCapUsdc - placed < left) left = cap.chainCapUsdc - placed

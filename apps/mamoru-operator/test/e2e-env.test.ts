@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { clearProductionEnv, e2eBaseEnv, LIVE_BASE_POLICY, PUBLIC_UPSTREAM } from './e2e-env.ts'
+import { clearProductionEnv, e2eBaseEnv, LIVE_BASE_POLICY, PUBLIC_BASE_LOGS, PUBLIC_UPSTREAM } from './e2e-env.ts'
 
 describe('e2e environment (otto/mamoru#450)', () => {
   test('no e2e script reads the live operator env or the provider endpoints file', () => {
@@ -29,7 +29,9 @@ describe('e2e environment (otto/mamoru#450)', () => {
       expect(process.env.MAMORU_RPC_TRUSTED).toBeUndefined()
       expect(process.env.MAMORU_ACTION_POLICY_ADDRESS).toBe(LIVE_BASE_POLICY.MAMORU_ACTION_POLICY_ADDRESS)
       expect(process.env.MAMORU_GAS_POLICY_ADDRESS).toBe('0x1111111111111111111111111111111111111111')
+      expect(e2eBaseEnv({ publicUrl: PUBLIC_BASE_LOGS })).toBe(PUBLIC_BASE_LOGS)
       process.env.E2E_RPC_URL = 'https://e2e.example/'
+      expect(e2eBaseEnv({ publicUrl: PUBLIC_BASE_LOGS })).toBe('https://e2e.example/')
       expect(e2eBaseEnv()).toBe('https://e2e.example/')
       expect(process.env.RPC_URL).toBe('https://e2e.example/')
     } finally {

@@ -220,8 +220,8 @@ describe('POST /api/auth/signin', () => {
     const original = (await (await h.request('/api/session', { cookie: first.cookie })).json()) as SessionView
     const session = (await (await h.request('/api/session', { cookie })).json()) as SessionView
     expect(session).toEqual(original)
-    // otto/mamoru#473: the sign-in answer stays minimal; recoverySaved is read from /api/session.
-    const { recoverySaved: _, ...minimal } = original
+    // otto/mamoru#473: the sign-in answer stays minimal; recoverySaved is read from /api/session, and so is passkeyRef (#592).
+    const { recoverySaved: _, passkeyRef: __, ...minimal } = original
     expect(view).toEqual(minimal)
     expect((await h.request(`/api/accounts/${first.owner.accountKey}/dashboard`, { cookie })).status).toBe(200)
     expect((await h.request(`/api/onboarding/kit?accountKey=${first.owner.accountKey}`, { cookie })).status).toBe(200)

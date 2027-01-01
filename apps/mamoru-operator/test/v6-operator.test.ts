@@ -635,6 +635,44 @@ describe('after a confirmed v6 approval the account\'s own Safe on Monad is prov
     await settle()
   }
 
+  // otto/mamoru#613 (spec 018 RC-40): that Safe is derived from the owners the account was created with.
+  const NEW_OWNER = `0x5a7e${'03'.repeat(18)}` as Address
+  const recovered = (w: ReturnType<typeof world>, owners: Address[] | 'down' = [NEW_OWNER]) => {
+    w.chain.deployed = true
+    w.knobs.owners = owners
+  }
+
+  test('RCS-66: after a recovery no approval commits to a Safe on Monad from the old owners; one owner more changes nothing', async () => {
+    const p = fakePeer()
+    const w = world(10_000_000n, { policy: v6, ...cfg6(p.peer) })
+    w.state.accounts.k = { accountKey: 'k', ctx, active: false, trusted: false, grants: [], ops: [], revoked: [] } as unknown as AccountState
+    chain(w, 0n)
+    recovered(w)
+    await expect(w.op.prepareActivate(ctx)).rejects.toMatchObject({ status: 409, code: 'REMOTE_OLD_OWNERS' })
+    recovered(w, 'down')
+    await expect(w.op.prepareActivate(ctx)).rejects.toMatchObject({ status: 503, code: 'OWNER_CHECK_UNAVAILABLE' })
+    expect(p.keyAsked).toEqual([])
+    recovered(w, [NEW_OWNER, ...(ctx.owners as Address[])])
+    expect((await w.op.prepareActivate(ctx)).remote).toBeDefined()
+  })
+
+  test('RCS-66: approved before the recovery and not created yet: the Monad operator is never asked for it', async () => {
+    const { w, p, t } = await started({ provision: { state: 'pending', code: 'DEPLOY_FAILED' } })
+    await quiet(() => confirm(w, t))
+    expect(p.provisioned).toHaveLength(1)
+    p.answer.provision = { state: 'active', address: SESSION_KEY }
+    const rs = w.state.accounts.k!.remote!
+    for (const [owners, code] of [[[NEW_OWNER], 'REMOTE_OLD_OWNERS'], ['down', 'OWNER_CHECK_UNAVAILABLE']] as const) {
+      recovered(w, owners as Address[] | 'down')
+      await quiet(() => w.op.tickRemotes())
+      expect([rs.lastCode, !!rs.ready, p.provisioned.length]).toEqual([code, false, 1])
+    }
+    // An account whose home still has them goes on.
+    recovered(w, [NEW_OWNER, ...(ctx.owners as Address[])])
+    await quiet(() => w.op.tickRemotes())
+    expect([rs.ready, p.provisioned.length]).toEqual([true, 2])
+  })
+
   test('nothing is recorded or provisioned before the approval lands', async () => {
     const { w, p, t } = await started(undefined)
     expect(w.state.accounts.k!.remote).toBeUndefined()

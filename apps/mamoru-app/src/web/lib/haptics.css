@@ -1,0 +1,14 @@
+/*
+ * otto/mamoru#634: where the invisible switch of a button lives on an iPhone (haptics.ts). It fills the button and nothing else:
+ * during a swipe the library throws the switch far to one side, and the clip keeps the page from growing with it.
+ */
+[data-tick] {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: clip;
+}
+/* A button that is off or at work takes the finger itself, and does nothing with it. */
+:is(:disabled, [aria-disabled='true'], [aria-busy='true']) [data-tick] {
+  pointer-events: none;
+}

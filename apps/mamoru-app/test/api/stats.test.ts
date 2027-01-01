@@ -40,6 +40,20 @@ function daily(db: Db, day: string, chain: number, key: string, o: { total: numb
   )
 }
 
+/**
+ * A pull writes the day row of a read with its latest row (otto/mamoru#633: a net deposited is whole only when the newest day row is of the day and block of
+ * the latest row): the newest day row of the Safe is carried to the read's day and block, as the next pull would.
+ */
+function carried(db: Db, chain: number, key: string) {
+  const last = db.raw.query(`SELECT block, read_at FROM account_snapshot_latest WHERE chain_id = ${chain} AND account_key = '${key}'`).get() as { block: number; read_at: string }
+  const newest = db.raw.query(`SELECT * FROM account_daily WHERE chain_id = ${chain} AND account_key = '${key}' ORDER BY day DESC LIMIT 1`).get() as Record<string, number | string> | null
+  const day = last.read_at.slice(0, 10)
+  if (!newest) return
+  if (newest.day === day) db.raw.exec(`UPDATE account_daily SET block_close = ${last.block} WHERE chain_id = ${chain} AND account_key = '${key}' AND day = '${day}'`)
+  else
+    db.raw.exec(`INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc) VALUES ('${day}', ${chain}, '${newest.address}', '${key}', 'prod', 1, ${last.block}, ${newest.total_close_usdc}, ${newest.total_close_usdc}, ${newest.idle_close_usdc}, ${newest.lp_close_usdc}, ${newest.fees_close_usdc}, ${newest.fees_close_usdc})`)
+}
+
 /** n owners, each with a Base account (idle 100, LP 200, vault 300) and the first three a Monad sleeve (idle 50). */
 function platform(n: number) {
   const db = memoryD1()
@@ -84,6 +98,7 @@ describe('GET /api/stats v2', () => {
       account(db, `key-${i}`, `u${i}`, 8453, addr(i))
       latest(db, 8453, `key-${i}`, { idle: 610 * USDC, lp: 0, vault: 0 })
       daily(db, '2026-11-05', 8453, `key-${i}`, { total: 600 * USDC, idle: 600 * USDC, lp: 0 })
+      carried(db, 8453, `key-${i}`)
       db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'in:${i}', 'in', ${Date.parse('2026-11-05T01:00:00.000Z') / 1000}, ${600 * USDC}, 'x')`)
     }
     // No cover yet (the operator's backfill has not run): withheld, the rest is published.
@@ -106,6 +121,7 @@ describe('GET /api/stats v2', () => {
         latest(db, 8453, `key-${i}`, { idle: 610 * USDC, lp: 0, vault: 0 })
         daily(db, '2026-11-05', 8453, `key-${i}`, { total: usd * USDC, idle: 0, lp: 0 })
         if (out[k]) daily(db, '2026-11-06', 8453, `key-${i}`, { total: 10 * USDC, idle: 0, lp: 0 })
+        carried(db, 8453, `key-${i}`)
         const at = Date.parse('2026-11-05T01:00:00.000Z') / 1000
         db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'in:${i}', 'in', ${at}, ${usd * USDC}, 'x')`)
         if (out[k]) db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'out:${i}', 'out', ${at + 86_400}, ${out[k]! * USDC}, 'x')`)
@@ -304,6 +320,13 @@ describe('pure pieces', () => {
     expect(Object.fromEntries(e.byToken)).toEqual({ WETH: 44, USDC: 566 })
     expect(Object.fromEntries(e.byPlace)).toEqual({ 'Volatile pairs': 110, 'Stable vaults': 500 })
   })
+  test('bitcoin held on purpose is its own place, not idle; never more than the idle it is part of (otto/mamoru#618, spec 020 HB-23)', () => {
+    const row = { account_key: 'k', chain_id: 8453, total_usdc: 1_000, idle_usdc: 310, lp_usdc: 0, fees_usdc: 0, owed_usdc: 0, read_at: READ, block: 1, tokens_json: JSON.stringify({ USDC: '10', cbBTC: '300' }), positions_json: '[]' }
+    expect(Object.fromEntries(rowExposure({ ...row, held: 'hold:cbBTC' })!.byPlace)).toEqual({ 'Held bitcoin': 300, Idle: 10, 'Stable vaults': 690 })
+    expect(Object.fromEntries(rowExposure({ ...row, held: 'hold:cbBTC' })!.byToken)).toEqual({ USDC: 700, cbBTC: 300 })
+    expect(Object.fromEntries(rowExposure({ ...row, idle_usdc: 299, held: 'hold:cbBTC', tokens_json: JSON.stringify({ cbBTC: '300' }) })!.byPlace)).toEqual({ 'Held bitcoin': 299, 'Stable vaults': 701 })
+    expect(Object.fromEntries(rowExposure(row)!.byPlace)).toEqual({ Idle: 310, 'Stable vaults': 690 })
+  })
   test('in flight: counted once on the destination chain; a transfer both reads hold is taken out once', () => {
     const rows = new Map([['8453:b', { block: 150 }], ['143:s', { block: 900 }]])
     const at = (c: number, k: string) => rows.get(`${c}:${k}`) as never
@@ -357,6 +380,19 @@ describe('review fixes', () => {
     expect(v.snapshots.totalDeposits?.value).toBe(3050) // 5 × 600 on Base + mon-3's 50; mon-1's last read is not counted
     expect(v.distributions.byToken).toBeDefined()
     expect(v.series.totalDeposits?.at(-1)?.day).toBe('2026-11-05')
+  })
+
+  test('otto/mamoru#619: an emptied sleeve the operator still reads (a fresh 0) counts like one nobody reads', async () => {
+    const figures = async (readAt: string, left = 0) => {
+      const db = platform(5)
+      db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '${readAt}', idle_usdc = ${left}, lp_usdc = 0, total_usdc = ${left}, positions_json = '[]', tokens_json = '{}' WHERE account_key = 'mon-1'`)
+      return guardStats(await statsInput(db, NOW)).snapshots
+    }
+    const fresh = await figures(READ)
+    expect(fresh.totalDeposits?.value).toBe(3100)
+    expect(fresh).toEqual(await figures('2026-11-04T12:00:00.000Z'))
+    // Under a cent the writer keeps no history of it either: the same limit on both sides.
+    expect(await figures(READ, 9_999)).toEqual(fresh)
   })
 
   test('a minted return smaller than the sleeve\'s last read does not close it', async () => {

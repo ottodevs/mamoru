@@ -2,12 +2,12 @@
 // Base (fixtures/chain-tail: one HyperSync answer and the JSON-RPC answers of a public node for the same blocks), the
 // tail's safety rules on this source (reorgs, a short read, one view per answer), its own share of the token's minute,
 // and the fallback to the RPC providers on 429, 403 and timeouts.
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChainTail, TailError, chainTailFromEnv, fallbackTransport, hyperRpcTransport, hyperSyncTailTransport, matches, tailSourceFromEnv, type TailTransport } from '../src/chain-tail.ts'
-import { MinuteLimiter, rpmFromEnv, sameLogs, type RpcLog, type Selection } from '../src/hypersync.ts'
+import { ChainTail, TAIL_HYPERSYNC_RPM, TailError, chainTailFromEnv, fallbackTransport, hyperRpcTransport, hyperSyncTailTransport, matches, tailSourceFromEnv, type TailTransport } from '../src/chain-tail.ts'
+import { MinuteLimiter, hypersyncAccessSnapshot, hypersyncDead, markHyperSyncDead, resetHyperSyncAccess, rpmFromEnv, setHyperSyncAlertSink, sameLogs, type RpcLog, type Selection } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 
@@ -426,7 +426,7 @@ describe('rate limits and fallback', () => {
     c.head = 1_002n
     await tail.tick()
     expect(limiter.room(now)).toBe(0)
-    expect(tail.near(1_003n)).toBe(false)
+    expect(tail.near(1_003n, toSafe, 1_001n)).toBe(false)
     const q = hs.queries.length
     c.head = 1_004n
     await tail.tick()
@@ -450,7 +450,165 @@ describe('rate limits and fallback', () => {
     c.head = 1_001n
     await tail.tick()
     expect(t.room!()).toBe(1)
-    expect(tail.near(1_002n)).toBe(false)
+    expect(tail.near(1_002n, toSafe, 1_001n)).toBe(false)
+  })
+
+  test('otto/mamoru#614: beside the loop at three ticks a minute of four, a request a period of blocks ahead still catches up', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t, hs } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    tail.learn(toSafe, 1_001n)
+    const at = async (ms: number, head: bigint) => {
+      now = 5_000_000 + ms
+      c.head = head
+      await tail.tick()
+    }
+    await at(0, 1_000n)
+    await at(20_000, 1_100n)
+    await at(40_000, 1_200n)
+    now = 5_000_000 + 55_000
+    // One request free now; the loop's next tick, a period after this one, has its own.
+    expect(t.room!()).toBe(1)
+    expect(t.room!(20_000)).toBe(2)
+    // Base makes a block every 0.2 s: 75 in the 15 s since the last tick, more than the 64 blocks it used to wait for.
+    expect(tail.near(1_275n, toSafe, 1_001n)).toBe(true)
+    // Two periods ahead at most.
+    expect(tail.near(1_400n, toSafe, 1_001n)).toBe(true)
+    expect(tail.near(1_401n, toSafe, 1_001n)).toBe(false)
+    c.head = 1_275n
+    const q = hs.queries.length
+    await tail.catchUp(2_500)
+    expect(hs.queries.length).toBe(q + 1)
+    expect(tail.stats().cursor).toBe('1275')
+    // The share is spent: the next request ahead goes to the providers, and the loop's tick still has its request.
+    now += 3_000
+    expect(tail.near(1_290n, toSafe, 1_001n)).toBe(false)
+    await at(75_000, 1_375n)
+    expect(tail.stats().errors.budget).toBe(0)
+    expect(tail.stats().cursor).toBe('1375')
+  })
+
+  test('otto/mamoru#614: no catch-up for a request the tail would not answer with its cursor there', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    now += 20_000
+    c.head = 1_100n
+    await tail.tick()
+    now += 5_000
+    expect(tail.near(1_120n, toSafe, 1_001n)).toBe(true)
+    // Below the window: the providers answer it whatever the cursor says.
+    expect(tail.near(1_120n, toSafe, 10n)).toBe(false)
+    // A selection the tail never read.
+    expect(tail.near(1_120n, { ...toSafe, address: [`0x${'9'.repeat(40)}`] } as Selection, 1_001n)).toBe(false)
+  })
+
+  test('otto/mamoru#614: catch-ups right after a pause leave every later tick of the loop its request', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    now += 20_000
+    c.head = 1_001n
+    await tail.tick()
+    // A minute and more with nothing sent (a 429), then the loop goes on with its whole share free.
+    now += 70_000
+    c.head = 1_002n
+    await tail.tick()
+    let next = now + 20_000
+    let caught = 0
+    // A request every 2 s for four minutes, the loop beside it as `catchUp` moves it.
+    for (let i = 0; i < 120; i++) {
+      now += 2_000
+      c.head = 1_002n + BigInt(i + 1) * 10n
+      if (now >= next) {
+        await tail.tick()
+        next = now + 20_000
+      }
+      if (tail.near(c.head, toSafe, 1_001n)) {
+        await tail.catchUp(2_500)
+        next = now + 20_000
+        caught++
+      }
+    }
+    expect(caught).toBeGreaterThan(2)
+    expect(tail.stats().errors.budget).toBe(0)
+  })
+
+  test('otto/mamoru#614: a rollback cut short by the budget is tried again when a request frees up, and stop() drops it', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    const set = globalThis.setTimeout
+    const clear = globalThis.clearTimeout
+    const once = new Map<number, number>()
+    let id = 0
+    tail.run()
+    await tail.tick()
+    for (const h of [1_010n, 1_020n]) {
+      now += 15_000
+      c.head = h
+      await tail.tick()
+    }
+    globalThis.setTimeout = ((_fn: () => void, ms: number) => (once.set(++id, ms), id)) as never
+    globalThis.clearTimeout = ((k: number) => void once.delete(k)) as never
+    try {
+      now += 15_000
+      c.reorg(1_015n, 'b')
+      c.head = 1_030n
+      // The last request of the minute finds the reorg; its headers have none left.
+      await tail.tick()
+      expect(tail.stats().state).toBe('error')
+      // The first request was 45 s ago: a slot in 15 s.
+      expect([...once.values()]).toEqual([15_000])
+      tail.stop()
+      expect(once.size).toBe(0)
+    } finally {
+      globalThis.setTimeout = set
+      globalThis.clearTimeout = clear
+      tail.stop()
+    }
+  })
+
+  test('otto/mamoru#614: a catch-up stands for the loop\'s next tick, which starts a whole period later', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    const set = globalThis.setInterval
+    const clear = globalThis.clearInterval
+    const live = new Map<number, number>()
+    let id = 0
+    globalThis.setInterval = ((_fn: () => void, ms: number) => (live.set(++id, ms), id)) as never
+    globalThis.clearInterval = ((k: number) => void live.delete(k)) as never
+    try {
+      // Not running: a catch-up starts no loop.
+      await tail.catchUp(2_500)
+      expect(live.size).toBe(0)
+      tail.run()
+      expect([...live]).toEqual([[1, 20_000]])
+      await tail.tick()
+      now += 10_000
+      c.head = 1_050n
+      await tail.catchUp(2_500)
+      expect([...live]).toEqual([[2, 20_000]])
+      // Too soon after the last: nothing is sent and the loop is left alone.
+      now += 500
+      await tail.catchUp(2_500)
+      expect([...live]).toEqual([[2, 20_000]])
+      tail.stop()
+      expect(live.size).toBe(0)
+    } finally {
+      globalThis.setInterval = set
+      globalThis.clearInterval = clear
+    }
   })
 
   test('429: the tail pauses for x-ratelimit-reset, and the proxy and backfill share is paused with it', async () => {
@@ -476,13 +634,45 @@ describe('rate limits and fallback', () => {
 
   test('403 and timeouts are classified; nothing about the token is in an error', async () => {
     const c = chain(1_000n)
+    setHyperSyncAlertSink(() => {})
     const { t } = transportOver(c, { fail: () => ({ status: 403 }) })
     const e = await t.read([toSafe], 1n, 2n, []).catch((x) => x)
     expect(e).toBeInstanceOf(TailError)
     expect(e.kind).toBe('access')
     expect(String(e.message).includes(TOKEN)).toBe(false)
+    // The refusal marks the token dead (otto/mamoru#606); a timeout is read against a live one.
+    resetHyperSyncAccess()
     const slow = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), timeoutMs: 20, fetch: (_u, init) => new Promise((_, rej) => init.signal!.addEventListener('abort', () => rej(Object.assign(new Error('t'), { name: 'TimeoutError' })))) })
     await expect(slow.head()).rejects.toMatchObject({ kind: 'timeout' })
+    expect(hypersyncDead(TOKEN)).toBe(false)
+  })
+
+  test('a refused token (otto/mamoru#606) marks HyperSync dead for the process, raises one alert, and sends nothing after', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const c = chain(1_000n)
+    const { t } = transportOver(c, { fail: () => ({ status: 401 }) })
+    const first = await t.read([toSafe], 1n, 2n, []).catch((x) => x)
+    expect(first.kind).toBe('access')
+    expect(hypersyncDead(TOKEN)).toBe(true)
+    let sent = 0
+    const after = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), fetch: async () => (sent++, new Response('{}')) })
+    for (const f of [() => after.head(), () => after.read([toSafe], 1n, 2n, [])]) expect(((await f().catch((x: TailError) => x)) as TailError).kind).toBe('access')
+    markHyperSyncDead(TOKEN, 403)
+    expect(sent).toBe(0)
+    expect(alerts.length).toBe(1)
+    expect(hypersyncAccessSnapshot().dead).toBe(true)
+  })
+
+  test('HyperRPC sends nothing for a dead token, and a bare HyperRPC 403 does not mark it dead (otto/mamoru#606)', async () => {
+    let sent = 0
+    const rpc = hyperRpcTransport({ url: 'https://8453.rpc.hypersync.xyz', token: TOKEN, fetch: async () => (sent++, new Response('no', { status: 403 })) })
+    expect(((await rpc.head().catch((x: TailError) => x)) as TailError).kind).toBe('access')
+    expect(sent).toBe(1)
+    expect(hypersyncDead(TOKEN)).toBe(false)
+    markHyperSyncDead(TOKEN, 401)
+    expect(((await rpc.head().catch((x: TailError) => x)) as TailError).kind).toBe('access')
+    expect(sent).toBe(1)
   })
 
   test('auto: HyperRPC refused (403) reads from HyperSync from then on', async () => {
@@ -504,7 +694,13 @@ const UPSTREAM = 'https://base.quiknode.pro/test-key/'
 const WITNESS = 'https://base-rpc.publicnode.com'
 const stops: (() => void)[] = []
 const dirs: string[] = []
+beforeEach(() => {
+  resetHyperSyncAccess()
+  setHyperSyncAlertSink(() => {})
+})
 afterEach(() => {
+  resetHyperSyncAccess()
+  setHyperSyncAlertSink(null)
   for (const s of stops.splice(0)) s()
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })

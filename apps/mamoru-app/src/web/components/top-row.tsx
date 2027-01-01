@@ -10,10 +10,11 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import type { VsIdleView } from '../api/client.ts'
 import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoTip } from './info-tip.tsx'
-import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
+import { Fig, MaskText, RollPct, RollUsd, useArrival } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import { useDayLabel, useSinceLabel } from '../lib/example-frame.ts'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
+import { pop } from '../lib/pop.ts'
 import '../top-row.css'
 // otto/mamoru#519: the figures' skeleton is the tabs' loading look (TabSkeleton, /stats), same shimmer.
 import '../tabs.css'
@@ -163,7 +164,7 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
     </tr>
   )
   return (
-    <div className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${since(p.since, dayLabel(p.since))}`} data-testid="breakdown">
+    <div ref={pop} className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${since(p.since, dayLabel(p.since))}`} data-testid="breakdown">
       <div className="tr-ph">
         <span>
           {topRowCopy.breakdown} · {topRowCopy.since} {since(p.since, dayLabel(p.since))}
@@ -206,8 +207,17 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
 }
 
 /** The pill: ▲ +19.16 USDC with the chevron that opens the breakdown; red and ▼ below the baseline. */
-function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; loading: boolean; open: boolean; onToggle: () => void; cardId: string }) {
-  if (!p && loading) return <span className="tr-pill na" data-testid="vs-idle-net"><FigSkeleton className="tr-sk-pill" /></span>
+function Pill({ p, of, loading, open, onToggle, cardId }: { p: PeriodView | null; /** Its period and benchmark. */ of: string; loading: boolean; open: boolean; onToggle: () => void; cardId: string }) {
+  const arrives = useArrival(!p && loading)
+  // The arrow's room gives it the height it has with the figure in it.
+  if (!p && loading) {
+    return (
+      <span className="tr-pill wait" data-testid="vs-idle-net">
+        <FigSkeleton className="tr-sk-pill" />
+        <span className="chev" aria-hidden="true" />
+      </span>
+    )
+  }
   if (!p) return <span className="tr-pill na" data-testid="vs-idle-net">{topRowCopy.na}</span>
   const down = p.net < 0
   return (
@@ -218,7 +228,7 @@ function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; lo
         </svg>
       </span>
       <span data-testid="vs-idle-net">
-        <TweenUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} countUp />
+        <RollUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} of={of} arrives={arrives} />
       </span>
       <span className="u">USDC</span>
       {/* otto/mamoru#517 (2, mock v26): a round button with an ink ring at rest, a thick arrow; half a turn when open. */}
@@ -232,10 +242,11 @@ function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; lo
 }
 
 function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading: boolean; what: string; info?: ReactNode; testid: string }) {
+  const arrives = useArrival(pct === null && loading)
   return (
     <div className="tr-apr">
       <p className={`n${pct === null ? ' na' : ''}`} data-testid={testid}>
-        {pct !== null ? <TweenPct value={pct} countUp /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
+        {pct !== null ? <RollPct value={pct} arrives={arrives} /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
       </p>
       <p className="c">
         <b>APR</b> · {what} {info}
@@ -251,6 +262,13 @@ function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading
 export function FigSkeleton({ className = '' }: { className?: string }) {
   return <span className={`tab-skel-fig${className ? ` ${className}` : ''}`} role="status" aria-busy="true" aria-label="Loading" data-testid="fig-skeleton" />
 }
+
+/** otto/mamoru#634: the room of a line that comes with the read, so what is under it does not move when it does. */
+const LineRoom = ({ className }: { className: string }) => (
+  <p className={className} aria-hidden="true">
+    &nbsp;
+  </p>
+)
 
 const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'
 /** otto/mamoru#517 (7, mock v26): HIDE / SHOW beside TOTAL VALUE, one fixed width, so switching moves nothing. */
@@ -354,7 +372,7 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
           ))}
         </button>
         {open ? (
-          <span className="tr-bmenu" id={listId} role="menu" aria-label={topRowCopy.benchLabel} onKeyDown={onListKey} data-testid="vs-bench-menu">
+          <span ref={pop} className="tr-bmenu" id={listId} role="menu" aria-label={topRowCopy.benchLabel} onKeyDown={onListKey} data-testid="vs-bench-menu">
             {options.map((b, i) => (
               <button
                 key={b}
@@ -389,7 +407,7 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
  * Total value, vs. idle USDC with its breakdown, the two APRs, and the chart; `total` is what Total value shows (the
  * caller picks the figure), `under` what goes under the deposited line (past reading, transfers, scope notes).
  */
-export function TopRow({ v, loading = false, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; /** otto/mamoru#519: the vs-idle read has no answer yet: skeletons, not n/a. */ loading?: boolean; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
+export function TopRow({ v, loading = false, netComing = false, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; /** otto/mamoru#519: the vs-idle read has no answer yet: skeletons, not n/a. */ loading?: boolean; /** otto/mamoru#633: the figures that depend on the net are on their way (the operator's cover has not caught up): skeletons for those, the rest as it is. */ netComing?: boolean; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
   const sinceLabel = useSinceLabel()
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
@@ -435,8 +453,10 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
           {/* otto/mamoru#481: until the operator vouches for every flow, the net deposited is the one figure not known. */}
           {v ? (
             <p className="tr-dep" data-testid="deposited">
-              {topRowCopy.deposited} <b>{complete ? <Fig text={num(v.netDeposited.usd)} /> : topRowCopy.na}</b>
+              {topRowCopy.deposited} <b>{complete ? <Fig text={num(v.netDeposited.usd)} /> : netComing ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}</b>
             </p>
+          ) : waiting ? (
+            <LineRoom className="tr-dep" />
           ) : null}
           {under}
         </div>
@@ -447,7 +467,7 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
             <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
           )}
           <div className="tr-pw" ref={wrap}>
-            <Pill p={p} loading={waiting} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
+            <Pill p={p} of={`${period} ${sel}`} loading={waiting || netComing} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
             {open && p ? (
               <div id={cardId}>
                 <BreakdownCard p={p} deposited={v!.netDeposited.usd} onClose={() => setOpen(false)} bench={sel} />
@@ -458,6 +478,8 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
             <p className="tr-cap" data-testid="vs-idle-since">
               {topRowCopy.since} {sinceLabel(p.since, dayLabel(p.since))}
             </p>
+          ) : waiting || netComing ? (
+            <LineRoom className="tr-cap" />
           ) : null}
         </div>
         <div className="tr-aprs">
@@ -479,7 +501,9 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
           ) : (
             <>
               <div className="tr-chart empty" aria-hidden="true" />
-              <div className="tr-ax" aria-hidden="true" />
+              <div className="tr-ax" aria-hidden="true">
+                <span>&nbsp;</span>
+              </div>
             </>
           )}
         </div>

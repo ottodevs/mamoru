@@ -143,6 +143,13 @@ export type PolicyVersion = {
    * account, and a remote bucket's share waits here as savings until it is bridged. Absent: one chain, as before.
    */
   remoteBuckets?: RemoteBucket[]
+  /**
+   * otto/mamoru#618 (spec 020): a token the account buys once and holds. `shareBps` is its share of the money the policy
+   * places, applied when the owner chooses the strategy and to each deposit, never again as a target: a price move
+   * trades nothing. It is not a bucket: the weights add up without it and never see the token. `pool` is only where it is
+   * bought and sold. Absent: nothing is held, and an idle volatile token is a leftover, as before.
+   */
+  hold?: HoldRule
   savingsAsset: RegistryName
   gasReserveWei: bigint
   harvest: { costFactorBps: number }
@@ -238,6 +245,15 @@ export type PolicyVersion = {
    */
   volatileExposureBps?: number
   /**
+   * otto/mamoru#617 (spec 019 ST-01): the owner chose `100% vault`. Every bucket but Stable is at 0, the ones on other
+   * chains included, and Stable takes their weight (`weightTargets`), whatever `volatileExposureBps` says: no setting puts
+   * the account back in a pool. Absent: the policy as signed. Never part of a grant: like `volatileExposureBps` it only
+   * asks for less of what the signed policy allows, and it rides on the policy the engine decides with.
+   * `unknown` (ST-06): the operator cannot tell what the owner chose, or this policy cannot run it. The account buys
+   * nothing (no entry, no bridge out, no re-range) and sells nothing because of it; every way out runs as always.
+   */
+  strategy?: 'vault' | 'unknown'
+  /**
    * Lab only (#101, range geometry): where a new range sits around the price and how wide it is. Absent: the
    * centred range of `range.widthTicks` / `widthTicksByPool`, byte for byte. A pool with a `widthTicksByPool` entry
    * (the stables pool) keeps that width and is never skewed.
@@ -317,6 +333,9 @@ export type PolicyVersion = {
     pauseGate?: Address
   }
 }
+
+/** otto/mamoru#618 (spec 020 HB-01): the token a policy holds, the pool it is traded in, and its share in bps. */
+export type HoldRule = { token: RegistryName; pool: RegistryName; shareBps: number }
 
 /** MamoruGasPolicy.Caps (contracts/action-policy/src/MamoruGasPolicy.sol), field for field. Wei and gas units. */
 export type GasCaps = {

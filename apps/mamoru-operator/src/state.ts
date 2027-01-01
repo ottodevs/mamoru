@@ -10,6 +10,9 @@ import type { BackupInFlight } from './backup-owner.ts'
 import type { DepositRow } from './deposits.ts'
 import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
 import type { RecoveryRecord } from './guardian-recovery.ts'
+import type { RecoveryAttempt } from './recovery-attempt.ts'
+import type { SignedRecovery } from './recovery-signed.ts'
+import type { EndedRecovery } from './recovery-progress.ts'
 import type { WatchedRecovery } from './recovery-watch.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
@@ -17,7 +20,9 @@ import type { PrincipalScan } from './principal-scan.ts'
 import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
+import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
 import type { SavingsCuts, SavingsOut } from './savings.ts'
+import type { Stranded } from './stranded.ts'
 import type { AnnounceRecord } from './readiness.ts'
 
 /** An op as GET /ops serves it, plus what the operator keeps: repeat count of an identical failure, and for a confirmed engine op the session and calls it used (ledger replay on restart). */
@@ -33,6 +38,8 @@ export type StoredOp = OpView & {
   count?: number
   /** An engine op settled failed whose signed bytes were included later: its session uses replay like a confirmed one. */
   lateIncluded?: boolean
+  /** With `lateIncluded`: it reverted there (a priced op past its expiry always does). It spent its nonce and moved nothing. */
+  lateReverted?: true
   permissionId?: Hex
   calls?: Execution[]
   /** Owner activate: the grants its tx enables, so a late receipt can still start the engine. */
@@ -79,10 +86,12 @@ export type StoredOp = OpView & {
   /** otto/mamoru#129: an engine op's userOp hash, so its facts count that userOp only (yield-receipts.ts). */
   userOpHash?: Hex
   /**
-   * otto/mamoru#530: an engine row left `submitted` whose outcome the chain read at boot could not prove (Operator.settleStranded).
-   * Not terminal: the row keeps its state and is read again at every boot until evidence settles it. Sets no restart floor.
+   * otto/mamoru#530: an engine row left `submitted` whose outcome the chain could not prove (Operator.settleStranded).
+   * Not terminal: the row keeps its state and is asked again until evidence settles it. Sets no restart floor.
    */
   outcome?: 'unknown'
+  /** otto/mamoru#624: how far the search for that row's outcome went, and what a first pass said of it (stranded.ts). */
+  stranded?: Stranded
   /** otto/mamoru#129: an op's gas and collected fees, read once from its receipt (yield-receipts.ts). */
   facts?: OpFacts
   /**
@@ -93,6 +102,25 @@ export type StoredOp = OpView & {
   savingsIn?: true
   savings?: true
   savingsOut?: SavingsOut
+  /**
+   * otto/mamoru#618 (spec 020, hold-book.ts): `hold` on an engine op of the held layer (OpView). `holdOut` on a withdrawal: what it takes from what was left to buy. `holdFrom` on the approval of a policy with
+   * `hold`: the account's operation counters before it was sent. `nonce`: an engine op's place on its nonce lane (the low
+   * 64 bits), `nonceKey` that lane (the rest, #624), and `nonces` the places of the identical failures this row stands for.
+   * `prepareBlock` (#624): the block it was prepared at, which no later change of the row moves.
+   */
+  holdOut?: HoldOut
+  holdFrom?: Counters
+  nonce?: string
+  nonceKey?: string
+  prepareBlock?: string
+  nonces?: string[]
+  /**
+   * Owner op that failed (otto/mamoru#618): the Safe ran it and counted its nonce, and its calls failed. Without it the whole
+   * transaction reverted and the nonce was left for another. `pastAt`: when (ms) the Safe was first seen past the nonce of
+   * one whose outcome was not read.
+   */
+  nonceSpent?: true
+  pastAt?: number
   /** spec 012 (#305 review): how many times its receipt was not found, and since when (ms); cleared once read (yield-receipts.ts gaveUp). */
   factsMisses?: { txHash: string; count: number; first: number }
   /**
@@ -141,8 +169,10 @@ export type ArmedActivation = {
   opId: string
   tx: SafeTx
   safeTxHash: Hex
-  /** Owner signature (SafeWebAuthnSharedSigner contract signature) over safeTxHash. */
+  /** Owner signature (contract signature of the passkey's Safe owner: the shared signer, or `signer`'s proxy) over safeTxHash. */
   signature: Hex
+  /** otto/mamoru#613: the key that approved it and what it signed as; absent: the creation passkey, as the shared signer. Checked against the Safe's owners again when it runs. */
+  signer?: { x: Hex; y: Hex; kind: 'shared' | 'proxy' }
   /** The grants this tx enables, with their permissionIds. */
   grants: StoredGrant[]
   /** otto/mamoru#231: the account's own Safe on another chain this activation provisions (a v6 Start armed for its deposit). */
@@ -166,7 +196,31 @@ export type ArmedActivation = {
   reserveDeadline?: string
 }
 
-export type AccountState = {
+/**
+ * What a recovery leaves of one Safe of an account: the attempt that runs, the last finished one while a newer attempt runs, and how
+ * the last one that ended did. An account has them itself, for its Safe on the chain of the operator that keeps it.
+ */
+export type RecoverySlot = {
+  /**
+   * otto/mamoru#497: a recovery this operator relayed (the recovery file, guardian of the 7-day module, for a new passkey
+   * owner): kept until the chain shows it cancelled. Until it is `bound` the owner set is locked (ownerSetLock): no Safe on
+   * another chain is set up and no owner is added, so every chain keeps one owner set.
+   */
+  guardianRecovery?: RecoveryRecord
+  /**
+   * otto/mamoru#497: the account's last finished recovery while a newer attempt runs in `guardianRecovery`. Kept apart so
+   * the attempt being cancelled never takes the finished one (and what the Worker is still to be told of it) with it.
+   */
+  guardianRecoveryDone?: RecoveryRecord
+  /** otto/mamoru#613: how the last one ended, for the device that asked for it. Nothing is decided from it. */
+  guardianRecoveryEnded?: EndedRecovery
+}
+
+export type AccountState = RecoverySlot & {
+  /** otto/mamoru#617 (spec 019 ST-08): the id of the last choice of strategy the account got to (`vaultMoveDone`, `holdMoveDone`). */
+  strategyDone?: number
+  /** otto/mamoru#618 (spec 020 HB-19): since when what is left to buy or to sell of the held token waits, under which choice, and why now. */
+  holdWait?: { row: number; since: string; code: string; told?: true }
   /**
    * otto/mamoru#107 (spec 012 HRV-R1): per token, how much of the harvested-unsold derived from the ops a balance below
    * it has already taken off (`cut`), for the accumulation that started at `since`. Stored, so a dip (the owner moving
@@ -175,31 +229,75 @@ export type AccountState = {
   harvestedCut?: Record<string, { since: number; cut: string }>
   /** otto/mamoru#413: what reads with a balance below the savings books took off, per epoch (savings.ts clampSavings). */
   savingsCuts?: SavingsCuts
+  /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
+  holdBook?: HoldBook
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
   signedCapUsdc?: string
   /**
-   * otto/mamoru#497: a recovery this operator relayed (the recovery file, guardian of the 7-day module, for a new passkey
-   * owner): kept until the chain shows it done or cancelled. While it is here the owner set is locked (ownerSetLock):
-   * no Safe on another chain is set up and no owner is added, so every chain keeps one owner set.
+   * otto/mamoru#613 (spec 018, T5): the same for the account's Safe on another chain that this operator sends on, by chain id: the one on
+   * Ethereum, kept by the home's operator. Apart from the account's own, so a version from before this reads the home's as it always did.
    */
-  guardianRecovery?: RecoveryRecord
-  /**
-   * otto/mamoru#497: the account's last finished recovery while a newer attempt runs in `guardianRecovery`. Kept apart so
-   * the attempt being cancelled never takes the finished one (and its owner-set lock) with it.
-   */
-  guardianRecoveryDone?: RecoveryRecord
+  recoveryElsewhere?: Record<number, RecoverySlot>
+  /** otto/mamoru#613 (spec 018 RC-23): the last recovery of every Safe of the account that was started here, on the home's operator. Its requests are in the slots. */
+  recoveryAttempt?: RecoveryAttempt
+  /** otto/mamoru#648 (spec 018 RC-28): requests a file signed that never landed and are on no record above, each until its nonce is spent (recovery-signed.ts). */
+  recoverySigned?: SignedRecovery[]
   /**
    * otto/mamoru#512: recovery requests the watch saw on chain for this Safe (relayed by Mamoru or not), pending and recently
    * ended (recovery-watch.ts). Read by the Worker (GET /recoveries) for the ops alert and the owner's banner.
    */
   recoveryWatch?: WatchedRecovery[]
+  /** otto/mamoru#615: what the watch reported of the modules this Safe has on (recovery-watch.ts moduleProblem); kept so it is said once. */
+  moduleProblem?: string
+  /** otto/mamoru#652: the same two of the account's Safe on another chain that this operator watches, by chain id: the one on Ethereum. */
+  recoveryWatchElsewhere?: Record<number, Pick<AccountState, 'recoveryWatch' | 'moduleProblem'>>
   accountKey: string
   ctx: AccountContext
   /**
    * otto/mamoru#512: the recovery file this operator set as guardian of the home Safe's recovery module (relayed, after
-   * creation). From then on no Safe of the account on another chain is set up (sibling, remote): it would hold no guardian.
+   * creation), or a guardian it found on that Safe. From then on no Safe of the account on another chain is set up (sibling,
+   * remote): it would hold no guardian. `proof` (otto/mamoru#615): what Mamoru checked before it sent the setup at this Safe nonce,
+   * the file's own signature or a Safe of people the owner trusts; it counts while its address is on the Safe. Without it the
+   * guardian was found there, by an operator or before this was kept: nobody has shown Mamoru whose it is. An account created with
+   * its file has a record only for the team's Safe beside it.
    */
-  guardian?: { address: string; at: string; pending?: { nonce: string } }
+  /** With every Safe in reach, one that is not on the home any more goes from here when two providers say so, and one that Mamoru did not set up comes here so too. */
+  guardian?: { address: string; at: string; pending?: { nonce: string }; proof?: { kind: 'file' | 'safe'; nonce: string } }
+  /**
+   * otto/mamoru#613 (spec 018 RC-14): the guardians that came on a Safe of the account or left it, each with the nonce that Safe has to be past for
+   * a read to be from after that, and when it was noted. A read of two providers that is not past one of the last two minutes says nothing
+   * (Operator.pastEveryMove). `by`: a removal that is about to be sent, with the nonce it spends, which holds at that very nonce for as long as it
+   * can still run, until two providers show the Safe past it; a set-up of ours that is there now, with the nonce it spent; what this operator's own
+   * node did not show any more in a look; what two providers agreed on. These say nothing after the two minutes, and there is one of each kind
+   * for a guardian. With every Safe in reach, also one that this node shows and that no record names (`found`), which keeps a Safe
+   * elsewhere from being made until two providers say whether it is there, however long that takes: then it is off the list, or `settled`, not there,
+   * for as long as this node shows it.
+   */
+  guardianMoves?: { chainId: number; safe: string; address: string; nonce: string; at: string; by: 'removal' | 'setup' | 'look' | 'found' | 'two'; settled?: true }[]
+  /**
+   * otto/mamoru#615: the guardians on the home that are, or were when they were first seen, a Safe of the team. What says at the start
+   * that one of them is in no MAMORU_TEAM_SAFE* any more (`teamSafesLost`).
+   */
+  teamGuardians?: string[]
+  /** otto/mamoru#615: the file it was created with (`ctx.guardian`) left the home, by two providers: that key there again is one that was found. */
+  creationFileLeft?: true
+  /**
+   * otto/mamoru#613 (spec 018 RC-14): whether that file is still on the home is not known: two recovery modules are on there, and it is not
+   * among the guardians of the one that is read. Not `creationFileLeft`, which stays for good: it goes with that mark, or when two providers
+   * read the file there after that. `nonce`: of the home, when it was last read so (absent: written before this was kept). What an older read
+   * shows does not end it.
+   */
+  creationFileUnsure?: { nonce?: string }
+  /**
+   * otto/mamoru#613 (spec 018 RC-14): the recovery files that each Safe of the account has had. Only added to. One that is here and is not
+   * on that Safe now has left it: it may have signed a recovery that anybody who has it can send once the file is a guardian again, so it
+   * is never set up again. `found`: nobody had shown Mamoru whose it was when it was taken off. `gone`: it was not there, or its module was
+   * off, when that Safe was last read, for what is shown while it cannot be read; what may be set up never depends on it. `sent`: nobody has
+   * seen it there, and its set-up was sent with this nonce of the Safe: it was there once the Safe is past it, and never before.
+   */
+  filesHad?: { address: string; chainId: number; safe: string; found?: true; gone?: true; sent?: string }[]
+  /** otto/mamoru#613: the changes of guardians that the relayer paid for on Ethereum on one day (UTC). */
+  ethereumGuardianSends?: { day: string; sent: number }
   /** Registry trust calls already ran on this Safe (first activation). */
   trusted: boolean
   active: boolean

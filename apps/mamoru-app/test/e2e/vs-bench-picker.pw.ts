@@ -30,6 +30,8 @@ test('the token picker: one width for every token, keyboard and focus', async ({
     }
     await expect(token).toHaveAttribute('data-value', t)
     await expect(token).toHaveAttribute('aria-expanded', 'false')
+    // Its picture is still leaving (lib/pop.ts).
+    await expect(page.locator('.tr-bmenu')).toHaveCount(0)
     const b = await box()
     expect(b.over).toBe(false)
     expect(b.page).toBe(false)

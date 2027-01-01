@@ -35,6 +35,12 @@ export function assertionOf(body: Record<string, unknown>): AssertionBody | null
   return { credentialId, authenticatorData, clientDataJSON, signature }
 }
 
+/** The key that must have signed, its signature counter, and where that counter is kept. */
+export type SigningKey = { x: string; y: string; count: number; advance: (count: number) => Promise<boolean> }
+
+/** The passkey the account was created with. */
+const creationKey = (db: Db, row: AccountRow): SigningKey => ({ x: row.passkey_x, y: row.passkey_y, count: row.passkey_sign_count ?? 0, advance: (n) => advanceSignCount(db, row.account_key, n) })
+
 /**
  * Verifies `a` as the owner of `row` (null when no account matches). Every call does the same work whatever is wrong:
  * the claims are evaluated and one P-256 verification runs (against the decoy key when there is no row), so a caller
@@ -46,19 +52,20 @@ export async function verifyOwner(
   a: AssertionBody,
   expected: Expected,
   row: AccountRow | null,
-  /** otto/mamoru#497: where this credential's counter is kept when it is not the account's own (a recovered passkey). */
-  advance: (count: number) => Promise<boolean> = (count) => advanceSignCount(db, row!.account_key, count),
+  /** otto/mamoru#497, #613: the key that signs for the account when it is not the one it was created with. */
+  by: SigningKey | null = row && creationKey(db, row),
 ): Promise<{ account: AccountRow | null; why: string | null }> {
   const claims = await checkClaims(a, expected)
-  const verified = await verifyP256(row ? { x: row.passkey_x, y: row.passkey_y } : DECOY_KEY, claims.signed, a.signature)
-  const account: AccountRow | null = row && verified ? row : null
+  const key = row && by
+  const verified = await verifyP256(key ?? DECOY_KEY, claims.signed, a.signature)
+  const account: AccountRow | null = key && verified ? row : null
   let why: string | null = claims.reason ?? (account ? null : row ? 'signature' : 'credential')
-  if (!why && account) {
+  if (!why && account && key) {
     // Signature counter (WebAuthn 7.2 step 22). Synced passkeys always report 0 and are accepted. Once a counter was
     // seen, it must increase: one that does not is a second copy of the authenticator, and that assertion is refused.
     const seen = signCountOf(a.authenticatorData)
-    const stored = account.passkey_sign_count ?? 0
-    if ((seen !== 0 || stored !== 0) && !(seen > stored && (await advance(seen)))) {
+    const stored = key.count
+    if ((seen !== 0 || stored !== 0) && !(seen > stored && (await key.advance(seen)))) {
       console.warn(`signin: signature counter did not increase for account ${account.account_key} (stored ${stored}, got ${seen})`)
       why = 'sign count'
     }

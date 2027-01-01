@@ -1,4 +1,4 @@
-import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
+import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, NAMED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
 import type { Db } from './env.ts'
 
 /**
@@ -9,7 +9,8 @@ import type { Db } from './env.ts'
 
 type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 
-const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
+/** A table or column a migration not applied yet would have added. */
+export const missingSchema = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope (`scopable` in packages/policy/src/ops-flags.ts). Every other flag ignores the `accounts` column. */
 export { SCOPABLE_FLAGS }
@@ -38,7 +39,11 @@ const allOff = (): OpsFlagState => ({ flags: allFlagsOff(), scopedFlags: {} })
  *
  * Scope of a scopable flag (otto/mamoru#217), from its rows in id order: the newest row's `accounts` when set (`*` =
  * everyone, else a list); when NULL it INHERITS the previous non-NULL scope, so an /ops flip (which writes NULL)
- * never silently widens a scoped flag. No scope ever set: everyone.
+ * never silently widens a scoped flag. No scope ever set: everyone. A flag of NAMED_ACCOUNT_FLAGS: only the accounts its newest row
+ * names, else off.
+ *
+ * otto/mamoru#613: `second_passkey_live` on without its schema (secondPasskeySchema) reads as off here, so everyone has one
+ * reading of it: sign-in, approvals, the flags that need it (scopedOn) and what the operators are sent.
  */
 export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
   const out = allOff()
@@ -46,11 +51,11 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
   try {
     rows = (await db.prepare(`SELECT flag, enabled, accounts FROM ops_flag_changes ORDER BY id`).all<FlagRow>()).results
   } catch (e) {
-    if (!missingTable(e)) throw e
+    if (!missingSchema(e)) throw e
     try {
       rows = (await db.prepare(`SELECT flag, enabled FROM ops_flag_changes ORDER BY id`).all<FlagRow>()).results
     } catch (e2) {
-      if (missingTable(e2)) return out
+      if (missingSchema(e2)) return out
       throw e2
     }
   }
@@ -69,11 +74,55 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
       continue
     }
     if (!on) continue
+    if (NAMED_ACCOUNT_FLAGS.includes(name)) {
+      // otto/mamoru#615: the accounts this very change names, or it is off.
+      const named = parseScope(r.accounts).filter((x) => ![SCOPE_EVERYONE, 'prod', 'beta'].includes(x))
+      if (named.length) out.scopedFlags[name] = named
+      continue
+    }
     const s = scope.get(flag) ?? null
     out.flags[name] = s === null
     out.scopedFlags[name] = s
   }
+  if (out.flags.second_passkey_live) out.flags.second_passkey_live = await secondPasskeySchema(db)
   return out
+}
+
+/** The triggers of migration 0056: one credential id, one account, refused by D1 itself. */
+const CREDENTIAL_GUARDS = [
+  'accounts_credential_once',
+  'accounts_credential_once_update',
+  'onboarding_pending_credential_once',
+  'onboarding_pending_credential_once_update',
+  'second_passkeys_credential_once',
+  'second_passkeys_credential_once_update',
+  'second_passkeys_verified_kept',
+  'guardian_recovery_credential_once',
+  'guardian_recovery_credential_once_update',
+]
+
+/**
+ * Whether migrations 0055 and 0056 are applied, all of them: without them the flag has nothing to work with, for sign-in,
+ * sessions, approvals and the count of signers alike. The way back of 0056 leaves its column, so the view and each trigger
+ * are asked for as well: without one of them D1 would take a credential id named twice, whether the way back stopped halfway
+ * or the trigger was dropped by hand. Asked of the schema, so an empty table answers the same. Any other failure throws.
+ */
+async function secondPasskeySchema(db: Db): Promise<boolean> {
+  try {
+    const there = await db
+      .prepare(`SELECT a.session_epoch, a.session_owners, a.session_owners_block, p.sign_count, p.verified_at, p.backup_eligible, p.backed_up, (SELECT credential_id FROM credential_names LIMIT 0) AS named,
+        (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND name IN (${CREDENTIAL_GUARDS.map(() => '?').join(', ')})) AS guards
+        FROM (SELECT 1) LEFT JOIN accounts a ON 0 LEFT JOIN second_passkeys p ON 0`)
+      .bind(...CREDENTIAL_GUARDS)
+      .first<{ guards: number }>()
+    if (there?.guards === CREDENTIAL_GUARDS.length) return true
+    console.error('second_passkey_live is on without every trigger of migration 0056: read as off')
+    return false
+  } catch (e) {
+    if (!missingSchema(e)) throw e
+    console.error('second_passkey_live is on without migrations 0055 and 0056: read as off')
+    return false
+  }
 }
 
 /**
@@ -144,6 +193,9 @@ export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: read
 }
 
 export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: AccountScopeRef): boolean {
+  // otto/mamoru#613 (spec 018 RC-50): without these two the passkey a recovery installs could neither sign in nor approve.
+  // The operator's inScope reads it the same way.
+  if (flag === 'guardian_recovery' && !(state.flags.second_passkey_live && scopedOn(state, 'approve_any_passkey', account))) return false
   if (state.flags[flag]) return true
   const scope = state.scopedFlags[flag]
   if (!scope) return false
@@ -154,18 +206,21 @@ export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: Accoun
 }
 
 /**
- * otto/mamoru#497: whether this account may start (and see) a recovery with its recovery file. On for everyone, or on with
- * the account's key or Safe address in its scope. A failed read answers false: closed.
+ * otto/mamoru#497: which accounts of `env` may start a recovery with its recovery file there, from one read of the flags. On prod
+ * only while the flag is on for everyone; on beta also those named one by one, by account key or Safe address. Null when it is
+ * offered to nobody there, or the flags cannot be read: closed.
  */
-export async function guardianRecoveryFor(db: Db, account: AccountScopeRef): Promise<boolean> {
+export async function guardianRecoveryOffered(db: Db, env: 'prod' | 'beta'): Promise<((account: AccountScopeRef) => boolean) | null> {
   let state: OpsFlagState
   try {
     state = await readOpsFlagState(db)
   } catch (e) {
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
-    return false
+    return null
   }
-  return scopedOn(state, 'guardian_recovery', account)
+  const open = state.flags.guardian_recovery || (env === 'beta' && !!state.scopedFlags.guardian_recovery?.length)
+  if (!state.flags.second_passkey_live || !open) return null
+  return (account) => account.env === env && scopedOn(state, 'guardian_recovery', account)
 }
 
 export async function readOpsFlags(db: Db): Promise<Record<OpsFlagName, boolean>> {

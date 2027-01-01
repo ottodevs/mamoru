@@ -112,6 +112,19 @@ describe('navigation releases the page', () => {
     expect(told).toBe(1)
   })
 
+  test('before the first load has ended, a load of the same path keeps what is open, and one of another path closes it', () => {
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/?signin=true'] }))
+    // The router knows no page to come from until then, and says of every load that the path changed.
+    const first = (to: string) => router.emit({ type: 'onBeforeNavigate', ...(change(to, to) as object), fromLocation: undefined, pathChanged: true } as never)
+    first('/?signin=true')
+    const { win } = fakeWindow(10)
+    lockScroll(win)
+    first('/')
+    expect(scrollLockHolds()).toBe(1)
+    first('/history')
+    expect(scrollLockHolds()).toBe(0)
+  })
+
   test('a search-only change keeps the drawer open', () => {
     const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
     const { win } = fakeWindow(10)

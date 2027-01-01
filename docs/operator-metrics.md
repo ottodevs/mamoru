@@ -49,7 +49,10 @@ account keys are shortened to 8 chars. Example (values illustrative):
     "accounts": { "known": 14, "active": 9, "armed": 1 },
     // Spec 006: null without MAMORU_SETTINGS_URL. Else the engine settings versions applied, their source
     // (d1, last-known-good, default), the last pull and error, and any env knob forced as an emergency override.
-    "settings": { "url": "https://app.mamoru.lol", "source": "d1", "lastPullAt": "…", "lastError": null, "versions": [{ "id": 3, "env": "prod", "canary": false, "template": "…", "hash": "…" }], "override": [] },
+    "settings": { "url": "https://app.mamoru.lol", "source": "d1", "lastPullAt": "…", "lastError": null, "versions": [{ "id": 3, "env": "prod", "canary": false, "template": "…", "hash": "…" }], "override": [],
+      // otto/mamoru#617: what owners chose (spec 019). known false: no list was ever accepted, so no account buys. problem:
+      // why the last list, or an entry of it, was not taken (the choices held stay). Both page ops once.
+      "strategies": { "known": true, "choices": 2, "problem": null } },
     "gasReserveLow": 1,
     // otto/mamoru#245 (#277): null without the Monad bridge leg. From its journal, no RPC: raw USDC in flight and how many
     // burns, the oldest in-flight burn's age, reverts of in-flight mints, burns past their deadline (engine setting
@@ -99,7 +102,7 @@ account keys are shortened to 8 chars. Example (values illustrative):
   ],
   // otto/mamoru#26: every known account's approval as the operator holds it (Operator.authorizationsSnapshot).
   "authorizations": [
-    { "account": "3f9a7c21", "active": true, "policyId": "conservador-live-v2", "policyVersion": "2", "pools": ["pool:USDC/cbBTC/500", "pool:WETH/USDC/3000"], "validUntil": "2026-11-01T00:00:00.000Z", "grants": [{ "grant": "enter-swap:pool:USDC/cbBTC/500", "usedBps": 1200 }], "capUsdc": 2000, "capSource": "override", "signedCapUsdc": 1000, "holds": [], "deactivated": null }
+    { "account": "3f9a7c21", "active": true, "policyId": "conservador-live-v2", "policyVersion": "2", "pools": ["pool:USDC/cbBTC/500", "pool:WETH/USDC/3000"], "validUntil": "2026-11-01T00:00:00.000Z", "grants": [{ "grant": "enter-swap:pool:USDC/cbBTC/500", "usedBps": 1200 }], "capUsdc": 2000, "capSource": "override", "signedCapUsdc": 1000, "holds": [], "deactivated": null, "strategy": { "choice": { "id": 7, "strategy": "vault", "policyId": null, "kept": false }, "runs": "vault", "finished": true } }
   ]
 }
 ```
@@ -131,6 +134,10 @@ account keys are shortened to 8 chars. Example (values illustrative):
   not have the block). A rejected range is read whole by the next provider; when none is accepted the
   review fails with `OBS_RPC_UNAVAILABLE`. A rising `no_witness` means reviews are failing for lack of a
   second provider that answers.
+- **History capped** (`rpc.historyCapped`, by purpose then provider label, since boot, in memory only,
+  otto/mamoru#608, Base only): history ranges (more than 4 requests of that provider) of the principal scan that a
+  provider with a quota was not asked for, because the scan had spent `MAMORU_HISTORY_CAP` requests there this hour or
+  the range is wider than that. See `docs/process/rpc-providers.md`.
 - **Provider states and budgets** (otto/mamoru#418, #420): `rpc.providers` lists each provider of each proxy by
   host-free label as `ok`, `burst_limited` (10 s), `failing` (30 s) or `exhausted` (until its quota resets);
   `rpc.quota` keeps the exhausted ones with their next recheck. `rpc.budget` has one row per endpoint (`scope: endpoint`, with the first 8 hex of its id as `endpoint` and `removed: true` when it is no longer configured but used this cycle: its own use, and its cap when its label has one) and one per provider domain with a cap (`scope: domain`: the sum of its endpoints) in its
@@ -214,6 +221,17 @@ account keys are shortened to 8 chars. Example (values illustrative):
   also when a raised cap is refused; `emergency`: `MAMORU_CAP_USDC` or the local settings file), the cap the held
   grants were signed for, SESSION_* holds, and the otto/mamoru#140 deactivation code. Never a session key,
   permission id, signature or grant body. Mirrored into D1 like `opsRecent`, field by field.
+- **`authorizations[].strategy`** (otto/mamoru#617, spec 019 ST-08): what the owner chose and how far it is. `choice`: the
+  row held for the account, null without one; `kept`: the last settings body did not bring it, so it runs from an earlier
+  one or from disk; a strategy of `unread` is an entry the operator could not read. `runs`: what the engine decides with:
+  `vault`, `policy`, `none` (no choice: the account's policy, as before) or `unknown`. An `unknown` account buys nothing,
+  and its engine then holds with `DECIDE_ENTRY_PAUSED_SCHEDULED`, the code of a paused bucket. `finished`: the account got
+  to what was chosen. For `vault`: no position outside USDC/USDT and no volatile token worth its own exit, and no USDC a
+  vault deposit would take; USDC over the account's cap does not count, USDC a full vault cannot take does. It is written
+  down once and stays until the next choice, so a later deposit does not undo it. For `policy` on `70 / 30`
+  (otto/mamoru#618) the same, but for the bitcoin it holds: its amount was fixed for this choice and what is left of it is
+  not worth a buy. `waits`, only while there is one: bitcoin left to buy or to sell that waits, the reason code of the last
+  review and since when; after a day ops is told once. null: an operator that reads no choices, or an older one.
 - **Relayer balance** is cached 60s so a metrics poll never adds RPC load.
 - **Bounded cardinality**: a method outside the fixed CU table (`eth_call`, `eth_getLogs`, ...) folds
   into an `"other"` method bucket instead of creating a new permanent one, and provider labels beyond

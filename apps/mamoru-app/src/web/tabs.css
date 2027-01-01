@@ -2,7 +2,11 @@
    tab-, pf-pulse, hist-tools/chips/dl/foot/count and wc-idle-l1/l2 are styled here only. */
 
 /* The dot next to POSITIONS (money moving) and HISTORY (new since the last visit). */
-.main-tabs a { position: relative; }
+.main-tabs, .main-tabs a { position: relative; }
+/* otto/mamoru#634: one line for the whole bar, which goes from tab to tab (components/tabs.tsx places it: 100 px wide, scaled). */
+.tab-mark { position: absolute; left: 0; bottom: 0; width: 100px; height: 2px; transform-origin: 0 0; background: var(--color-emerald); pointer-events: none; transition: transform 260ms var(--e-out); }
+.main-tabs:has(> .tab-mark) a[aria-current="page"] { border-bottom-color: transparent; }
+@media (prefers-reduced-motion: reduce) { .tab-mark { transition: none; } }
 .tab-dot { position: absolute; top: .2rem; right: -.7rem; width: 7px; height: 7px; border-radius: 50%; background: var(--color-emerald); font-style: normal; }
 
 /* Phone: the tabs leave the top bar for a fixed bar at the bottom (icon + label); the top bar keeps the mark and LOG OUT. */
@@ -14,6 +18,8 @@
   .tab-bar a { flex: 1; position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 0; font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; text-decoration: none; color: var(--color-stone); -webkit-tap-highlight-color: transparent; }
   .tab-bar a[aria-current="page"] { color: var(--color-ink); }
   .tab-bar a[aria-current="page"]::after { content: ''; position: absolute; top: -7px; left: 30%; right: 30%; height: 2px; background: var(--color-emerald); }
+  .tab-bar:has(> .tab-mark) a::after { display: none; }
+  .tab-bar .tab-mark { top: -1px; bottom: auto; background: linear-gradient(var(--color-emerald) 0 0) center / 40% 100% no-repeat; }
   .tab-bar a:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: -2px; }
   .tab-bar .tab-dot { top: 2px; right: calc(50% - 18px); }
   /* otto/mamoru#542: the bar lives in <body> (portal), so the page reserves its height whenever the bar is on screen. */
@@ -41,7 +47,7 @@
 .pf-pulse-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .pf-pulse-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--color-emerald); box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-emerald) 15%, transparent); animation: progress-pulse 1.6s ease-in-out infinite; }
 .pf-pulse-go { margin-left: auto; flex: none; white-space: nowrap; font-size: 13px; letter-spacing: .12em; color: var(--color-ink); text-decoration: none; border-bottom: 1px solid var(--color-ink); }
-.pf-pulse-go:hover { color: var(--color-emerald); border-bottom-color: var(--color-emerald); }
+@media (hover: hover) and (pointer: fine) { .pf-pulse-go:hover { color: var(--color-emerald); border-bottom-color: var(--color-emerald); } }
 .pf-pulse-go:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 @media (prefers-reduced-motion: reduce) { .pf-pulse-dot { animation: none; } }
 /* otto/mamoru#549: the dot pulses only while Mamoru acts; steady green when everything works, steady stone while money or a position waits. */
@@ -63,16 +69,16 @@
 .hist-chips { display: flex; flex-wrap: wrap; gap: 10px; }
 .hist-chips button { all: unset; cursor: pointer; padding: 6px 14px; border: 1px solid #c9c1af; border-radius: 999px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--color-muted); }
 .hist-chips button.on { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-paper); }
-.hist-chips button:not(.on):hover { border-color: var(--color-ink); color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .hist-chips button:not(.on):hover { border-color: var(--color-ink); color: var(--color-ink); } }
 .hist-dl { all: unset; cursor: pointer; flex: none; display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); }
-.hist-dl:hover:not(:disabled) { text-decoration: underline; }
+@media (hover: hover) and (pointer: fine) { .hist-dl:hover:not(:disabled) { text-decoration: underline; } }
 .hist-dl:disabled { opacity: .45; cursor: not-allowed; }
 .hist-chips button:focus-visible, .hist-dl:focus-visible, .history-panel .hist-foot .hist-more:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
 .history-panel .hist-foot { margin-top: 16px; }
 /* otto/mamoru#517 (prototype v26f): SEE MORE ↓ and SHOW LESS ↑ side by side, the same underlined ink label. */
 .history-panel .hist-mores { display: flex; align-items: center; gap: 28px; }
 .history-panel .hist-foot .hist-more { all: unset; cursor: pointer; display: inline-block; font-family: var(--font-mono); font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); border-bottom: 1px solid var(--color-stone); padding-bottom: 2px; }
-.history-panel .hist-foot .hist-more:hover { border-bottom-color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .history-panel .hist-foot .hist-more:hover { border-bottom-color: var(--color-ink); } }
 .hist-count { margin: 6px 0 0; font-family: var(--font-mono); font-size: 12px; color: var(--color-stone); }
 @media (max-width: 759px) {
   .hist-tools { flex-direction: column; align-items: flex-start; gap: 12px; }
@@ -85,18 +91,25 @@
 
 /* otto/mamoru#517 (6, mock v26): one loading look on every tab, the same skeleton and shimmer; the content then fades in
    the same way on each (Stats' .sx-body included). */
-.tab-skel { display: flow-root; margin-top: 22px; }
+/* A screen of it at least, as what comes in its place: the footer is under the fold from the first frame, and stays there. */
+.tab-skel { display: flow-root; min-height: 100svh; margin-top: 22px; }
+/* otto/mamoru#634: the room of the band this account had here last time, until this visit's reads say whether there is one. */
+.band-room { box-sizing: border-box; padding: 4px 0 16px; }
+.band-room i { display: block; height: 100%; }
+/* Anything that is there already takes its place. */
+.frame-wrap > :not(dialog, [hidden]) ~ .band-room { display: none; }
+@media (max-width: 759px) { .band-room { padding: 0 0 14px; } }
 .tab-skel i { display: block; height: 16px; margin: 14px 0; }
 /* otto/mamoru#519: one figure not read yet (FigSkeleton) takes the same shimmer; its slot sets the size. */
 .tab-skel-fig { display: inline-block; vertical-align: middle; width: 4.5em; height: .8em; }
-.tab-skel i, .tab-skel-fig { border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: tab-shimmer 1.3s ease-in-out infinite; }
+.tab-skel i, .band-room i, .tab-skel-fig { border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: tab-shimmer 1.3s ease-in-out infinite; }
 .tab-skel i:nth-child(1) { width: 38%; }
 .tab-skel i:nth-child(2) { width: 72%; }
 .tab-skel i:nth-child(3) { width: 56%; }
 .tab-skel i.big { width: auto; height: 180px; }
 @keyframes tab-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 @keyframes tab-in { from { opacity: 0; } to { opacity: 1; } }
-.home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: tab-in .35s ease both; }
+.home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: tab-in .2s ease; }
 @media (prefers-reduced-motion: reduce) {
-  .tab-skel i, .tab-skel-fig, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
+  .tab-skel i, .band-room i, .tab-skel-fig, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
 }

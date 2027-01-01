@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { PriceDivergenceLeg, PriceDivergenceWarning } from '@mamoru/domain'
-import { httpClient } from '../../src/web/api/client.ts'
+import { ApiRequestError, httpClient } from '../../src/web/api/client.ts'
 import { fixtureClient, fixtureDivergence } from '../../src/web/fixtures/client.ts'
 import {
   acceptancePayload,
@@ -13,7 +13,7 @@ import {
   waitLabel,
   withdrawAnywayLabel,
 } from '../../src/web/lib/price-divergence.ts'
-import { recoverFromStaleDivergence, withAcceptance } from '../../src/web/lib/owner-flow.ts'
+import { planIsStale, recoverFromStaleDivergence, withAcceptance } from '../../src/web/lib/owner-flow.ts'
 
 const swapBack: PriceDivergenceWarning = {
   code: 'PRICE_DIVERGENCE',
@@ -533,5 +533,14 @@ describe('price divergence: fixture wiring (backward compatible when the operato
     expect(BigInt(leg.fairAmount) - BigInt(leg.minAmount)).toBe(BigInt(leg.shortfall))
     expect(d1.shortfallUsdc).toBe(leg.shortfall)
     expect(d1.quoteId).not.toBe(d2.quoteId)
+  })
+})
+
+describe('what asks for a new plan (otto/mamoru#155, otto/mamoru#618)', () => {
+  test('a price past the accepted one, and bitcoin the engine traded meanwhile; nothing else', () => {
+    const refused = (code: string) => planIsStale(new ApiRequestError(409, { error: 'x', code }))
+    expect(['PRICE_DIVERGENCE_STALE', 'HOLD_STALE'].map(refused)).toEqual([true, true])
+    expect(['OWNER_OP_SETTLING', 'STRATEGY_STALE'].map(refused)).toEqual([false, false])
+    expect(planIsStale(new Error('HOLD_STALE'))).toBe(false)
   })
 })

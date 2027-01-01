@@ -1,5 +1,5 @@
 // otto/mamoru#508: the Worker's rebuild of the operator's prepare for the guardian of a V4 remote: the remote is the one
-// the row's keys give, the guardian is the row's, the transaction is exactly the guardian setup of that remote.
+// the row's keys give, its guardians are the ones the home holds, the transaction is exactly the guardian setup of that remote.
 import { describe, expect, test } from 'bun:test'
 import { getAddress, toHex, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
@@ -7,7 +7,7 @@ import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { safeTxHashOf } from '@mamoru/account/backup-owner'
-import { guardianSetupTx } from '@mamoru/account/guardian'
+import { guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { v4RemoteFromSpec } from '@mamoru/account/remote'
@@ -15,6 +15,7 @@ import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../../packages/scenarios
 import { preparedRemoteGuardianMismatch } from '../../src/api/accounts/guardian.ts'
 import { upsertRemoteSleeve } from '../../src/api/remote.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+import { modulesAnswer } from './recovery-modules.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
@@ -44,29 +45,40 @@ const presign = () => {
 
 describe('Worker check of the remote guardian prepare (#508)', () => {
   test('passes exactly the presign, the setup at a nonce, and present/blocked with nothing to sign', () => {
-    expect(preparedRemoteGuardianMismatch(row, presign())).toBeNull()
+    expect(preparedRemoteGuardianMismatch(row, presign(), [FILE])).toBeNull()
     const tx = guardianSetupTx(remote, FILE, 4n, { registry: monadRegistry })
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'setup', tx: txJson(tx), safeTxHash: safeTxHashOf(remote, 143, tx) })).toBeNull()
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'setup', tx: txJson(tx), safeTxHash: safeTxHashOf(remote, 143, tx) }, [FILE])).toBeNull()
     const { tx: _t, safeTxHash: _h, ...bare } = presign()
-    expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'present' })).toBeNull()
-    expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'blocked', reason: 'RECOVERY_PENDING' })).toBeNull()
+    expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'present' }, [FILE])).toBeNull()
+    expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'blocked', reason: 'RECOVERY_PENDING' }, [FILE])).toBeNull()
+  })
+
+  test('the file of the creation alone is enough while it is one of those to take, and no longer', () => {
+    expect(preparedRemoteGuardianMismatch({ ...row, guardian: FILE }, presign(), [FILE, OTHER])).toBeNull()
+    expect(preparedRemoteGuardianMismatch({ ...row, guardian: FILE }, presign(), [OTHER])).toBe('another guardian')
+    expect(preparedRemoteGuardianMismatch({ ...row, guardian: null }, presign(), [FILE, OTHER])).toBe('another guardian')
   })
 
   test('refuses another remote, guardian, transaction, hash or step', () => {
-    expect(preparedRemoteGuardianMismatch({ ...row, guardian: null } as unknown as AccountRow, presign())).toBe('no guardian')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), guardian: OTHER })).toBe('another guardian')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), offer: { chainId: 143, address: OTHER, spec } })).toBe('not the remote of these keys')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), offer: { chainId: 143, address: remote, spec: { ...spec, sessionKey: OTHER } } })).toBe('not the remote of these keys')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), remote: OTHER })).toBe('another remote')
+    expect(preparedRemoteGuardianMismatch(row, presign(), [])).toBe('no guardian')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), guardian: OTHER }, [FILE])).toBe('another guardian')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), offer: { chainId: 143, address: OTHER, spec } }, [FILE])).toBe('not the remote of these keys')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), offer: { chainId: 143, address: remote, spec: { ...spec, sessionKey: OTHER } } }, [FILE])).toBe('not the remote of these keys')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), remote: OTHER }, [FILE])).toBe('another remote')
     const wrong = v4RemoteGuardianTx({ address: remote }, [SIGNER], OTHER, monadRegistry)
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), tx: txJson(wrong) })).toBe('not the remote guardian setup alone')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), tx: { ...presign().tx, nonce: '1' } })).toBe('not the remote guardian setup alone')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), safeTxHash: `0x${'00'.repeat(32)}` })).toBe('safeTxHash')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), tx: txJson(wrong) }, [FILE])).toBe('not the remote guardian setup alone')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), tx: { ...presign().tx, nonce: '1' } }, [FILE])).toBe('not the remote guardian setup alone')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), safeTxHash: `0x${'00'.repeat(32)}` }, [FILE])).toBe('safeTxHash')
     const send: { to: Address; data: Hex; operation: 0; nonce: bigint } = { to: OTHER, data: '0x', operation: 0, nonce: 4n }
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'setup', tx: txJson(send), safeTxHash: safeTxHashOf(remote, 143, { ...send, value: 0n }) })).toBe('not the remote guardian setup alone')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'present' })).toBe('a transaction where none is signed')
-    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'other' })).toBe('another step')
-    expect(preparedRemoteGuardianMismatch(row, null)).toBe('no body')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'setup', tx: txJson(send), safeTxHash: safeTxHashOf(remote, 143, { ...send, value: 0n }) }, [FILE])).toBe('not the remote guardian setup alone')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'present' }, [FILE])).toBe('a transaction where none is signed')
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'other' }, [FILE])).toBe('another step')
+    expect(preparedRemoteGuardianMismatch(row, null, [FILE])).toBe('no body')
+    // The home was not read: what says that there is nothing to sign passes, and nothing else.
+    const { tx: _, safeTxHash: __, ...bare } = presign()
+    expect(preparedRemoteGuardianMismatch(row, { ...bare, step: 'present' }, null)).toBeNull()
+    expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'present' }, null)).toBe('a transaction where none is signed')
+    for (const step of ['presign', 'setup', 'other']) expect(preparedRemoteGuardianMismatch(row, { ...presign(), step }, null)).toBe('a transaction for guardians that were not read')
   })
 })
 
@@ -93,7 +105,12 @@ describe('the remote guardian prepare after a confirmed owner change (#508)', ()
       const tx = v4RemoteGuardianTx({ address: r }, set, FILE, monadRegistry)
       return Response.json({ chainId: 143, remote: r, guardian: FILE, step: 'presign', tx: txJson(tx), safeTxHash: v4RemoteGuardianHash({ address: r, chainId: 143 }, set, FILE, monadRegistry), offer: { chainId: 143, address: r, spec: sp } })
     }
-    const h = harness(() => new Date('2026-12-04T10:00:00Z'), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+    /** Its home holds the file, as both providers say. */
+    const chainFetch = async (_url: string, init: RequestInit) => {
+      const { id, params } = JSON.parse(String(init.body)) as { id: number; params: [{ data: Hex }] }
+      return Response.json({ jsonrpc: '2.0', id, result: modulesAnswer(params[0].data, { [RECOVERY_MODULE.toLowerCase()]: { guardians: [FILE] } }) })
+    }
+    const h = harness(() => new Date('2026-12-04T10:00:00Z'), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://one.test/rpc,https://two.test/rpc' }, operatorFetch, chainFetch })
     const res = await register(h, PASSKEY_A)
     const cookie = sessionCookie(res)
     const acc = (await res.json()) as { accountKey: string; address: Address }

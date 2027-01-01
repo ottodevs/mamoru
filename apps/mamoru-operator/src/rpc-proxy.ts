@@ -6,12 +6,13 @@ import { finalMarginBlocks, LATEST_QUIET_MS, ReadCache, blockParam as pinnedBloc
 
 const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'])
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
-import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
+import { HyperSyncError, hypersyncDead, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
 import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
+import { HISTORY_CAP_REQUESTS, HISTORY_CAPPED, HISTORY_CAPPED_CODE, HISTORY_TOO_WIDE, HistoryCap, isHistory, type HistoryCapConfig, type HistoryTake } from './history-cap.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -32,6 +33,21 @@ export const BASE_PUBLIC_FALLBACKS = 'https://base-rpc.publicnode.com,https://ba
  * block is an error: no anchor. A fork (loopback upstream) is one node: its own answer.
  */
 export const FLEET_ANCHOR_METHOD = 'mamoru_fleetAnchor'
+
+/**
+ * otto/mamoru#624: one read asked of two trusted providers of different operators, each on its own, for what is written for
+ * good (stranded.ts): `params: [{ method, params }]`, the answers of both as they came. With fewer than two operators that
+ * answer, an error. A fork (loopback upstream) is one node: its own answer.
+ */
+export const TWO_PROVIDERS_METHOD = 'mamoru_twoProviders'
+const TWO_PROVIDERS_READS = new Set(['eth_getBlockByNumber', 'eth_getTransactionReceipt', 'eth_call'])
+
+/**
+ * otto/mamoru#652: one read of the trusted provider with that label, and of no other: whoever asks compares what each one says. Its error is
+ * the answer. Loopback only: `params: [{ provider, method, params }]`, answered with the result of that read.
+ */
+export const ONE_PROVIDER_METHOD = 'mamoru_oneProvider'
+export const ONE_PROVIDER_READS: ReadonlySet<string> = new Set(['eth_getBlockByNumber', 'eth_getCode', 'eth_call'])
 
 type Env = Record<string, string | undefined>
 
@@ -227,7 +243,7 @@ const TRUSTED_LOG_MAX_REQUESTS = 4n
 /** Calls whose answer decides nothing: a signed transaction is the same bytes whoever relays it. Any provider may take them. */
 const ANY_PROVIDER = new Set(['eth_sendRawTransaction'])
 
-function isLoopback(url: string): boolean {
+export function isLoopback(url: string): boolean {
   const h = new URL(url).hostname
   return h === '127.0.0.1' || h === 'localhost' || h === '[::1]'
 }
@@ -430,6 +446,14 @@ export type RpcProxyOptions = {
    * of every provider by requests broke all Monad observations (a provider's table range, drpc 10000, is not its plan's).
    */
   keyedLogMaxRequests?: bigint
+  /**
+   * otto/mamoru#608: the history cap (history-cap.ts). A provider with a quota (a budget in the counters, #601, or a keyed
+   * fallback), wherever it sits (upstream, trusted, fallback), spends at most this many requests on history ranges per
+   * capped purpose (HISTORY_PURPOSES) per window, and the search for a lost op on any provider; one that cannot take a range ends the walk over the providers,
+   * and the read fails (never an empty list). Absent or null: no cap (the side proxies, tests). The boot passes
+   * historyCapFor(chain) to the main proxy: Base and Monad. A loopback upstream (a fork) is never capped.
+   */
+  historyCap?: HistoryCapConfig | null
   /** Review of #398: an eth_getLogs request's deadline (default LOGS_REQUEST_MS, 50 s). */
   logsRequestMs?: number
   /**
@@ -455,6 +479,8 @@ export type RpcProxyOptions = {
   quotaResetDays?: Record<string, number>
   /** otto/mamoru#420: read weights by label or domain; default MAMORU_RPC_WEIGHTS (else 1 each). */
   weights?: Record<string, number>
+  /** otto/mamoru#652: these of the trusted ones start no read, whatever weight their domain has: a paid one of the same company keeps its own. */
+  spare?: readonly string[]
   /**
    * otto/mamoru#420: what is left of each provider's monthly budget, by domain, to weigh the read spread with. Default:
    * the budgets `metrics` counts (MAMORU_RPC_MONTHLY_BUDGET); null, or no metrics: the configured weights alone.
@@ -722,13 +748,38 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   /** otto/mamoru#420: each trusted provider's read weight, by its label first, then its domain; 1 when not named. */
   const weightTable = opts.weights ?? weightsFromEnv()
+  const spare = new Set((opts.spare ?? []).map(sameUrlKey))
   const weightOf = (url: string): number => {
+    if (spare.has(sameUrlKey(url))) return 0
     const label = labelOf(url).toLowerCase()
     return weightTable[label] ?? weightTable[domainOfLabel(label)] ?? 1
   }
   const random = opts.random ?? Math.random
   const budgetOf =
     opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (label: string, now: number, endpoint: string) => metrics.budgetLeft(label, now, endpoint) : null
+  /**
+   * otto/mamoru#608: the history cap, and the providers it binds: those whose plan a history read could drain, i.e. one
+   * the budget counters hold a budget for (the upstream on Base: MAMORU_RPC_MONTHLY_BUDGET infura.io), or a keyed fallback.
+   * Read on every range, not only at start.
+   */
+  const historyCap = opts.historyCap ? new HistoryCap(opts.historyCap) : null
+  // A budget counter that throws binds the provider (fails closed): the cap is never silently off.
+  const quotaBound = (url: string, now: number): boolean => {
+    if (trustedFallbacks.includes(url)) return true
+    if (!budgetOf) return false
+    try {
+      return budgetOf(labelOf(url).toLowerCase(), now, idOf(url)) !== null
+    } catch {
+      return true
+    }
+  }
+  /** otto/mamoru#608: a history range `component` did not ask of `url`: counted, and said once per window in the journal. */
+  const noteCapped = (component: Component, p: LogProvider, why: Exclude<HistoryTake, 'ok'>, now: number) => {
+    const label = labelOf(p.url)
+    if (metrics && typeof metrics.recordHistoryCapped === 'function') safeMetrics(() => metrics.recordHistoryCapped(component, label))
+    if (historyCap!.firstCapped(component, label, now))
+      console.log(`[rpc] ${proxyName}: history reads of ${component} capped on ${label} (${historyCap!.most(component, p.logRange)} requests a window${why === 'too_wide' ? `; a range wider than that is never read from it` : `, until ${new Date(historyCap!.until(now)).toISOString()}`}); refused, never answered empty`)
+  }
   /** otto/mamoru#420: each provider's standing in its budget; none when unknown, and a counter that throws never stops a read. */
   const standingOf = (url: string, now: number): BudgetLeft | null => {
     if (!budgetOf) return null
@@ -764,6 +815,15 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const hyperSpotBlocks = opts.hypersyncSpotBlocks ?? wholeFromEnv('MAMORU_HYPERSYNC_SPOT_BLOCKS', 10)
   // The upstream keeps its setting (Alchemy or MAMORU_LOG_RANGE: chunks of maxLogRange); every other provider has its own range.
   const logProviders = logSources.map((url, i) => ({ url, logRange: i === 0 && chunkLogs ? maxLogRange : logRangeOf(url, logRanges) }))
+  // otto/mamoru#608: which providers the history cap binds, said once at start; a bound provider with no known log range
+  // counts every range as one request (never history), and an upstream with no budget is not bound at all.
+  if (historyCap) {
+    const now = Date.now()
+    const bound = logProviders.filter((p) => quotaBound(p.url, now))
+    console.log(`[rpc] ${proxyName}: history cap ${historyCap.requests} requests an hour for ${Object.entries(historyCap.purposes).map(([p, on]) => (on !== 'quota' ? `${p} on every provider, at least ${HISTORY_CAP_REQUESTS} and what reads ${on} hours of the chain` : `${p} on ${bound.map((b) => labelOf(b.url)).join(', ') || 'no provider'}`)).join('; ')}`)
+    if (!local && !quotaBound(upstream, now)) console.warn(`[rpc] ${proxyName}: the upstream ${labelOf(upstream)} has no budget (MAMORU_RPC_MONTHLY_BUDGET): history reads capped by quota are not capped on it`)
+    for (const p of bound) if (!Number.isFinite(p.logRange)) console.warn(`[rpc] ${proxyName}: ${labelOf(p.url)} has no known log range (MAMORU_LOG_RANGES): every range counts as one request there, never history`)
+  }
   async function post(url: string, body: unknown, timeoutMs = providerTimeoutMs): Promise<{ status: number; json: any; retryAfter: string | null }> {
     if (opts.shadow && [body].flat().some((b) => shadowRefuses((b as { method?: unknown } | null)?.method))) throw new Error(SHADOW_REFUSAL)
     asked()
@@ -1088,6 +1148,11 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       const component = caller.getStore() ?? 'unlabelled'
       safeMetrics(() => tail.compare(sel, from, to, logs, component))
     }
+    // otto/mamoru#547: the journal's answer below the window, compared with the providers' (journal in shadow).
+    if (tail && tail.journalMode === 'shadow' && sel && sel.address.length) {
+      const component = caller.getStore() ?? 'unlabelled'
+      safeMetrics(() => tail.compareJournal(sel, from, to, logs as unknown[], component))
+    }
     return logs
   }
   /** otto/mamoru#500: receipts already checked against a keyed provider (txHash|blockHash), for the tail's answers. */
@@ -1101,7 +1166,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    */
   async function fromTail(sel: Selection, filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
     const t = tail!
-    if (t.answer(sel, from, to, false) === 'ahead' && t.near(to)) await t.catchUp(opts.tailCatchUpMs ?? TAIL_CATCH_UP_MS)
+    if (t.answer(sel, from, to, false) === 'ahead' && t.near(to, sel, from)) await t.catchUp(opts.tailCatchUpMs ?? TAIL_CATCH_UP_MS)
     let got = t.answer(sel, from, to)
     if (typeof got === 'string') return null
     if (got.length) {
@@ -1164,6 +1229,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    */
   async function hyperRange(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
     const component = caller.getStore()
+    // otto/mamoru#606: a token HyperSync refused (expired, invalid) is not asked again: straight to the providers.
+    if (hypersyncDead(hyper!.token)) return null
     const finalized = await finalizedBlock(deadline)
     if (finalized === null) {
       if (process.env.MAMORU_RPC_LOG) console.log('[rpc] eth_getLogs hypersync: finalized block unknown; read from the RPC providers')
@@ -1222,13 +1289,23 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       .map((p, i) => { const n = requests(p); return { p, i, n, t: tier(p, n) } })
     // Where set, never the keyed fallback for a range that takes it many requests (#367).
     const cap = opts.keyedLogMaxRequests
-    const order = live(cap === undefined ? allowed : allowed.filter((x) => !trustedFallbacks.includes(x.p.url) || x.n <= cap), (x) => x.p.url).sort((a, b) => a.t - b.t || (a.n === b.n ? a.i - b.i : a.n < b.n ? -1 : 1))
+    const keyed = cap === undefined ? allowed : allowed.filter((x) => !trustedFallbacks.includes(x.p.url) || x.n <= cap)
+    const order = live(keyed, (x) => x.p.url).sort((a, b) => a.t - b.t || (a.n === b.n ? a.i - b.i : a.n < b.n ? -1 : 1))
     let last: any = order.length ? null : allSpent(allowed.map((x) => x.p.url), null).error
     // What the caller is told when nothing is accepted: a range that was read but not witnessed says more than a provider being down.
     let unwitnessed: any = null
     // The one request of a minute that asks a spent provider again (see `live`) is one pass, as in raw().
     const probing = order.length === 1 && allowed.every((x) => quota.down(x.p.url))
-    for (const [k, { p }] of (probing ? order : [...order, ...order]).entries()) {
+    // otto/mamoru#608: for a capped purpose (history-cap.ts says which, and where), a history range spends the window of a provider before
+    // that provider is asked (history-cap.ts). One whose window cannot take it ends the walk: the providers after it are
+    // not asked, as the uncapped order asks them only when it fails, so the cap never moves a read to a provider that
+    // order would not have accepted there. Nothing asked: refused, -32002. Providers asked before it: their own error.
+    const component = caller.getStore() ?? 'unlabelled'
+    const capAt = Date.now()
+    let stopped: { label: string; why: Exclude<HistoryTake, 'ok'>; n: bigint; most: number; at: number } | null = null
+    const tried = new Set<string>()
+    for (const [k, x] of (probing ? order : [...order, ...order]).entries()) {
+      const { p } = x
       if (k === order.length && Date.now() + 250 < deadline) await Bun.sleep(250)
       const label = labelOf(p.url)
       try {
@@ -1236,6 +1313,18 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
           last ??= { code: -32603, message: 'eth_getLogs: no provider answered within the request deadline' }
           break
         }
+        // Charged on every pass: each is that many requests.
+        if (!(local && p.url === upstream) && historyCap?.binds(component, x.n, () => quotaBound(p.url, capAt))) {
+          const now = Date.now()
+          const took = historyCap.take(component, label, x.n, p.logRange, now)
+          if (took !== 'ok') {
+            // A second pass that stops at a provider already asked on the first is not a range the cap kept from it.
+            if (!tried.has(p.url)) noteCapped(component, p, took, now)
+            stopped = { label, why: took, n: x.n, most: historyCap.most(component, p.logRange), at: now }
+            break
+          }
+        }
+        tried.add(p.url)
         const logs = await verifiedLogs(p, filter, from, to, seen, k < order.length ? retryWindow : null, deadline)
         if (metrics) safeMetrics(() => metrics.recordLogRange(label, 'accepted'))
         return logs
@@ -1246,6 +1335,15 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         if (metrics) safeMetrics(() => (metrics.recordLogRange(label, reason), logProviders.length > 1 && metrics.recordFallback(label, 'eth_getLogs')))
         if (process.env.MAMORU_RPC_LOG) console.log(`[rpc] eth_getLogs ${label} rejected (${reason}): ${providerWords(last?.message).slice(0, 120)}`)
       }
+    }
+    if (stopped && tried.size === 0) {
+      const { label, why, n, most, at } = stopped
+      const message =
+        why === 'too_wide'
+          ? `eth_getLogs: ${HISTORY_CAPPED} for ${component} on ${label}: ${n} requests, ${HISTORY_TOO_WIDE} of ${most}; never read from it`
+          : `eth_getLogs: ${HISTORY_CAPPED} for ${component} on ${label} until ${new Date(historyCap!.until(at)).toISOString()}: not read, ask again then`
+      // -32002 (resource unavailable), not 429: a client asking again at once (viem retries a 429) finds the window spent.
+      throw Object.assign(new Error(message), { rpc: { code: HISTORY_CAPPED_CODE, message } })
     }
     last = unwitnessed ?? last
     throw Object.assign(new Error(String(last?.message ?? 'upstream unavailable')), { rpc: { code: typeof last?.code === 'number' ? last.code : -32603, message: String(last?.message ?? 'upstream unavailable') } })
@@ -1318,6 +1416,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         periodMs: tailCfg.periodMs,
         windowBlocks: tailCfg.windowBlocks,
         store: tailCfg.store,
+        journal: tailCfg.journal ?? null,
         name: proxyName,
         keyed: {
           hash: (n) => caller.run('tail', () => one('eth_getBlockByNumber', [hex(n), false])).then((b: any) => (typeof b?.hash === 'string' ? b.hash : null)),
@@ -1328,6 +1427,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
               const b: any = await one('eth_getBlockByNumber', ['safe', false])
               return typeof b?.number === 'string' && /^0x[0-9a-fA-F]+$/.test(b.number) ? BigInt(b.number) : null
             }),
+          // otto/mamoru#547: the archive fill reads nothing above it.
+          finalized: () => caller.run('tail', () => finalizedBlock(Date.now() + 10_000)),
         },
       })
   /** otto/mamoru#499: without a configured chain id, the first chain id a trusted provider answered (it never changes). */
@@ -1384,16 +1485,48 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     return r
   }
+  /** Two trusted providers of different operators; a fork's own node. */
+  const independent = (what: string): string[] => {
+    const first = trusted[0]!
+    const second = trusted.find((u) => !sameOperator(u, first))
+    if (!local && second === undefined) throw Object.assign(new Error(`no second trusted provider of another operator ${what}`), { rpc: { code: -32603, message: `no independent trusted provider ${what}` } })
+    return local ? [first] : [first, second!]
+  }
+  /**
+   * otto/mamoru#624: TWO_PROVIDERS_METHOD. One that does not answer gives its place to the next trusted provider of a third
+   * operator; what one does answer, null too, is never replaced by the answer of another.
+   */
+  async function twoProviders(msg: Req): Promise<unknown> {
+    try {
+      const { method, params } = (msg.params?.[0] ?? {}) as { method?: unknown; params?: unknown }
+      if (typeof method !== 'string' || !TWO_PROVIDERS_READS.has(method) || !Array.isArray(params)) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'not a read two providers are asked for' } }
+      const places = independent('to ask').length
+      const left = trusted.filter((u, i) => trusted.findIndex((v) => sameOperator(u, v)) === i)
+      const answer = (): Promise<unknown> => ask(left.shift()!, method, params).catch((e) => (left.length ? answer() : Promise.reject(e)))
+      return { jsonrpc: '2.0', id: msg.id, result: await Promise.all(Array.from({ length: places }, answer)) }
+    } catch (e) {
+      return { jsonrpc: '2.0', id: msg.id, error: (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] } }
+    }
+  }
+  /** otto/mamoru#652: ONE_PROVIDER_METHOD. One that is out of its quota is asked again as often as when all of them are (`live`). */
+  async function oneProvider(msg: Req): Promise<unknown> {
+    const { provider, method, params } = (msg.params?.[0] ?? {}) as { provider?: unknown; method?: unknown; params?: unknown }
+    const url = trusted.find((u) => labelOf(u) === provider)
+    if (!url || typeof method !== 'string' || !ONE_PROVIDER_READS.has(method) || !Array.isArray(params)) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'not a read of one provider' } }
+    if (!live([url], (u) => u).length) return allSpent([url], msg.id)
+    try {
+      return { jsonrpc: '2.0', id: msg.id, result: await ask(url, method, params) }
+    } catch (e) {
+      return { jsonrpc: '2.0', id: msg.id, error: (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] } }
+    }
+  }
   /** otto/mamoru#534: FLEET_ANCHOR_METHOD. */
   async function fleetAnchor(msg: Req): Promise<unknown> {
     try {
       const p = (msg.params?.[0] ?? {}) as { number?: unknown; lag?: unknown }
       const lag = typeof p.lag === 'number' && Number.isSafeInteger(p.lag) && p.lag >= 0 ? BigInt(p.lag) : 0n
       const n = typeof p.number === 'string' && /^0x[0-9a-fA-F]{1,16}$/.test(p.number) ? BigInt(p.number) : (await head(false)) - lag
-      const first = trusted[0]!
-      const second = trusted.find((u) => !sameOperator(u, first))
-      if (!local && second === undefined) throw Object.assign(new Error('no second trusted provider of another operator to agree on an anchor'), { rpc: { code: -32603, message: 'no independent trusted provider for an anchor' } })
-      const urls = local ? [first] : [first, second!]
+      const urls = independent('for an anchor')
       const blocks = await Promise.all(urls.map((u) => ask(u, 'eth_getBlockByNumber', [hex(n), false])))
       if (blocks.some((b) => !b || typeof b.hash !== 'string')) return { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `a trusted provider does not have block ${n} yet` } }
       for (const [i, b] of blocks.entries()) remember(urls[i]!, b)
@@ -1407,6 +1540,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   async function serve(msg: Req, seen: Witnessed): Promise<unknown> {
     trace(msg)
     if (msg.method === FLEET_ANCHOR_METHOD) return fleetAnchor(msg)
+    if (msg.method === TWO_PROVIDERS_METHOD) return twoProviders(msg)
+    if (msg.method === ONE_PROVIDER_METHOD) return oneProvider(msg)
     // otto/mamoru#419: every provider this proxy uses proved `chainId` before its first request (see onChain): the
     // answer is known, and asking for it again (observe() does on every review) proves nothing more.
     // A send drops every kept latest answer before it goes out and quiets the layer until it is settled (read-cache.ts).

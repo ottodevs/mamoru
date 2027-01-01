@@ -344,6 +344,15 @@ describe('release: the remote Safe sends savings home', () => {
     expect(d.reason).toBe('DECIDE_RELEASE')
   })
 
+  test('with the strategy of its home not known it still sends them home, and enters nothing (otto/mamoru#617)', () => {
+    const p = { ...sleeveEnginePolicy(liveWmonUsdcMonadV6), strategy: 'unknown' as const }
+    const asked = live({ balances: { USDC: 10_000_000n, WMON: 0n }, release: { amount: 4_000_000n, chainId: 8453 } })
+    expect(decide(asked, p).proposal).toMatchObject({ kind: 'bridge_out', chainId: 8453, amount: 4_000_000n })
+    const idle = live({ balances: { USDC: 10_000_000n, WMON: 0n } })
+    expect(decide(idle, sleeveEnginePolicy(liveWmonUsdcMonadV6)).proposal?.kind).toBe('enter_swap')
+    expect(decide(idle, p).proposal).toBeNull()
+  })
+
   test('without the release the same Safe enters the pool as before', () => {
     const d = decide(live({ balances: { USDC: 10_000_000n, WMON: 0n } }), liveWmonUsdcMonadV6)
     expect(d.proposal?.kind).toBe('enter_swap')

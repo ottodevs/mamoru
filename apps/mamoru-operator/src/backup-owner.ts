@@ -9,13 +9,15 @@
 // The threshold stays 1 and nothing here touches a guard or a module: the passkey still signs everything alone, and a
 // withdrawal is never blocked by this change.
 import { randomBytes } from 'node:crypto'
-import { decodeFunctionResult, getAddress, isAddress, isAddressEqual, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { getAddress, isAddress, isAddressEqual, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { secondsToBlocks, type Address, type OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
-import { browserOwnerSignature, verifyOwnerSignature } from '@mamoru/account/live'
+import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { createSignerTx, execCall, resolveApprover, signerSeen, UNREAD, type Approver } from './approver.ts'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, changeLanded, followerBackup, isAddOwnerOnly, isOwnerChangeOnly, planBackupOwner, planRemoveOwner, readSafe, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type OwnerChange, type OwnerClient, type FollowerBackup, type SafeTarget, type VerifiedBackup } from '@mamoru/account/backup-owner'
 import { guardianMethods, readGuardian, type GuardianClient } from '@mamoru/account/guardian'
+import { guardiansThatCount } from '@mamoru/account/security'
 
 /** How long a prepared backup add can be signed. */
 export const BACKUP_PREPARE_TTL_MS = 5 * 60_000
@@ -30,6 +32,10 @@ export class BackupOwnerRefusal extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** The transaction it is about, when one was sent. */
+    readonly txHash?: Hex,
+    /** That one was mined and undone: it changed nothing. */
+    readonly undone?: true,
   ) {
     super(message)
     this.name = 'BackupOwnerRefusal'
@@ -111,7 +117,7 @@ export type InFlightStore = {
   clear(accountKey: string): void
 }
 
-type Prepared = { prepareId: string; accountKey: string; safe: Address; backup: Address; tx: SafeTx; safeTxHash: Hex; owners: Address[]; expectedOwners: Address[]; expires: number; change: OwnerChange }
+type Prepared = { prepareId: string; accountKey: string; safe: Address; backup: Address; tx: SafeTx; safeTxHash: Hex; owners: Address[]; expectedOwners: Address[]; expires: number; change: OwnerChange; /** Of a removal: the Safe as it would be after it, for the account rule. */ left?: Parameters<typeof guardianMethods>[0] }
 
 const changeOf = (rec: { backup: Address; op?: 'remove' }) => ({ op: rec.op === 'remove' ? ('remove' as const) : ('add' as const), owner: rec.backup })
 
@@ -128,6 +134,8 @@ export type BackupRelayDeps = {
   send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   /** otto/mamoru#498: the persisted add in flight per account. */
   inFlight: InFlightStore
+  /** otto/mamoru#615: the guardian is a Safe of the team that does not count now: no way back to count on when a signer goes. */
+  uncounted: (guardian: string) => boolean
   now?: () => number
   /** otto/mamoru#539: blocks under the head an add in flight is read at (default: BACKUP_CONFIRM_SECONDS of this chain). */
   confirmations?: bigint
@@ -140,6 +148,13 @@ export type BackupAccount = {
   safe: Address
   role: SafeTarget['role']
   webauthn: { x: bigint; y: bigint }
+  /** otto/mamoru#613: the key that approves, when the account may approve with any of its passkeys. Absent: `webauthn`, the creation passkey. */
+  approver?: { x: bigint; y: bigint }
+  /**
+   * otto/mamoru#615: whether a guardian of the account is one nobody has shown Mamoru whose it is (`foundGuardians` of a status).
+   * It is never the way back that stays, and it can always be taken off. Absent: not said, and none is.
+   */
+  found?: (guardian: string) => boolean
   /**
    * otto/mamoru#508: runs right before the send, after the simulation: a following Safe's operator reads the home's owners
    * on Base again and throws (a BackupOwnerRefusal) when they are not the set this add ends with. Nothing is sent then.
@@ -183,8 +198,20 @@ export class BackupOwnerRelay {
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
   }
 
+  /** Spec 018 RC-33: the account's prepares go with the signers that asked for them. */
+  forget(accountKey: string): void {
+    for (const [id, p] of this.prepared) if (p.accountKey === accountKey) this.prepared.delete(id)
+  }
+
   private get ownerClient(): OwnerClient {
     return this.deps.client as unknown as OwnerClient
+  }
+
+  /** Spec 018 RC-03, RC-05: the signer of this change, an owner of the Safe as just read; `create`: its proxy has no code here yet. */
+  private async signerOf(account: BackupAccount, owners: readonly Address[]): Promise<Approver> {
+    const c = await resolveApprover(this.deps.client, account.webauthn, account.approver, owners, this.deps.registry)
+    if (c.refusal) refuse(c.refusal.status, c.refusal.code, c.refusal.message)
+    return c as Approver
   }
 
   async prepare(account: BackupAccount, body: BackupPrepareBody): Promise<BackupOwnerToSign> {
@@ -197,6 +224,7 @@ export class BackupOwnerRelay {
     const read = await readSafe(this.ownerClient, account.safe)
     if (read.kind === 'unread') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'BACKUP_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
+    const { signer } = await this.signerOf(account, read.kind === 'safe' ? read.owners : [])
     // otto/mamoru#508: a Safe that follows the home adds the home's newest owner, already proven when the home took it:
     // only that owner, and only so this Safe ends with the home's set in the home's order (checked below).
     const verified = account.role === 'home' ? await this.checkProof(account.safe, backup, body) : this.follower(backup, intended!)
@@ -205,7 +233,7 @@ export class BackupOwnerRelay {
     if (intended && read.owners.some((o) => isAddressEqual(o, backup)) && !sameOwners(read.owners, intended)) {
       refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe does not hold the same owners, in the same order, as your Safe on Base: nothing was prepared')
     }
-    const [step] = planBackupOwner([target], [read], verified, this.deps.registry).steps
+    const [step] = planBackupOwner([target], [read], verified, this.deps.registry, signer.address).steps
     if (!step || step.kind === 'present') refuse(409, 'BACKUP_PRESENT', 'this backup is already an owner here')
     if (step!.kind === 'blocked') refuse(409, 'BACKUP_BLOCKED', `nothing can be added here (${step!.reason})`)
     if (step!.kind !== 'add') refuse(409, 'BACKUP_BLOCKED', 'nothing can be added here')
@@ -219,14 +247,16 @@ export class BackupOwnerRelay {
 
   /**
    * otto/mamoru#594: the removal of one owner, the other owner change this relay sends: `removeOwner(prev, owner, 1)` from
-   * the Safe to itself, built here from a fresh read. Never the passkey signer, and never one that leaves this Safe
+   * the Safe to itself, built here from a fresh read. Never the owner that signs it, and never one that leaves this Safe
    * without two methods (two owners, or one and the recovery file's guardian on this chain): read here, fail closed. A
    * Safe that follows the home must end with the home's set (`intendedOwners`), as for an add.
    */
   private async prepareRemove(account: BackupAccount, body: BackupPrepareBody): Promise<BackupOwnerToSign> {
     if (typeof body.remove !== 'string' || !isAddress(body.remove, { strict: false })) refuse(400, 'BAD_REQUEST', 'the signer to remove is not an address')
     const owner = getAddress(body.remove as string)
-    if (isAddressEqual(owner, address('SafeWebAuthnSharedSigner', this.deps.registry))) refuse(409, 'SIGNER_REMOVE_SELF', 'the passkey that signs cannot remove itself')
+    // otto/mamoru#613: with another passkey approving, the one the account was created with is removed like any other owner
+    // (a stolen first passkey). With none named it is the one that signs.
+    if (!account.approver && isAddressEqual(owner, address('SafeWebAuthnSharedSigner', this.deps.registry))) refuse(409, 'SIGNER_REMOVE_SELF', 'the passkey that signs cannot remove itself')
     const intended = Array.isArray(body.intendedOwners) && body.intendedOwners.length >= 1 && body.intendedOwners.length <= 10 && body.intendedOwners.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (body.intendedOwners as string[]).map((o) => getAddress(o)) : null
     if (body.intendedOwners !== undefined && !intended) refuse(400, 'BAD_REQUEST', 'the owner set is not a list of addresses')
     if (account.role !== 'home' && !intended) refuse(409, 'BACKUP_HOME_FIRST', 'remove the signer on Base first')
@@ -235,28 +265,35 @@ export class BackupOwnerRelay {
     if (g.kind === 'unread') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (g.kind === 'none') refuse(409, 'BACKUP_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
     const read = g as Extract<typeof g, { kind: 'safe' }>
+    const { signer } = await this.signerOf(account, read.owners)
     // A recovery that waits ends with its own owners: nothing is removed under it (the passkey cancels it first).
-    if (read.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
+    if (read.requests.length) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: account.role }
-    const step = planRemoveOwner(target, read, owner, this.deps.registry)
+    const step = planRemoveOwner(target, read, owner, this.deps.registry, signer.address)
     if (step.kind === 'absent') refuse(409, 'SIGNER_ABSENT', 'this signer is not on this Safe')
-    if (step.kind === 'blocked') refuse(409, step.reason === 'PASSKEY_SIGNER' ? 'SIGNER_REMOVE_SELF' : 'BACKUP_BLOCKED', `nothing can be removed here (${step.reason})`)
+    if (step.kind === 'blocked') refuse(409, step.reason === 'PASSKEY_SIGNER' ? 'SIGNER_REMOVE_SELF' : 'BACKUP_BLOCKED', step.reason === 'PASSKEY_SIGNER' ? 'the passkey that signs cannot remove itself' : `nothing can be removed here (${step.reason})`)
     const rm = step as Extract<typeof step, { kind: 'remove' }>
     if (intended && !sameOwners(rm.expectedOwners, intended)) refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was prepared')
     // The account rule on this Safe after the removal: one method can be lost and the rest still sign or recover.
-    if (!guardianMethods({ ...read, owners: rm.expectedOwners }).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+    const left = { ...read, owners: rm.expectedOwners }
+    this.stillRecovers(account, left)
     if (!isOwnerChangeOnly(rm.tx, account.safe, { op: 'remove', owner, prev: rm.prev })) throw new Error('backup-owner: the planned transaction is not the removal alone')
-    return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners)
+    return this.hold(account, { op: 'remove', owner, prev: rm.prev }, rm.tx, rm.safeTxHash, read.owners, rm.expectedOwners, left)
   }
 
-  private hold(account: BackupAccount, change: OwnerChange, tx: SafeTx, safeTxHash: Hex, owners: Address[], expectedOwners: Address[]): BackupOwnerToSign {
+  /** Asked at the prepare, at the send and once it is signed, with no read: the guardians on a Safe change only with its nonce, but the team's Safe can stop counting without it. */
+  private stillRecovers(account: Pick<BackupAccount, 'found'>, left: Parameters<typeof guardianMethods>[0]): void {
+    if (!guardianMethods(guardiansThatCount(left, (g) => this.deps.uncounted(g) || !!account.found?.(g))).ok) refuse(409, 'SIGNER_LAST_METHOD', 'removing this signer would leave this Safe with one way to sign and no way to recover: add another signer first')
+  }
+
+  private hold(account: BackupAccount, change: OwnerChange, tx: SafeTx, safeTxHash: Hex, owners: Address[], expectedOwners: Address[], left?: Prepared['left']): BackupOwnerToSign {
     this.sweep()
     if (this.prepared.size >= BACKUP_MAX_PREPARED) refuse(503, 'BACKUP_BUSY', 'too many approvals are waiting, try again in a minute')
     // One open prepare per account: a new one replaces the old (same nonce, the old signature would be stale anyway).
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + BACKUP_PREPARE_TTL_MS
-    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, backup: change.owner, tx, safeTxHash, owners, expectedOwners, expires, change })
+    this.prepared.set(prepareId, { prepareId, accountKey: account.accountKey, safe: account.safe, backup: change.owner, tx, safeTxHash, owners, expectedOwners, expires, change, ...(left ? { left } : {}) })
     return {
       prepareId,
       safe: account.safe,
@@ -287,29 +324,50 @@ export class BackupOwnerRelay {
     await this.notInFlight(account.accountKey)
     if (held.expires < this.now()) refuse(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
     if (!isOwnerChangeOnly(held.tx, account.safe, held.change) || safeTxHashOf(account.safe, this.deps.chainId, held.tx) !== held.safeTxHash) throw new Error('backup-owner: the held transaction changed')
+    // Which owner the approving passkey is depends on the Safe's owners now (spec 018 RC-03): read before its signature is checked.
+    const early = account.approver ? await readSafe(this.ownerClient, account.safe) : null
+    if (early && early.kind !== 'safe') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
+    const { signer, create } = await this.signerOf(account, early?.kind === 'safe' ? early.owners : [])
+    // The passkey that signs cannot remove itself, whichever one prepared the removal.
+    if (held.change.op === 'remove' && isAddressEqual(held.change.owner, signer.address)) refuse(409, 'SIGNER_REMOVE_SELF', 'the passkey that signs cannot remove itself')
     let signature: Hex
     try {
-      signature = browserOwnerSignature(body, held.safeTxHash, this.deps.registry)
+      signature = approvalSignature(body, held.safeTxHash, signer, this.deps.registry)
     } catch {
       refuse(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
     }
     // No quorum fallback here: the passkey's own check must say yes, or nothing is sent.
-    if (!(await verifyOwnerSignature(signature!, held.safeTxHash, account.webauthn, this.deps.registry))) refuse(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
+    if (!(await verifyApproval(signature!, held.safeTxHash, signer, this.deps.registry))) refuse(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
     // The Safe must be as it was prepared: same nonce, same owners.
-    const now = await readSafe(this.ownerClient, account.safe)
+    const now = early ?? (await readSafe(this.ownerClient, account.safe))
     if (now.kind !== 'safe') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
     const cur = now as Extract<typeof now, { kind: 'safe' }>
     const op = held.change.op === 'remove' ? { op: 'remove' as const } : {}
     if (changeLanded(cur.owners, held.change)) return { state: 'done', chainId: this.deps.chainId, safe: account.safe, backup: held.backup, owners: cur.owners, ...op }
     if (cur.nonce !== held.tx.nonce || !sameOwners(cur.owners, held.owners)) refuse(409, 'BACKUP_STALE', 'your Safe changed since this was prepared, tap again')
+    if (held.left) this.stillRecovers(account, held.left)
     const exec = execTransactionData(held.tx, signature!)
-    await this.simulate(account.safe, exec)
+    await this.simulate(account.safe, exec, create)
     if (account.beforeSend) await account.beforeSend(held.expectedOwners)
+    if (create) {
+      await this.createSigner(create)
+      // Time went by: the Safe as it is now, then the gate again, so nothing but the send itself comes after it.
+      await this.simulate(account.safe, exec)
+      if (account.beforeSend) await account.beforeSend(held.expectedOwners)
+    }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let signed = false
+    let refused: { why: unknown } | null = null
     this.sending.add(account.accountKey)
     try {
       sent = await this.deps.send({ to: account.safe, data: exec }, (hash, nonce) => {
+        // Nothing is waited for between this and the broadcast. When it throws nothing is recorded and nothing leaves.
+        try {
+          if (held.left) this.stillRecovers(account, held.left)
+        } catch (why) {
+          refused = { why }
+          throw why
+        }
         // Persisted before the transaction leaves: from here on it may land, and the owner-set lock stays taken until the
         // chain says whether it did (#498 P1-3).
         this.deps.inFlight.set(account.accountKey, { safe: account.safe, backup: held.backup, safeTxHash: held.safeTxHash, safeNonce: held.tx.nonce.toString(), hash, relayerNonce: nonce, at: new Date(this.now()).toISOString(), exec, ...op })
@@ -321,6 +379,7 @@ export class BackupOwnerRelay {
     } finally {
       this.sending.delete(account.accountKey)
     }
+    if (refused) throw (refused as { why: unknown }).why
     // Never signed: nothing left the relayer, nothing can land.
     if (!signed) refuse(502, 'BACKUP_SEND_FAILED', 'this signer change did not go through; nothing changed, try again')
     // Null: the minute tick settled it meanwhile; its outcome is kept for this hash. Mined but not yet BACKUP_CONFIRM_SECONDS
@@ -457,15 +516,27 @@ export class BackupOwnerRelay {
   }
 
   /** execTransaction must return true when the relayer calls it now; a revert or false refuses before anything is paid. */
-  private async simulate(safe: Address, data: Hex): Promise<void> {
+  private async simulate(safe: Address, data: Hex, create: ApprovingSigner | null = null): Promise<void> {
     let ok = false
     try {
-      const r = await this.deps.client.call({ account: this.deps.relayer(), to: safe, data })
-      ok = !!r.data && (decodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', data: r.data }) as boolean) === true
+      const ask = execCall(safe, data, create, this.deps.registry)
+      ok = ask.ok((await this.deps.client.call({ account: this.deps.relayer(), to: ask.to, data: ask.data })).data)
     } catch {
       ok = false
     }
     if (!ok) refuse(400, 'BACKUP_SIMULATION_FAILED', 'your Safe would not accept this signature now: nothing was sent')
+  }
+
+  /** otto/mamoru#613: the approving passkey's proxy, before the change it signs. It changes nothing on the Safe. */
+  private async createSigner(signer: ApprovingSigner): Promise<void> {
+    const sent = await this.deps.send(createSignerTx(signer, this.deps.registry), () => {}).catch((e) => {
+      // BridgeOut's refusals before the send (gas price, budget, the relayer's balance: an HttpError) say why by themselves.
+      if (typeof e?.status === 'number' && typeof e?.code === 'string') throw e
+      console.error('[backup-owner] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
+      return null
+    })
+    if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'this signer change did not go through; nothing changed, try again')
+    if (!(await signerSeen(this.deps.client, signer, this.deps.registry, this.sleep))) refuse(UNREAD.status, UNREAD.code, UNREAD.message)
   }
 
   private sweep(): void {

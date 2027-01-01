@@ -25,6 +25,7 @@ import { address, baseRegistry, entryPointV07Abi, erc20Abi } from '@mamoru/regis
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { P256_N } from '@mamoru/account/live'
+import { passkeyOwner } from '@mamoru/account/passkey-owner'
 import { userOpLogs, type PaymasterFields } from '@mamoru/account/userop'
 import { anvilBinary, assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
@@ -153,13 +154,13 @@ try {
     readonly name = 'fork-pimlico'
     tamper: Tamper = {}
     readonly quoted: GasPrice = { paymaster: pm, token: L1_USDC, exchangeRate: rate, postOpGas: 60_000n }
-    private config(sig: Hex): Hex {
+    private config(sig: Hex, until = Math.floor(Date.now() / 1000) + 3600): Hex {
       const t = this.tamper
       const flags = t.recipient ? 0x02 : 0x00
       return concat([
         numberToHex((1 << 1) | 1, { size: 1 }), // ERC-20 mode, any bundler
         numberToHex(flags, { size: 1 }),
-        numberToHex(Math.floor(Date.now() / 1000) + 3600, { size: 6 }),
+        numberToHex(until, { size: 6 }),
         numberToHex(0, { size: 6 }),
         L1_USDC,
         numberToHex(this.quoted.postOpGas, { size: 16 }),
@@ -180,10 +181,12 @@ try {
       return this.fields(this.config(`0x${'11'.repeat(65)}`))
     }
     async data(op: UserOperation<'0.7'>) {
-      const draft = { ...op, ...this.fields(this.config(`0x${'11'.repeat(65)}`)) }
+      // One expiry for what is signed and what is sent: a second may pass between the two.
+      const until = Math.floor(Date.now() / 1000) + 3600
+      const draft = { ...op, ...this.fields(this.config(`0x${'11'.repeat(65)}`, until)) }
       const hash = await l1.readContract({ address: pm, abi: pmAbi, functionName: 'getHash', args: [1, toPackedUserOperation(draft)] })
       const sig = await PM_SIGNER.signMessage({ message: { raw: hash } })
-      return this.fields(this.config(sig))
+      return this.fields(this.config(sig, until))
     }
     check(f: PaymasterFields, q: GasPrice) {
       checkPimlicoErc20(f, q, L1_USDC)
@@ -287,11 +290,16 @@ try {
     if (url.includes('/v2/messages/')) return Promise.resolve(attestation ? Response.json({ messages: [{ status: 'complete', ...attestation }] }) : Response.json({ error: 'Message not found' }, { status: 404 }))
     return fetch(url, init)
   }
+  /** otto/mamoru#613: the home's owners, which BridgeOut asks for while the Safe on Ethereum is not deployed: the creation ones here. */
+  const withHome = (b: BridgeOut) => {
+    b.homeOwnersNow = async (c) => c.owners as Address[]
+    return b
+  }
   /** A BridgeOut on the operator's own bundler; with `minter`, CCTP is offered and minted on the Base fork. */
   let flag = true
   const make = (o: { now?: () => number; minter?: boolean; bundlerUrl?: string; stateDir?: string; noPaymaster?: boolean } = {}) => {
     const aa = o.noPaymaster ? null : { bundler: o.bundlerUrl ? new L1Bundler(o.bundlerUrl, fetch, L1_BUNDLER_TIMEOUT_MS) : l1Bundler, paymaster: forkPm }
-    const b = new BridgeOut(l1, l1Relayer, o.stateDir ?? dir, fetcher, o.now ?? Date.now, undefined, () => flag, aa, o.minter ? { client: baseClient, relayer: baseRelayer } : null)
+    const b = withHome(new BridgeOut(l1, l1Relayer, o.stateDir ?? dir, fetcher, o.now ?? Date.now, undefined, () => flag, aa, o.minter ? { client: baseClient, relayer: baseRelayer } : null))
     guard = b.bundlerGuard()
     return b
   }
@@ -324,7 +332,7 @@ try {
   check((await code(bo.submit(ctx, browserSignChallenge(pa.safeTxHash, pb.prepareId)))) === 'BAD_SIGNATURE', 'a signature over another prepare\'s userOp: BAD_SIGNATURE')
   check((await l1.getTransactionCount({ address: l1Relayer.address })) === sentBefore, 'the relayer sent nothing for either')
   // The relayer path (#72, no paymaster): the same flag check at submit.
-  const rp0 = new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-relayer-')), fetcher, Date.now, undefined, () => flag)
+  const rp0 = withHome(new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-relayer-')), fetcher, Date.now, undefined, () => flag))
   const rpp = await rp0.prepare(ctx)
   flag = false
   check((await code(rp0.submit(ctx, browserSign(rpp)))) === 'BRIDGE_OFF', 'relayer path: flag turned off after prepare: BRIDGE_OFF')
@@ -436,7 +444,7 @@ try {
   for (const [rc, detail, want] of [[-32500, 'AA23 reverted', 'BRIDGE_FAILED'], [-32602, 'already known', 'unconfirmed'], [-32500, 'AA25 invalid account nonce', 'unconfirmed']] as const) {
     const rctx = newAccount(`refused${-rc}`)
     await fund(rctx.address, 100_000_000n)
-    const rbo = new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-refused-')), fetcher, Date.now, undefined, () => true, { bundler: new Refusing(rc, detail), paymaster: forkPm })
+    const rbo = withHome(new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-refused-')), fetcher, Date.now, undefined, () => true, { bundler: new Refusing(rc, detail), paymaster: forkPm }))
     const rp = await rbo.prepare(rctx)
     const got = await rbo.submit(rctx, browserSign(rp)).then((v) => v.route?.state ?? 'none', (e) => (e instanceof HttpError ? e.code : 'unexpected'))
     check(got === want && (await usdcAt(rctx.address)) === 100_000_000n, `bundler error ${rc} "${detail}": ${got}, USDC untouched`)
@@ -453,6 +461,61 @@ try {
   writeFileSync(file, JSON.stringify({ ...uj, routes: { ...uj.routes, [uctx.accountKey]: stuck(20) } }))
   check((await code(make().prepare(uctx))) === 'ok', 'unconfirmed, nonce unspent, 20 minutes old: the chain proves it did not run, a new move may start')
 
+  // otto/mamoru#613: another passkey of the account approves. Its proxy has no code on Ethereum and neither has the Safe:
+  // the signed userOp is simulated with the proxy created, then createSigner is paid, then the bundler gets it.
+  {
+    const k2 = new SoftwarePasskey(PASSKEY_SCALARS.a2)
+    const proxy = passkeyOwner(k2.x, k2.y).address
+    const saltNonce = BigInt(Date.now()) * 1000n + 613n
+    const both = [owners[0]!, proxy]
+    const kctx: AccountContext = { ...newAccount('second'), owners: both, saltNonce: saltNonce.toString(), address: counterfactualAddress(accountSetup(both, saltNonce, webAuthnSigner(passkey.x, passkey.y))) }
+    const byK2: AccountContext = { ...kctx, approver: { x: toHex(k2.x, { size: 32 }), y: toHex(k2.y, { size: 32 }) } }
+    await fund(kctx.address, AMOUNT)
+    const kdir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-second-'))
+    const second = () => {
+      const b = make({ stateDir: kdir })
+      b.approverOf = (c) => ({ creation: passkey, key: c.approver ? { x: BigInt(c.approver.x), y: BigInt(c.approver.y) } : passkey })
+      return b
+    }
+    let kbo = second()
+    const sentTxs = () => l1.getTransactionCount({ address: l1Relayer.address })
+    const hasCode = async (a: Address) => ((await l1.getCode({ address: a })) ?? '0x') !== '0x'
+    check(!(await hasCode(proxy)) && !(await hasCode(kctx.address)), 'second passkey: neither its proxy nor the account has code on Ethereum')
+    const txs0 = await sentTxs()
+    check((await code(kbo.submit(byK2, browserSign(await kbo.prepare(byK2))))) === 'BAD_SIGNATURE', 'second passkey named, first one signs: BAD_SIGNATURE')
+    // The paymaster stops accepting its signer between the prepare and the submit: handleOps would revert.
+    const signerSlot = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [PM_SIGNER.address, BigInt(slot)]))
+    const doomed = await kbo.prepare(byK2)
+    await lab.rpc('anvil_setStorageAt', [pm, signerSlot, numberToHex(0, { size: 32 })])
+    check((await code(kbo.submit(byK2, browserSign(doomed, k2)))) === 'BRIDGE_SIMULATION', 'a userOp the EntryPoint would refuse: BRIDGE_SIMULATION')
+    await lab.rpc('anvil_setStorageAt', [pm, signerSlot, numberToHex(1, { size: 32 })])
+    check((await sentTxs()) === txs0 && !(await hasCode(proxy)), 'nothing was paid for either: no proxy created, the relayer sent nothing')
+    const verify = async (tx: Hex) => {
+      // The limit covers the account's creation too.
+      const top = await lab.rpc<Frame>('debug_traceTransaction', [tx, { tracer: 'callTracer' }])
+      const find = (x: Frame, sel: string): string | undefined => (x.input?.startsWith(sel) ? x.gasUsed : x.calls?.map((c) => find(c, sel)).find(Boolean))
+      const [made, checked] = ['0x570e1a36', '0x19822f7c'].map((sel) => BigInt(find(top, sel) ?? '0x0')) as [bigint, bigint]
+      return checked && made + checked
+    }
+    const limit = (id: string) => (kbo as unknown as { prepared: Map<string, { userOp: { op: UserOperation<'0.7'> } }> }).prepared.get(id)!.userOp.op.verificationGasLimit
+    const kp = await kbo.prepare(byK2)
+    const limit1 = limit(kp.prepareId)
+    const k = await kbo.submit(byK2, browserSign(kp, k2))
+    check(k.route?.state === 'deposited' && (await sentTxs()) - txs0 === 2 && (await hasCode(proxy)) && (await hasCode(kctx.address)), `second passkey, everything still to create: ${k.route?.state}, two transactions (createSigner, handleOps)`)
+    const used1 = await verify((await opEvent(k.route!.userOpHash!))!.tx.transactionHash)
+    // The first one is filled on Base; the account is free for the next.
+    kbo = second()
+    check((await kbo.status(kctx)).route?.state === 'filled', 'second passkey: the first move is filled')
+    await fund(kctx.address, AMOUNT)
+    const kp2 = await kbo.prepare(byK2)
+    const limit2 = limit(kp2.prepareId)
+    const kk = await kbo.submit(byK2, browserSign(kp2, k2))
+    check(kk.route?.state === 'deposited' && (await sentTxs()) - txs0 === 3, `second passkey again: ${kk.route?.state}, one transaction`)
+    const used2 = await verify((await opEvent(kk.route!.userOpHash!))!.tx.transactionHash)
+    check(used1 > 0n && used1 < limit1 && used2 > 0n && used2 < limit2, `verification by the proxy: ${used1} of ${limit1} gas with the account created in it, ${used2} of ${limit2} after`)
+    guard = bo.bundlerGuard()
+  }
+
   // One account's move in flight does not queue another account behind it: BRIDGE_BUSY, its approval kept.
   const b1 = newAccount('busy1')
   const b2 = newAccount('busy2')
@@ -465,7 +528,7 @@ try {
       return super.send(op)
     }
   }
-  const bbo = new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-busy-')), fetcher, Date.now, undefined, () => true, { bundler: new Slow(bundler.url, fetch, L1_BUNDLER_TIMEOUT_MS), paymaster: forkPm })
+  const bbo = withHome(new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-busy-')), fetcher, Date.now, undefined, () => true, { bundler: new Slow(bundler.url, fetch, L1_BUNDLER_TIMEOUT_MS), paymaster: forkPm }))
   guard = bbo.bundlerGuard()
   const [q1, q2] = [await bbo.prepare(b1), await bbo.prepare(b2)]
   const first = bbo.submit(b1, browserSign(q1))
@@ -488,7 +551,7 @@ try {
     })
     bundlers.push(slow)
     const tdir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-timeout-'))
-    const tbo = new BridgeOut(l1, l1Relayer, tdir, fetcher, Date.now, undefined, () => true, { bundler: new L1Bundler(slow.url, fetch, 1_000), paymaster: forkPm })
+    const tbo = withHome(new BridgeOut(l1, l1Relayer, tdir, fetcher, Date.now, undefined, () => true, { bundler: new L1Bundler(slow.url, fetch, 1_000), paymaster: forkPm }))
     tguard = tbo.bundlerGuard()
     const t1 = newAccount('timeout1')
     const t2 = newAccount('timeout2')

@@ -1,9 +1,12 @@
 import { createContext, useContext } from 'react'
 import { isValidPriceDivergence } from '../lib/price-divergence.ts'
+import { noteApproval, passkeyHint } from '../lib/passkey-sign.ts'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import { withBuiltTeam } from '@mamoru/account/team-safe/built'
 import type { BackupProof } from '@mamoru/account/backup-owner'
-import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone } from '../lib/account-security.ts'
+import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone, SentWithBase } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
+import type { RecoveryClient } from '../lib/recovery-flow.ts'
 import type {
   ApiError,
   ApyView,
@@ -36,6 +39,11 @@ import type {
   SupportSignInRequest,
   SleeveView,
   StatsView,
+  StrategyChallenge,
+  StrategyChoice,
+  StrategyMoveRequest,
+  StrategyRequest,
+  StrategyView,
   TransferPlan,
   TransferRequest,
   WithdrawAsset,
@@ -46,8 +54,10 @@ import type {
 export type VsIdleView = {
   asOf: string | null
   totalUsd: number | null
-  netDeposited: { usd: number; status: 'complete' | 'partial' | 'none'; since?: string }
+  netDeposited: { usd: number; status: 'complete' | 'partial' | 'none'; since?: string; wait?: 'cover-behind' | 'movement' }
   since: string | null
+  /** otto/mamoru#633: the net is missing only because the operator's cover has not caught up with the last read: ask again shortly. */
+  wait?: 'cover-behind' | 'movement'
   breakdown: { feesUsd: number; priceMoveUsd: number | null; costsUsd: number; mamoruFeeUsd: number; netUsd: number | null } | null
   pendingUsd: number
   /** Per pool or vault: earned (net, USDC) and APR 30d (null: n/a). */
@@ -138,6 +148,13 @@ export type ApiClient = {
   stop(accountKey: string, sig: OwnerSignature): Promise<OpView>
   renewPrepare(accountKey: string): Promise<OwnerTxToSign>
   renew(accountKey: string, sig: OwnerSignature): Promise<OpView>
+  /** otto/mamoru#617: what the owner chose. `Keep`: "Keep my pools". A choice is an assertion over its challenge, or, the first `70 / 30`, a signed transaction (the two `Move`). */
+  strategy(accountKey: string): Promise<StrategyView>
+  strategyKeep(accountKey: string): Promise<StrategyView>
+  strategyChallenge(accountKey: string, choice: StrategyChoice): Promise<StrategyChallenge>
+  strategyChoose(accountKey: string, body: StrategyRequest): Promise<StrategyView>
+  strategyMovePrepare(accountKey: string, body: { policyId: string }): Promise<OwnerTxToSign>
+  strategyMove(accountKey: string, body: StrategyMoveRequest): Promise<OpView>
   /**
    * otto/mamoru#428 (spec 014), on the account's Safe on Monad (`accountKey` is that Safe's): the return home (revoke
    * Mamoru's sessions there and send its USDC to `home`, the owner's Safe on Base) and, where the engine cannot sell
@@ -165,42 +182,63 @@ export type ApiClient = {
   /** otto/mamoru#507: a backup owner (own wallet or second passkey) on the Base Safe: challenge, prepare, the passkey's submit. */
   backupOwnerChallenge(accountKey: string, body: { address: string; kind: 'wallet' | 'passkey' }): Promise<BackupChallenge>
   backupOwnerPrepare(accountKey: string, body: { nonce: string; proof: BackupProof }): Promise<BackupToSign>
-  backupOwner(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  backupOwner(accountKey: string, sig: OwnerSignature & { next?: SentWithBase[] }): Promise<BackupDone>
+  /** otto/mamoru#675: the account's other networks and what each still needs of the last signer change. It prepares nothing. */
+  signerNetworks(accountKey: string): Promise<SignerNetworks>
   /** otto/mamoru#508: the same add on the account's other Safes (Monad design C, Ethereum), once Base has it. */
   backupOwnerFollow(accountKey: string, body: { chainId: number }): Promise<FollowAnswer>
   backupOwnerFollowSubmit(accountKey: string, body: OwnerSignature & { chainId: number }): Promise<FollowDone>
   /** otto/mamoru#512: the passkey cancels a recovery that waits. */
   /** otto/mamoru#594: remove a signer from the account (Base home first; the other Safes follow through backupOwnerFollow). */
   signerRemovePrepare(accountKey: string, body: { owner: string }): Promise<BackupToSign>
-  signerRemove(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  signerRemove(accountKey: string, sig: OwnerSignature & { next?: SentWithBase[] }): Promise<BackupDone>
   guardianRemovePrepare(accountKey: string, body: { guardian: string }): Promise<GuardianToSign>
   guardianRemove(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
-  guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
+  /** `module`: the recovery module of the request the owner was shown; absent when only its end is known, which the answer then says. */
+  guardianCancelPrepare(accountKey: string, body: { module?: string }): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
+  /** otto/mamoru#497: what the recovery screens do with no session: its own chunk, loaded when they open. */
+  recovery(): Promise<RecoveryClient>
   /** otto/mamoru#512 (guardian_recovery): recovery requests pending on the owner's Safes, every chain. */
   recoveryRequests(accountKey: string): Promise<RecoveryRequestsView>
   /** Security panel: the owner's own tick that their passkey is backed up (or the untick). */
-  setPasskeyBackup(accountKey: string, done: boolean): Promise<{ done: boolean }>
+  setPasskeyBackup(accountKey: string, done: boolean, passkey: string | undefined): Promise<{ done: boolean }>
   /** Security panel (#496): the key of a second passkey the Safe confirmed as owner, so Mamoru knows that signer. */
   recordSecondPasskey(accountKey: string, body: { credentialId: string; x: string; y: string }): Promise<{ ok: true; proxy: string }>
+}
+
+/**
+ * otto/mamoru#675: where the last signer change of the account stands: the signer Base was last asked to add, and the other
+ * networks it has a Safe on. `pending`: sent there and not confirmed; `removes`: the change left there is a removal.
+ */
+export type SignerNetworks = {
+  signer: { address: string; kind: 'passkey' | 'wallet'; onBase: boolean } | null
+  /** The set on Base that the states below are said against. */
+  owners?: string[]
+  /** `adds`, `removes`: of whom the change is that is still missing there, or under way (`pending`). */
+  networks: { chainId: number; state: 'in-sync' | 'behind' | 'behind-remove' | 'pending' | 'diverged' | 'unread'; adds?: string; removes?: string }[]
 }
 
 export class ApiRequestError extends Error {
   readonly status: number
   readonly code?: string
+  /** What was sent may not have arrived: Mamoru got no answer to it either. */
+  readonly unsure: boolean
 
-  constructor(status: number, body: ApiError | null) {
+  constructor(status: number, body: (ApiError & { unsure?: boolean }) | null) {
     super(body?.error ?? `HTTP ${status}`)
     this.status = status
     this.code = body?.code
+    this.unsure = !!body?.unsure
   }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  noteApproval(path, typeof init?.body === 'string' ? init.body : undefined)
   const res = await fetch(path, {
     ...init,
     credentials: 'same-origin',
-    headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}) },
+    headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}), ...passkeyHint(path) },
   })
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as ApiError | null
@@ -320,6 +358,12 @@ export const httpClient: ApiClient = {
   stopPrepare: (k) => post<OwnerTxToSign>(acct(k, 'stop/prepare')),
   stop: (k, sig) => post<OpView>(acct(k, 'stop'), sig),
   renewPrepare: (k) => post<OwnerTxToSign>(acct(k, 'renew/prepare')),
+  strategy: (k) => request<StrategyView>(acct(k, 'strategy')),
+  strategyKeep: (k) => post<StrategyView>(acct(k, 'strategy/keep')),
+  strategyChallenge: (k, choice) => post<StrategyChallenge>(acct(k, 'strategy/challenge'), choice),
+  strategyChoose: (k, body) => post<StrategyView>(acct(k, 'strategy'), body),
+  strategyMovePrepare: (k, body) => post<OwnerTxToSign>(acct(k, 'strategy-move/prepare'), body),
+  strategyMove: (k, body) => post<OpView>(acct(k, 'strategy-move'), body),
   renew: (k, sig) => post<OpView>(acct(k, 'renew'), sig),
   returnHomePrepare: (k, home) => post<OwnerTxToSign>(acct(k, 'return-home/prepare'), { home }),
   returnHome: (k, sig) => post<OpView>(acct(k, 'return-home'), sig),
@@ -333,20 +377,22 @@ export const httpClient: ApiClient = {
   ethereumSiblingStatus: (k) => request<EthereumSiblingView>(acct(k, 'ethereum-sibling')),
   ethereumSiblingPrepare: (k) => post<EthereumSiblingToSign>(acct(k, 'ethereum-sibling/prepare')),
   ethereumSibling: (k, sig) => post<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig),
-  guardianStatus: (k) => request<GuardianStatusJson>(acct(k, 'guardian')),
+  guardianStatus: async (k) => withBuiltTeam(await request<GuardianStatusJson>(acct(k, 'guardian'))),
   backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
   backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),
   backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
+  signerNetworks: (k) => request<SignerNetworks>(acct(k, 'backup-owner/networks')),
   backupOwnerFollow: (k, body) => post<FollowAnswer>(acct(k, 'backup-owner/follow'), body),
   backupOwnerFollowSubmit: (k, body) => post<FollowDone>(acct(k, 'backup-owner/follow/submit'), body),
   signerRemovePrepare: (k, body) => post<BackupToSign>(acct(k, 'signers/remove/prepare'), body),
   signerRemove: (k, sig) => post<BackupDone>(acct(k, 'signers/remove'), sig),
   guardianRemovePrepare: (k, body) => post<GuardianToSign>(acct(k, 'guardian/remove/prepare'), body),
   guardianRemove: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/remove'), sig),
-  guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
+  guardianCancelPrepare: (k, body) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare'), body),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
+  recovery: () => import('../lib/recovery-client.ts').then((m) => m.recoveryClient),
   recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),
-  setPasskeyBackup: (k, done) => request<{ done: boolean }>(acct(k, 'passkey-backup'), { method: 'PUT', body: JSON.stringify({ done }) }),
+  setPasskeyBackup: (k, done, passkey) => request<{ done: boolean }>(acct(k, 'passkey-backup'), { method: 'PUT', body: JSON.stringify({ done, ...(passkey ? { passkey } : {}) }) }),
   recordSecondPasskey: (k, body) => post<{ ok: true; proxy: string }>(acct(k, 'second-passkey'), body),
   feedback: (body) => post<FeedbackResponse>('/api/feedback', body),
 }

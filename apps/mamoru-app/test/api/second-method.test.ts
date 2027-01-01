@@ -15,6 +15,7 @@ import { ownerStateOf } from '@mamoru/account/one-auth'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { accountOwners, counterfactualAccount, passkeySigner, saltNonceOf } from '../../src/api/onboarding/account.ts'
 import { accountContext } from '../../src/api/accounts/operator.ts'
+import { SIGNERS_MOVED } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { harness, PASSKEY_A, PASSKEY_B, possessionProof, register, registrationProof, sessionCookie } from './helpers.ts'
@@ -59,6 +60,15 @@ async function prove(h: H, cookie: string, signer = BACKUP, kind = 'recovery-fil
 }
 
 describe('second method before the account exists (#495)', () => {
+  test('the owners it is created with are no change of signers (#660)', async () => {
+    for (const kind of ['wallet', 'recovery-file']) {
+      const h = on()
+      const { res } = await prove(h, sessionCookie(await pending(h)), BACKUP, kind)
+      expect([kind, res.status, count(h, 'account_owner_sets')]).toEqual([kind, 201, kind === 'wallet' ? 1 : 0])
+      expect(h.db.raw.query(`SELECT ${SIGNERS_MOVED} AS moved FROM accounts`).all()).toEqual([{ moved: 0 }])
+    }
+  })
+
   // #498 audit P1-2, owner's rule of 7 Dec: with the flag on, a signup that skips the second way in is refused, nothing written.
   for (const scope of ['*', 'prod']) {
     test(`flag on (${scope}): a signup without the second step is refused before anything is written`, async () => {
@@ -90,6 +100,21 @@ describe('second method before the account exists (#495)', () => {
     expect(res.status).toBe(201)
     const made = (await res.json()) as OwnerResponse
     expect(h.db.raw.query('SELECT account_key, terms_version FROM terms_acceptances').all()).toEqual([{ account_key: made.accountKey, terms_version: TERMS_VERSION }])
+  })
+
+  // otto/mamoru#613 (spec 018 RC-09): asked with second_passkey_live off too.
+  test("a passkey that became an account's second passkey since the first step opens no account", async () => {
+    const h = on()
+    const cookie = sessionCookie(await pending(h))
+    const take = () => h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES ('another', '0x5a7e', ?, '0x1', '0x2', 'x')").run(PASSKEY_A.credentialId)
+    // D1 refuses it now; a row written before migration 0056 may still say so.
+    expect(take).toThrow('UNIQUE constraint failed: credential_names.credential_id')
+    for (const { type, name } of h.db.raw.query("SELECT type, name FROM sqlite_master WHERE name LIKE '%credential_once%' ORDER BY type").all() as { type: string; name: string }[]) h.db.raw.exec(`DROP ${type} ${name}`)
+    take()
+    const { res } = await prove(h, cookie)
+    expect([res.status >= 400, count(h, 'accounts')]).toEqual([true, 0])
+    h.db.raw.query('DELETE FROM second_passkeys').run()
+    expect((await prove(h, cookie)).res.status).toBe(201)
   })
 
   test('the pending answer names the registered passkey, so a reloaded tab can bind the second method with it', async () => {

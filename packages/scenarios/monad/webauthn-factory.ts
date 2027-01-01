@@ -31,6 +31,16 @@ export function factorySpec(): FactorySpec {
   return { name: 'SafeWebAuthnSignerFactory', address: base.address, codeHash: SIGNER_FACTORY_CODEHASH, input, ethereumTx: spec.ethereumTx as Hex }
 }
 
+/** The factory's runtime code, for tests: cut from its creation code with its one immutable (the singleton) in place. */
+export function factoryCode(): Hex {
+  const proxy = SIGNER_PROXY_CREATION_CODE.slice(2).toLowerCase()
+  const init = factorySpec().input.slice(2 + 64).toLowerCase().replaceAll(proxy, 'P')
+  const full = init.replaceAll(`7f${'0'.repeat(64)}`, `7f${'0'.repeat(24)}${SIGNER_SINGLETON.slice(2).toLowerCase()}`).replaceAll('P', proxy)
+  const code = `0x${full.slice(270, full.length - 4556)}` as Hex
+  if (keccak256(code) !== SIGNER_FACTORY_CODEHASH) throw new Error('not the factory runtime code')
+  return code
+}
+
 export type FactoryStep = { kind: 'deploy'; to: Address; data: Hex; target: Address }
 export type FactoryPlan = { spec: FactorySpec; deployed: boolean; steps: FactoryStep[] }
 

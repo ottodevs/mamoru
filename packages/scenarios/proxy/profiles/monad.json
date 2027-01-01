@@ -1,16 +1,11 @@
 {
   "chain": "monad",
-  "recordedAt": "2026-12-06",
+  "recordedAt": "2026-12-28",
   "endpoints": {
     "rpc.monad.xyz": {
-      "refusedMethods": {
-        "eth_simulateV1": {
-          "code": -32601,
-          "message": "Method not found"
-        }
-      },
+      "refusedMethods": {},
       "refusedParams": [],
-      "simulateGasUsedIsLimit": false,
+      "simulateGasUsedIsLimit": true,
       "simulateSenderNotEoa": null,
       "getLogs": {
         "maxSpan": 100,
@@ -25,14 +20,9 @@
       }
     },
     "rpc1.monad.xyz": {
-      "refusedMethods": {
-        "eth_simulateV1": {
-          "code": -32601,
-          "message": "Method not found"
-        }
-      },
+      "refusedMethods": {},
       "refusedParams": [],
-      "simulateGasUsedIsLimit": false,
+      "simulateGasUsedIsLimit": true,
       "simulateSenderNotEoa": null,
       "getLogs": {
         "maxSpan": 100,
@@ -77,17 +67,13 @@
       "unknownBlock": {
         "code": -32602,
         "message": "Block requested not found. Request might be querying historical state that is not available. If possible, reformulate query to point to more recent blocks"
-      }
+      },
+      "recordedAt": "2026-12-06"
     },
     "monadinfra": {
-      "refusedMethods": {
-        "eth_simulateV1": {
-          "code": -32601,
-          "message": "Method not found"
-        }
-      },
+      "refusedMethods": {},
       "refusedParams": [],
-      "simulateGasUsedIsLimit": false,
+      "simulateGasUsedIsLimit": true,
       "simulateSenderNotEoa": null,
       "getLogs": {
         "maxSpan": 100,

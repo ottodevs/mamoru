@@ -8,7 +8,7 @@ import type { ReactElement } from 'react'
 import { getAddress } from 'viem'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { recoveryFacts, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
 import { HowItWorks, howCopy } from '../../src/web/components/how-it-works.tsx'
 import { KitBand, kitBandCopy } from '../../src/web/components/site-footer.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
@@ -57,7 +57,7 @@ const level2 = (kit: boolean) => {
   if (!s.known) throw new Error('unknown')
   return s
 }
-const panel = (kit: boolean) => <SecurityPanelBody sec={level2(kit)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act wallets={[]} onChanged={noop} />
+const panel = (kit: boolean) => <SecurityPanelBody sec={level2(kit)} facts={recoveryFacts(undefined)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act wallets={[]} onChanged={noop} />
 
 describe('which data decides', () => {
   test('signed out: the config (environment scope)', () => {

@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery' | 'strategies'
 }
 
 export const OPS_FLAGS = {
@@ -19,6 +19,17 @@ export const OPS_FLAGS = {
     scopable: false,
     label: 'Yield ledger',
     description: 'The app Worker cron pulls the operator snapshot into D1, and the operator runs the yield-ledger entry baseline (otto/mamoru#129).',
+  },
+  /**
+   * otto/mamoru#633, default off, global (one row for both Workers that share the D1, never per account): the cron writes an account's
+   * snapshot, day row, movements and cover in one D1 batch, and never over a newer block (api/yield-ledger.ts). Off, it is the writer that
+   * was. It turns on once production and beta both have the code (a Worker without it writes the old way whatever this says), and one row
+   * turns it off. Read once at the start of each pull, so one pull is all of one kind; a flag that cannot be read counts as off.
+   */
+  ledger_together: {
+    scopable: false,
+    label: 'Yield ledger: one account\'s value, flows and cover written together',
+    description: 'The cron pull writes an account\'s snapshot, day row, movements and operator cover in one D1 batch, never over a newer block, so the net against idle USDC never lacks its cover for the minutes a pull takes (otto/mamoru#633). Turn on only when production and beta both run this code; off is the writer as it was.',
   },
   /**
    * Spec 007 (otto/mamoru#151) T7, default off. Gates anything v4-related that runs AFTER the operator has pulled
@@ -246,16 +257,46 @@ export const OPS_FLAGS = {
     description: 'For accounts in scope, the engine reads only its pools\' current tick each period (one shared Multicall3) and runs the full review only after a chain-tail event naming the Safe, a tick out of band, an open operation, or 1 h; never acts without a full observation (otto/mamoru#502). Needs the chain tail. Scopable to accounts.',
   },
   /**
-   * otto/mamoru#497, default off: the recovery file (guardian of the 7-day recovery module, otto/mamoru#512) may start a
-   * recovery that makes a new passkey the owner after 7 days, through Mamoru's relay, and the app shows a pending recovery
+   * otto/mamoru#497, default off: the recovery file (guardian of the recovery module, otto/mamoru#512) may start a
+   * recovery that makes a new passkey the owner after the module's wait, through Mamoru's relay, and the app shows a pending recovery
    * on the account with its countdown and the live passkey's cancel. Off until the alerts are on (otto/mamoru#512).
    * Scopable to accounts (key or Safe address). The operator finalizes only recoveries it relayed.
    */
   guardian_recovery: {
     scopable: true,
     sessionField: 'guardianRecovery',
-    label: 'Recovery with the recovery file (7-day guardian) — DO NOT ENABLE yet',
-    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
+    label: 'Recovery with the recovery file — DO NOT ENABLE yet',
+    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after the wait of the account\'s recovery module unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
+  },
+  /**
+   * otto/mamoru#613 (spec 018 RC-50, RC-26), default off, for everyone or no one: what an account's second passkey may do
+   * before any other approval. In the operator, any passkey the Safe has as an owner on chain cancels a recovery that
+   * waits, whatever `approve_any_passkey` says; off, only the passkey the account was created with cancels, as before. In the
+   * app (T2), any passkey that is an owner of the home signs in, sign-in reads the home's owners for an account whose signers
+   * changed (otto/mamoru#660: every other one signs in as with the flag off), and a signer that is gone ends the account's sessions. It goes on once, after the first audit of spec 018, and stays on: off
+   * again, a creation passkey that was removed would sign in, and the owner's other one would not. In an emergency it still
+   * goes off: a lock-out ends when it is on again, a theft does not. So nothing refuses it, and the text says whom it locks.
+   */
+  second_passkey_live: {
+    scopable: false,
+    label: 'Second passkey live',
+    description: 'Any passkey that is an owner of the Safe signs in and can cancel a waiting recovery, not only the one the account was created with; a removed one no longer signs in (removed outside Mamoru, once more at most while the chain can be read), and removing a signer signs every other device out (otto/mamoru#613). Once on, it stays on: OFF AGAIN, AN ACCOUNT THAT LIVES ON ITS SECOND PASSKEY (the first one lost) CAN NEITHER SIGN IN NOR APPROVE, not even a withdrawal or a stop, until this is on again, and a removed first passkey would sign in. In an emergency, turning it off is still the right move: a lock-out ends when it is on again, a theft does not. The accounts with a second passkey (read only): SELECT account_key, MAX(verified_at) AS last_sign_in FROM second_passkeys GROUP BY account_key. NOT SCOPABLE: on, it reaches every account at once, beta and production; there is no trial with a few. Before turning it on, after the first audit of spec 018: migrations 0055 and 0056 applied (until then the app reads it as off); three independent RPC providers for Base, each from a different company (two must agree for an account whose signers changed to sign in, so with two, one that fails stops those sign-ins and every choice of a strategy; every other account signs in without waiting for them, otto/mamoru#660), and two or more for Monad and Ethereum (with fewer, no second passkey counts there); and no passkey named twice in D1 (the query is in migration 0056).',
+  },
+  /**
+   * otto/mamoru#613 (spec 018 T1, T2), default off, operator and app: an account in scope approves with any passkey its Safe
+   * has as an owner on chain (a second passkey, one a recovery installed), not only with the one it was created with. The app
+   * asks for those passkeys and counts them as signers, only with `second_passkey_live` on too. Off, the operator ignores the
+   * approving key it is sent and only the creation passkey approves, as before. The cancel of a recovery is not behind this
+   * one but behind `second_passkey_live`. Scopable to accounts (key or Safe address). An account whose Safe no longer has
+   * the passkey it was created with is in scope whatever this says (the app adds it to the scope the operators read): nobody
+   * else can approve for it. One that still has it as an owner may have lost it, and then lives on its second passkey: off, or
+   * out of the scope, it cannot approve until it is back. Nothing refuses that, because a stop must always work; the text
+   * says it.
+   */
+  approve_any_passkey: {
+    scopable: true,
+    label: 'Approve with any passkey of the account',
+    description: 'Accounts in scope can approve with a second passkey or with the one a recovery installed (otto/mamoru#613). The operator derives the owner from the key and accepts it only if the Safe has that owner on chain. The app names the passkey that signs only with second_passkey_live on: turn that one on first (spec 018 T2). An account whose Safe no longer has its first passkey (a recovery replaced it) keeps approving with its other ones when this is off or its scope leaves it out: nobody could approve for it otherwise. OFF, OR OUT OF ITS SCOPE, AN ACCOUNT THAT LIVES ON ITS SECOND PASSKEY (the first one lost, but still an owner) CANNOT APPROVE, not even a withdrawal or a stop, until it is back in. In an emergency, turning it off is still the right move: a lock-out ends when it is on again, a theft does not. The accounts with a second passkey (read only): SELECT account_key, MAX(verified_at) AS last_sign_in FROM second_passkeys GROUP BY account_key. Scopable to accounts.',
   },
   /**
    * otto/mamoru#520, default off, app only (the operator ignores it): a visitor without an account sees the four tabs, SIGN
@@ -283,7 +324,7 @@ export const OPS_FLAGS = {
   },
   /**
    * otto/mamoru#493, default off, app only (the operator ignores it): the account's security level (at risk, basic,
-   * protected, fortified) from what its Safe on Base holds (owners, the 7-day recovery file) and whether its recovery kit
+   * protected, fortified) from what its Safe on Base holds (owners, the recovery file) and whether its recovery kit
    * was saved. At risk and basic show a notice in the frame that opens the security panel (level, checklist, an action per
    * missing item: add a wallet or a second passkey as signer, save the recovery kit, cancel a recovery that waits);
    * Settings gets a Security entry to the same panel. Off, the app is what it was. Scopable to accounts (key or Safe address).
@@ -320,6 +361,39 @@ export const OPS_FLAGS = {
     label: 'Home: warning for a pending recovery of the account',
     description: 'Home shows a note for each recovery request pending on the owner\'s Safes ("A recovery was started for this account on …; it completes on …. If it was not you, cancel it."), with the passkey cancel on Base (otto/mamoru#512). The detection and the ops alert run without it. Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#615, default off, app and operator: an account in scope can take the team's Safe (MAMORU_TEAM_SAFE) as a guardian,
+   * beside its recovery file or alone. Only where guardian_recovery and recovery_alert_banner cover the account too, and only
+   * while that Safe is as it should be on every network. Off, nobody can add it, and nothing changes for who has it: it stays a
+   * guardian on chain, the file beside it still recovers and the owner can remove it. Scopable to accounts (key or Safe address).
+   */
+  team_guardian: {
+    scopable: true,
+    label: 'The team as a guardian: DO NOT ENABLE yet',
+    description: 'Accounts in scope can add the Mamoru Team, a Safe of the team, as a guardian (otto/mamoru#615). Either guardian alone can start a recovery, so the two people of the team together can start one of any account that took it; its owner has the whole wait to cancel. Off, team_safe_trial offers nothing either. Needs guardian_recovery and recovery_alert_banner for the account, and MAMORU_TEAM_SAFE, the same in the app and in every operator. Off, nobody can add it; who has it keeps it until they remove it. Not to be turned on until how the team checks who asks for a recovery is written. Scopable to accounts.',
+  },
+  /**
+   * otto/mamoru#617 (spec 019 ST-16), default off: an owner can choose the strategy of the account with their passkey. The app
+   * asks it; the operator only before it prepares the signature of `70 / 30` (otto/mamoru#618). It gates the screens and new choices, never what an account runs: a choice already made
+   * stays in force with the flag off. Scopable to accounts (key or Safe address); an environment in the scope turns it on
+   * for nobody.
+   */
+  strategies: {
+    scopable: true,
+    label: 'Strategies: the owner chooses',
+    description: 'The owner can choose the strategy of the account (100% vault, or 70 / 30) with their passkey, or keep the pools (otto/mamoru#617). The app shows it only where account_security is on too. Off, nobody can make a new choice; accounts that already chose keep their strategy. Scopable to accounts.',
+    sessionField: 'strategies',
+  },
+  /**
+   * otto/mamoru#615, default off: the accounts that try the team's Safe which one signer created (MAMORU_TEAM_SAFE_BETA). That
+   * signer's key alone can recover an account that takes it, for good, so it is for accounts named one by one
+   * (NAMED_ACCOUNT_FLAGS), of beta, and never for whoever signs up there.
+   */
+  team_safe_trial: {
+    scopable: true,
+    label: 'Mamoru Team: accounts that try the Safe of one signer',
+    description: 'The accounts of beta named here, by key or Safe address, are offered the Mamoru Team whose Safe was created by one signer: that one key can start a recovery of them, for good (otto/mamoru#615). Only accounts of the team. Needs team_guardian for the account too. Only the accounts its newest change names: everybody or an environment in the list adds nobody, and with no account in it this is off.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -337,7 +411,14 @@ export const SCOPABLE_FLAGS: readonly OpsFlagName[] = (Object.keys(OPS_FLAGS) as
  * never widens this way. `beta` only, in the Worker (accounts.env) and the operator (the settings pull's beta accounts)
  * alike; production stays listed by account.
  */
-export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']
+export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery', 'team_guardian']
+
+/**
+ * otto/mamoru#615: flags that cover the accounts their newest change names one by one, and nobody else: everybody or an environment in
+ * the same list adds nobody. A change that names no account is off, and so is one that leaves the scope out, which for other flags
+ * keeps the one before.
+ */
+export const NAMED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['team_safe_trial']
 
 /** Session fields (SessionView) the app carries for account-scoped app flags: flag name -> field. Derived from `sessionField`. */
 export const SESSION_FLAG_FIELDS = Object.fromEntries(
@@ -345,7 +426,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner'>
+) as Record<string, NonNullable<OpsFlagDef['sessionField']>>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

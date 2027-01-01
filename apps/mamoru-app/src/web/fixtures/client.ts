@@ -1,11 +1,14 @@
 import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
-import { ApiRequestError, type ApiClient } from '../api/client.ts'
+import { ApiRequestError, type ApiClient, type VsIdleView } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
+import { signerStatus, signerWorld, signerWorldOn } from './signer-world.ts'
 import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
-import { rowanFunding, rowanToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
+import { rowanFunding, statusLineAccount, rowanToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
+import { RECOVERY_CASES, recoveryFixture as recoveryScreensFixture, type RecoveryCase } from './recovery.ts'
+import { STRATEGY_CASES, strategiesFixture, type StrategyCase } from './strategies.ts'
 import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
@@ -51,6 +54,10 @@ export const fixtureFunding: FundingView = {
 }
 
 // ?fresh (dev only): no account yet, 0 USDC. The approval arms; a deposit lands a few seconds later.
+let followAsked = 0
+let refusedBehind = 0
+/** The signer that the other network still waits for. */
+const EARLIER = `0x5a7e${'e1'.repeat(18)}` as Hex0x
 const param = (name: string) => liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).has(name)
 const fresh = param('fresh')
 // ?overcap (dev only): the armed approval met a 26.92 USDC deposit, over the 25 USDC cap. Nothing started.
@@ -89,6 +96,8 @@ const midEntry = (): Partial<FundingView> => ({
 // range, a few cents idle. The shape of the beta dashboard mockup; the rates come from the APY fixture below.
 const dashboard = param('dashboard')
 const dashboardV7 = dashboard && new URLSearchParams(location.search).get('dashboard') === 'v7'
+// ?dashboard=status-a|status-b (dev only, otto/mamoru#655): the two accounts whose status line read differently.
+const statusLine = dashboard ? /^status-([ab])$/.exec(new URLSearchParams(location.search).get('dashboard') ?? '')?.[1] : undefined
 const placedThree = (): Partial<FundingView> => ({
   deployed: true,
   active: true,
@@ -212,15 +221,25 @@ const kitCopyOn = param('kitcopy')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidledelay=<ms> (dev only, otto/mamoru#519): GET .../vs-idle answers that late, to see the top row's skeletons;
 // &vsidlefail=<n>: its first n reads of this page fail (503), as the heavy first load after a reload did.
+// &vsidlefailafter=<n> (otto/mamoru#633): its first n reads answer, every later one fails (503), as a read does when the phone
+// comes back to the page with its network still waking.
 const vsIdleDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidledelay') ?? 0) || 0 : 0
 let vsIdleFailsLeft = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefail') ?? 0) || 0 : 0
+let vsIdleAnswers = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailafter') ?? 0) || 0 : 0
+const vsIdleFailAfter = vsIdleAnswers > 0
+// &vsidlefailfor=<n> (with vsidlefailafter): only n reads fail, then it answers again (the recovery); default: every later one fails.
+let vsIdleFailsFor = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailfor') ?? 0) || Infinity : Infinity
 /** One vs-idle read: marked (a browser check counts them: switching the benchmark token must make none); true when it is to fail. */
 const vsIdleReadFails = (): boolean => {
   if (typeof performance !== 'undefined') performance.mark?.('fixture:vs-idle')
+  // Counted apart from the performance mark: a browser check that fakes the clock still reads it.
+  const w = globalThis as { __vsIdleReads?: number }
+  w.__vsIdleReads = (w.__vsIdleReads ?? 0) + 1
+  if (vsIdleFailAfter && vsIdleAnswers-- <= 0) return vsIdleFailsFor-- > 0
   return vsIdleFailsLeft-- > 0
 }
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
@@ -311,31 +330,64 @@ const movedRange = (): OpView[] => {
 const userReport = param('report')
 // ?settings (dev only, otto/mamoru#545): the settings_menu flag on: SETTINGS in place of LOG OUT, with Lock.
 const settingsMenu = param('settings')
-// ?security=l0|l1|l2|l3|waiting|unread|undeployed (dev only, otto/mamoru#493): the account_security flag on, and the Base
+// ?security=l0|l1|l2|l3|waiting|held|unread|undeployed (dev only, otto/mamoru#493): the account_security flag on, and the Base
 // Safe's guardian status as the operator reads it: l0 the passkey alone; l1 a wallet added; l2 a wallet and the recovery
-// file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; unread / undeployed: no level.
-const securityParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('security') : null
-const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
+// file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; held: one ended with owners Mamoru does
+// not know (otto/mamoru#613); unread / undeployed: no level.
+// ?strategies=<case> (dev only, otto/mamoru#617): the strategies and account_security flags on, on an account that can choose
+// (fixtures/strategies.ts lists the cases). &security=l0 leaves it with no second way back in.
+const strategiesParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('strategies') : null
+const strategies = strategiesParam === null ? null : strategiesFixture((STRATEGY_CASES as readonly string[]).includes(strategiesParam) ? (strategiesParam as StrategyCase) : 'offered', delay)
+const securityParam = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('security') ?? (strategies ? 'l2' : null)) : null
+const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'held', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
 // ?recovery=base|monad|both (dev only, otto/mamoru#512): the recovery_alert_banner flag on, and a recovery request pending on
-// the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago.
+// the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago. A spec changes what the watch lists
+// and holds the answer of the cancel with `window.fixtureRecovery`.
+// `session`: what the session says from its next read on, as when another account signs in from another tab.
+type FixtureRecovery = { requests?: RecoveryRequestsView['requests']; answer?: Promise<unknown>; session?: Partial<SessionView> }
+const recoverySet = (): FixtureRecovery => (globalThis as { fixtureRecovery?: FixtureRecovery }).fixtureRecovery ?? {}
 const recoveryParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recovery') : null
 const recoveryFixture = recoveryParam && ['base', 'monad', 'both'].includes(recoveryParam) ? recoveryParam : null
+// The fixture address has no valid checksum, and a cancel is checked for its Safe before the passkey is asked.
+const RECOVERY_SAFE = FIXTURE_ADDRESS.toLowerCase() as Hex0x
+// One moment for the whole visit: a request ends when it ends, however often it is read.
+const RECOVERY_STARTED = Date.now() - 86_400_000
 function recoveryRequestsFixture(): RecoveryRequestsView {
-  const started = Date.now() - 86_400_000
-  const one = (chainId: number, chain: string, safe: string) => ({ chainId, chain, safe, startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
-  const base = one(8453, 'Base', FIXTURE_ADDRESS.toLowerCase())
+  const set = recoverySet().requests
+  if (set) return { requests: set }
+  const started = RECOVERY_STARTED
+  const one = (chainId: number, chain: string, safe: string) => ({ accountKey: FIXTURE_ACCOUNT_KEY, chainId, chain, safe, module: RECOVERY_MODULE_ON_BASE.toLowerCase(), startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
+  const base = one(8453, 'Base', RECOVERY_SAFE)
   const monad = one(143, 'Monad', '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e')
   return { requests: recoveryFixture === 'base' ? [base] : recoveryFixture === 'monad' ? [monad] : recoveryFixture === 'both' ? [base, monad] : [] }
 }
+// What the chain has of the one on Base: the cancel is of the module that holds it. The watch may still list one that was cancelled.
+const cancelling = { asked: '', done: '' }
+function recoveryOnChain() {
+  const due = recoveryRequestsFixture().requests.find((r) => r.chainId === 8453)?.executeAfter
+  if (!due || due === cancelling.done) return null
+  cancelling.asked = due
+  return { module: RECOVERY_MODULE_ON_BASE, newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.parse(due) / 1000)) }
+}
+const RECOVERY_MODULE_ON_BASE = '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2'
 const FIXTURE_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
 const FIXTURE_WALLET = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8'
 const FIXTURE_FILE = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'
+const FIXTURE_TEAM = '0x15d34aaf54267db7d7c367839aaf71a00a2c6a65'
+const FIXTURE_FOUND = '0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc'
 function securityStatus(): GuardianStatusJson {
   const at = { chainId: 8453, safe: FIXTURE_ADDRESS.toLowerCase() }
-  if (securityFixture === 'unread') return { state: 'not-read', ...at }
+  // &waits (dev only, otto/mamoru#615): the account could not be read whole, and a recovery was seen on it.
+  const waiting = { module: RECOVERY_MODULE_ON_BASE, newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(RECOVERY_STARTED / 1000) + 7 * 86_400) }
+  if (securityFixture === 'unread') return { state: 'not-read', ...at, ...(param('waits') ? { request: waiting, modulesNotRead: [FIXTURE_FOUND] } : {}) }
   if (securityFixture === 'undeployed') return { state: 'not-deployed', ...at }
   const wallet = securityFixture !== 'l0'
   const file = securityFixture === 'l2' || securityFixture === 'l3' || securityFixture === 'waiting'
+  // &team (dev only, otto/mamoru#615): Mamoru's Safe is offered as a guardian; &team=on: it is one, beside the file or alone.
+  const teamOn = param('team') && new URLSearchParams(location.search).get('team') === 'on'
+  // &found (dev only, otto/mamoru#615): a guardian nobody has shown Mamoru whose it is.
+  const found = param('found') ? FIXTURE_FOUND : null
+  const guardians = [...(file ? [FIXTURE_FILE] : []), ...(found ? [found] : []), ...(teamOn ? [FIXTURE_TEAM] : [])]
   const owners = wallet ? [FIXTURE_WALLET, FIXTURE_SIGNER] : [FIXTURE_SIGNER]
   return {
     state: 'deployed',
@@ -343,20 +395,42 @@ function securityStatus(): GuardianStatusJson {
     owners,
     threshold: '1',
     nonce: '7',
-    moduleEnabled: file,
-    guardians: file ? [FIXTURE_FILE] : [],
-    guardianThreshold: file ? '1' : '0',
+    moduleEnabled: guardians.length > 0,
+    ...(guardians.length ? { waitSeconds: 14 * 86_400 } : {}),
+    guardians,
+    guardianThreshold: guardians.length ? '1' : '0',
+    ...(param('team') ? { team: { offered: !teamOn && !found, address: FIXTURE_TEAM, on: teamOn } } : {}),
+    ...(param('oddmodule') ? { moduleProblem: { code: 'UNKNOWN_MODULE' as const, modules: ['0x1234123412341234123412341234123412341234'] } } : {}),
     recoveryNonce: '0',
-    request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : null,
-    methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
+    request: securityFixture === 'waiting' ? waiting : recoveryOnChain(),
+    methods: { signing: owners.length, recovery: guardians.length, ok: wallet || guardians.length > 0 },
+    ...(found ? { foundGuardians: [found] } : {}),
     guardiansIndependent: true,
+    ...(securityFixture === 'held' ? { heldByOthers: true } : {}),
     // &pkpending: the second owner is a passkey Mamoru cannot approve with yet (shown, not counted).
     ...(param('pkpending') && wallet ? { unusableOwners: [FIXTURE_WALLET.toLowerCase()] } : {}),
     // otto/mamoru#594: what the Worker knows of the owners it added (the signers list labels).
     ...(wallet ? { ownerKinds: { [FIXTURE_WALLET.toLowerCase()]: param('pkpending') ? 'passkey' : 'wallet' } } : {}),
   } as GuardianStatusJson
 }
+// &vsidlewait=<a>,<b>[,movement] (otto/mamoru#633): its first a reads answer whole, the next b say the cover is behind (`wait`; with `movement`, that a movement is inside the read's span, no net), then it answers whole.
+const vsIdleWaitParts = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('vsidlewait') ?? '').split(',') : []
+const vsIdleWaitKind = vsIdleWaitParts[2] === 'movement' ? ('movement' as const) : ('cover-behind' as const)
+const vsIdleWait = vsIdleWaitParts.slice(0, 2).map(Number)
+let vsIdleWaitReads = 0
+const vsIdleWaiting = (): boolean => vsIdleWait.length === 2 && vsIdleWait.every(Number.isFinite) && vsIdleWaitReads++ >= vsIdleWait[0]! && vsIdleWaitReads <= vsIdleWait[0]! + vsIdleWait[1]!
+/** otto/mamoru#632: browser checks count the prepares the app sent (a tap kept for its code sends none once the owner left). */
+const bump = (name: string): void => {
+  const w = globalThis as { __fixtureCalls?: Record<string, number> }
+  const c = (w.__fixtureCalls ??= {})
+  c[name] = (c[name] ?? 0) + 1
+}
 const noSend = () => Promise.reject(new ApiRequestError(503, { error: 'Fixture data: nothing is sent.', code: 'FIXTURE' }))
+// ?recover=<case> (dev only, otto/mamoru#497): the sign-in card offers to recover the account, and the attempt is in that
+// state (fixtures/recovery.ts lists the cases). With the four tabs of &visitor, open SIGN IN; `?signin=true` opens the card.
+const recoverParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recover') : null
+const recoverCase: RecoveryCase = (RECOVERY_CASES as readonly string[]).includes(recoverParam ?? '') ? (recoverParam as RecoveryCase) : 'flow'
+const recoveryScreens = recoveryScreensFixture(recoverCase, delay, param('nopasskey'), param('two'))
 const reportFail = userReport && param('reportfail')
 // ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from
@@ -396,7 +470,7 @@ const dfFunding = (): Partial<FundingView> => ({
     : {}),
 })
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (statusLine ? statusLineAccount(statusLine as 'a' | 'b') : dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
   ops: (dfWithdrawn
     ? dfOps()
     : stoppedOn
@@ -572,7 +646,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 }
 
 export const fixtureClient: ApiClient = {
-  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}) } : fixtureConfig, configDelayMs),
+  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
   session: () => delay(liveState.owner ? sessionNow() : null),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
@@ -632,7 +706,7 @@ export const fixtureClient: ApiClient = {
       ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'The operator is not reachable. Nothing was sent. Try again.', code: 'OPERATOR_UNAVAILABLE' })), 150))
       : operatorChain || operatorChainIdle
         ? delay(chainView())
-        : delay(isMonad(k) ? monadState.funding : (rowanView() ?? liveState.funding)),
+        : delay(isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding)),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>
     delay({
@@ -668,14 +742,14 @@ export const fixtureClient: ApiClient = {
     return { blob: new Blob(['%PDF-1.4\n% fixture\n'], { type: 'application/pdf' }), filename: `mamoru-report-${q.from}-${q.to}.pdf` }
   },
   vsIdle: (_k, benchmarks) =>
-    vsIdleReadFails() ? later(null, vsIdleDelayMs).then(() => Promise.reject(new ApiRequestError(503, null))) : later({
+    vsIdleReadFails() ? later(null, vsIdleDelayMs).then(() => Promise.reject(new ApiRequestError(503, null))) : later<VsIdleView>({
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: rowan === 'v23' ? V23_SAVINGS_USD : 0,
       // &twovaults (otto/mamoru#469): a second Stable vault (Aave) beside Morpho; the savings figure shows once.
       pools: rowan === 'v23' ? [...V23_POOLS, ...(param('twovaults') ? V23_TWO_VAULT_POOLS : [])] : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
       ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
-    }, vsIdleDelayMs),
+    }, vsIdleDelayMs).then((v) => (vsIdleWaiting() ? { ...v, wait: ((globalThis as { __vsIdleWait?: string }).__vsIdleWait = vsIdleWaitKind), netDeposited: { ...v.netDeposited, status: 'partial' as const }, breakdown: v.breakdown ? { ...v.breakdown, netUsd: null } : null } : v)),
   yieldLedger: () =>
     delay({
       asOf: new Date().toISOString(),
@@ -689,7 +763,8 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : liveState.ops }),
+  ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) }),
+  ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
     delay(
       fixtureTx(
@@ -870,25 +945,49 @@ export const fixtureClient: ApiClient = {
   monadSellPrepare: () => delay(fixtureTx(['Sell 120 WMON in your Safe on Monad for at least 3.58 USDC, so all of it can come home'])),
   monadSell: () => delay(fixtureOp('reduce', () => {})),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
-  guardianStatus: () => delay(securityStatus()),
-  backupOwnerChallenge: noSend,
-  backupOwnerPrepare: noSend,
+  guardianStatus: () => delay(signerWorldOn() ? signerStatus(securityStatus()) : securityStatus()),
+  // ?behind: the account takes a wallet's proof, and refuses the add because another network is behind.
+  backupOwnerChallenge: async (_, { address: backup }) => {
+    if (!param('behind')) return noSend()
+    const { backupOwnerChallenge } = await import('@mamoru/account/backup-owner')
+    const nonce = 'fixture-nonce'
+    const issuedAt = new Date().toISOString()
+    return { backup: backup as Hex0x, nonce, issuedAt, expiresAt: new Date(Date.now() + 600_000).toISOString(), message: backupOwnerChallenge({ account: FIXTURE_ADDRESS, backup: backup as Hex0x, nonce, issuedAt }) }
+  },
+  backupOwnerPrepare: () => (param('behind') ? (refusedBehind++, Promise.reject(new ApiRequestError(409, { error: 'Finish adding your last signer on Ethereum first.', code: 'BACKUP_FOLLOWERS_BEHIND' }))) : noSend()),
   backupOwner: noSend,
-  backupOwnerFollow: noSend,
+  // ?behind: known once the add was refused. ?followdiffers: that network has other signers. ?followfails: they could not be read; with &followfailsonce, until the test sets `followAnswers`.
+  signerNetworks: () => (param('followfails') && !(param('followfailsonce') && (globalThis as { followAnswers?: boolean }).followAnswers) ? noSend() : delay({ signer: { address: EARLIER, kind: 'wallet' as const, onBase: true }, networks: [{ chainId: 1, ...(refusedBehind ? { state: 'behind' as const, adds: EARLIER } : { state: param('followdiffers') ? ('diverged' as const) : ('in-sync' as const) }) }] })),
+  // ?behind: that network cannot be asked the first time after a refusal, and has the signer by the next.
+  backupOwnerFollow: (_, { chainId }) => (refusedBehind && followAsked++ % 2 === 0 ? noSend() : ((refusedBehind = 0), delay({ state: 'in-sync' as const, chainId, owners: [EARLIER] }))),
   backupOwnerFollowSubmit: noSend,
-  signerRemovePrepare: noSend,
+  signerRemovePrepare: () => (bump('signerRemovePrepare'), noSend()),
   signerRemove: noSend,
-  guardianRemovePrepare: noSend,
+  guardianRemovePrepare: () => (bump('guardianRemovePrepare'), noSend()),
   guardianRemove: noSend,
-  guardianCancelPrepare: noSend,
-  guardianCancel: noSend,
+  guardianCancelPrepare: async (_k, { module = RECOVERY_MODULE_ON_BASE }) => {
+    bump('guardianCancelPrepare')
+    // As the operator: nothing is built for a module where none waits.
+    if (!recoveryFixture || !recoveryRequestsFixture().requests.some((r) => r.chainId === 8453 && r.module === module.toLowerCase())) return noSend()
+    const [{ cancelRecoveryTx }, { safeTxHashOf }] = await Promise.all([import('@mamoru/account/guardian'), import('@mamoru/account/backup-owner')])
+    const c = cancelRecoveryTx(7n, module as Hex0x)
+    return delay({ prepareId: 'fixture', action: 'cancel' as const, module: module as Hex0x, executeAfter: recoveryOnChain()?.executeAfter, safe: RECOVERY_SAFE, chainId: 8453, safeTxHash: safeTxHashOf(RECOVERY_SAFE, 8453, c), tx: { to: c.to, value: '0' as const, data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 3_600_000).toISOString() })
+  },
+  guardianCancel: async () => {
+    if (!recoveryFixture) return noSend()
+    const { asked } = cancelling
+    await recoverySet().answer
+    cancelling.done = asked
+    return delay({ state: 'done' as const, status: securityStatus() })
+  },
+  recovery: () => Promise.resolve(recoveryScreens),
   recoveryRequests: () => delay(recoveryRequestsFixture()),
   setPasskeyBackup: (_k, done) => {
     liveState.passkeyBackup = done
     return delay({ done })
   },
   recordSecondPasskey: noSend,
-
+  ...(signerWorldOn() ? signerWorld : {}),
 }
 
 // ?replay=<prefix> (dev only, otto/mamoru#481): one real account as its owner sees it, from the payloads

@@ -8,6 +8,15 @@ import type { Execution } from '@mamoru/account/safe'
 import type { BundlerReceipt } from '@mamoru/erc4337'
 import type { ReceiptCheck } from './receipt.ts'
 
+/**
+ * otto/mamoru#624: the engine records no op as signed, so sends none, this long after it started on it (a paused process, a
+ * provider that hangs). Its stored row is written after that start, so one still `proposed` PROPOSAL_STALE_MS after its last
+ * move was never signed and never will be: a restart begins with an empty journal and a retry is a new op. The minute between
+ * the two is for the clock.
+ */
+export const SIGN_WITHIN_MS = 4 * 60_000
+export const PROPOSAL_STALE_MS = SIGN_WITHIN_MS + 60_000
+
 export type Inclusion = { blockNumber: bigint; blockHash: Hex; txHash: Hex; success: boolean; actualGasCost: bigint }
 
 /** Plan §11.2, kept in memory by the in-process driver. The Durable Object of T004 persists the same fields. */
@@ -55,8 +64,6 @@ export type OpRecord = {
   requotePending?: boolean
   /** A late landing's effects were applied (watchReleased): a retry only stores it. */
   lateApplied?: boolean
-  /** Its session use is in the ledger: counted once, whatever is retried after. */
-  useRecorded?: boolean
   /** The operator's stored row for this op, when it is carried to a later engine (see Engine.carried). */
   storedId?: string
   confirmedSafeBlock?: bigint

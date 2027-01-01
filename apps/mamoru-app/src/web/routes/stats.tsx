@@ -54,6 +54,8 @@ export const statsCopy = {
   depositsTip: 'Value held in every Mamoru account, on every chain: positions, vaults, uncollected fees and money not placed yet.',
   working: 'Money working',
   workingTip: 'Share of all deposits placed in liquidity pools and lending vaults right now. The rest is idle: new deposits in progress, or waiting for pool depth or limits.',
+  // otto/mamoru#618: once some account holds bitcoin on purpose.
+  workingTipHeld: 'Share of all deposits placed in liquidity pools and lending vaults right now. The rest is bitcoin some accounts hold, or idle: new deposits in progress, or waiting for pool depth or limits.',
   earned24h: 'Earned in the last 24h',
   earned24hTip: 'Fees and vault yield earned in the last 24 hours, every token valued in US dollars.',
   totalEarned: 'Total earned',
@@ -170,12 +172,13 @@ function Hero({ v }: { v: StatsView }) {
   // is never divided by any Total value (equal timestamps do not prove the same read), so it could show a share that
   // was never true; withheld, it is left out until it is published again.
   const work = v.snapshots.moneyWorking && v.snapshots.totalDeposits ? v.snapshots.moneyWorking : undefined
+  const held = !!v.distributions.byPlace?.some((p) => p.key === 'Held bitcoin')
   if (!dep) return null
   return (
     <section className="sx-hero" aria-labelledby="sx-dep">
       <Stat size="big" id="deposits" labelId="sx-dep" name={statsCopy.value} tip={statsCopy.depositsTip} shown={dep} stale={depStale} fmt={usd} />
       {work && dep.value > 0 ? (
-        <Stat size="wv" id="working" name={statsCopy.working} tip={statsCopy.workingTip} shown={{ value: (work.value / dep.value) * 100, dataAsOf: dep.dataAsOf }} stale={false} fmt={(v) => `${Math.round(v)}%`} className="sx-working" />
+        <Stat size="wv" id="working" name={statsCopy.working} tip={held ? statsCopy.workingTipHeld : statsCopy.workingTip} shown={{ value: (work.value / dep.value) * 100, dataAsOf: dep.dataAsOf }} stale={false} fmt={(v) => `${Math.round(v)}%`} className="sx-working" />
       ) : null}
     </section>
   )

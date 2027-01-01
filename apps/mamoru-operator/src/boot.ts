@@ -6,8 +6,10 @@ import { generatePrivateKey } from 'viem/accounts'
 import { BASE_CHAIN_ID, chainOf, chainWritesOptIn, isChainId, type Address } from '@mamoru/domain'
 import { address as registryAddress, baseRegistry, entry, isDeployed, messageTransmitterV2Abi, monadRegistry, registryFor, type Registry } from '@mamoru/registry'
 import { LIVE_CAP_USDC } from '@mamoru/account/live'
-import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, type PolicyVersion } from '@mamoru/policy'
+import { assertPolicyChain, bridgeStuckAfterOf, conservadorLabV4, conservadorLabV5, conservadorLabV6, conservadorLabV7, conservadorLabV8, conservadorLabV9, conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, liveWmonUsdcMonadV6, MONAD_LAB_POLICIES, oneAuthV4Deployment, POLICIES, withActionPolicy, withTestOverrides, V4_GAS_CAPS, V4_POOLS, V6_POOLS, V8_POOLS, V9_POOLS, type PolicyVersion } from '@mamoru/policy'
 import { monadV6Deployed } from '@mamoru/account/remote'
+import { teamSafesFromEnv, type TeamSafeIds } from '@mamoru/account/team-safe'
+import { TEAM_SAFE_READ_MS, TeamSafeReads, teamSafesDiffer, teamSafesLost } from './team-safe.ts'
 import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
 import { startLiveBundler } from './bundler.ts'
@@ -18,15 +20,19 @@ import { livePool, writeRefusal } from './chain.ts'
 import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
-import { Relayer } from './relayer.ts'
+import { recoveryTeller } from './recovery-state.ts'
+import { WatchNodes, watchLine, watchNodes, watchProviders } from './recovery-watch-nodes.ts'
+import { namesSetting, recoveryWitnesses, rpcOperators, witnessLine } from './recovery-witnesses.ts'
+import { noncePeers, Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
 import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
 import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
-import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
-import { hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
+import { historyCapFor } from './history-cap.ts'
+import { fallbacksFromEnv, HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount, type RpcProxyOptions } from './rpc-proxy.ts'
+import { hypersyncDead, hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
 import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withSavings, type Snapshot } from './snapshot.ts'
@@ -35,12 +41,13 @@ import { StateStore, loadOrCreateKey, stampVaultFeeFrom } from './state.ts'
 import { EntryStore, withHoldValue } from './yield-entries.ts'
 import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, withCover, type CoverSource } from './flow-cover.ts'
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
-import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
+import { EngineSettingsSource, heldStrategies, type SettingsOverride } from './engine-settings.ts'
 import { DecisionLog } from './decision-log.ts'
 import { ReplayLog } from './replay-log.ts'
 import { PrincipalScanLoop, scanStart, type PrincipalScan, type RawLog, type ScanDeps } from './principal-scan.ts'
 import { LiveStateFollower, liveStateDirs, liveStateFileOf, SHADOW_FOLLOW_MS, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
+import { decisionAsker } from './recovery-attempt.ts'
 
 /** otto/mamoru#343: the Monad snapshot loop reads every 5 minutes (RPC budget, otto/mamoru#285); the worked reader tolerates gaps up to 25. */
 const MONAD_SNAPSHOT_MS = 5 * 60_000
@@ -135,6 +142,8 @@ const V6_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV6.po
 const V7_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV7.policyId]: conservadorLiveV7, [conservadorLabV7.policyId]: conservadorLabV7 }
 /** otto/mamoru#428: `conservadorLiveV8`/`conservadorLabV8` (v7 without Monad, on v6's contracts) — never in `POLICIES` either. */
 const V8_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV8.policyId]: conservadorLiveV8, [conservadorLabV8.policyId]: conservadorLabV8 }
+/** otto/mamoru#618: `conservadorLiveV9`/`conservadorLabV9` (`70 / 30`: cbBTC held beside the vault, on v6's contracts) — never in `POLICIES` either. */
+const V9_POLICIES_BY_ID: Record<string, PolicyVersion> = { [conservadorLiveV9.policyId]: conservadorLiveV9, [conservadorLabV9.policyId]: conservadorLabV9 }
 
 /**
  * Spec 007 (otto/mamoru#151) T7: a v2/v3 `policyId` (the only kind any live account names today) resolves exactly
@@ -171,6 +180,9 @@ export function resolveNamedPolicy(policyId: string, env: Record<string, string 
   // otto/mamoru#428: v8 runs on the same contracts as v7.
   const v8 = V8_POLICIES_BY_ID[policyId]
   if (v8) return v6Deployable(env, reg) ? deployedV8(v8, env, reg) : undefined
+  // otto/mamoru#618: v9 too.
+  const v9 = V9_POLICIES_BY_ID[policyId]
+  if (v9) return v6Deployable(env, reg) ? deployedV9(v9, env, reg) : undefined
   const v4 = V4_POLICIES_BY_ID[policyId]
   if (!v4) return undefined
   return deployedV4(v4, env)
@@ -251,6 +263,12 @@ function deployedV8(v8: PolicyVersion, env: Record<string, string | undefined>, 
   return withActionPolicy(v8, v6.actionPolicy!.address, [V8_POOLS.stables, V8_POOLS.balance, V8_POOLS.btc], { gasPolicy: v6.actionPolicy!.gasPolicy!, contractVersion: 3 })
 }
 
+/** otto/mamoru#618 (spec 020 HB-01): the v9 policy on the contracts v8 runs on, with the same checks. */
+function deployedV9(v9: PolicyVersion, env: Record<string, string | undefined>, registry: Registry = baseRegistry): PolicyVersion {
+  const v6 = deployedV6(conservadorLiveV6, env, registry)
+  return withActionPolicy(v9, v6.actionPolicy!.address, [V9_POOLS.stables, V9_POOLS.balance, V9_POOLS.btc], { gasPolicy: v6.actionPolicy!.gasPolicy!, contractVersion: 3 })
+}
+
 /** otto/mamoru#251: the v6 pause gate reads MamoruActionPolicyV3's pause, on chain: a gate bound to another policy is refused. */
 export async function assertV6Gate(client: PublicClient, v6: PolicyVersion): Promise<void> {
   const ap = v6.actionPolicy
@@ -304,6 +322,18 @@ export function resolveV8Policy(chain: PolicyVersion['chain'], env: Record<strin
 }
 
 /**
+ * otto/mamoru#618: the v9 policy an owner's choice of `70 / 30` puts an account on, on the same conditions as v8, or
+ * undefined. Never a default nor a renewal's own move: only the choice reaches it.
+ */
+export function resolveV9Policy(chain: PolicyVersion['chain'], env: Record<string, string | undefined>, registry: Registry = baseRegistry): PolicyVersion | undefined {
+  if (chain === 'monad') return undefined
+  if (env.MAMORU_ONCHAIN_POLICY_V4 !== '1' || !v6Deployable(env, registry)) return undefined
+  // The Worker rebuilds what the owner signs with the registry's gas policy: with any other one it is not offered.
+  if (!isDeployed('MamoruGasPolicy', registry) || env.MAMORU_GAS_POLICY_ADDRESS!.toLowerCase() !== registryAddress('MamoruGasPolicy', registry).toLowerCase()) return undefined
+  return deployedV9(chain === conservadorLiveV9.chain ? conservadorLiveV9 : conservadorLabV9, env, registry)
+}
+
+/**
  * Spec 007 T7 (d): the v4 policy the renew row may move this operator's v2/v3 accounts to (same chain as the
  * operator's own policy), or undefined when the opt-in is off. Read at boot like `resolveNamedPolicy`; whether an
  * account is offered the move is the D1 flag `onchain_action_policy_v4`, read on every view.
@@ -316,6 +346,18 @@ export function resolveV4Policy(chain: PolicyVersion['chain'], env: Record<strin
 
 /** Accounts whose stored policy is a v4 one, when this operator was started without the v4 opt-in or its addresses. */
 export function assertV4Resolvable(accounts: readonly { accountKey: string; policyId?: string }[], env: Record<string, string | undefined>): void {
+  // otto/mamoru#618: v9 accounts need v6's contracts too.
+  const v9Ids = new Set([conservadorLiveV9.policyId, conservadorLabV9.policyId])
+  const onV9 = accounts.filter((a) => a.policyId && v9Ids.has(a.policyId))
+  if (onV9.length) {
+    let v9: PolicyVersion | undefined
+    try {
+      v9 = resolveV9Policy(conservadorLiveV9.chain, env) ?? resolveV9Policy(conservadorLabV9.chain, env)
+    } catch {
+      v9 = undefined
+    }
+    if (!v9) throw new Error(`${onV9.length} account(s) run conservador-live-v9 (${onV9.map((a) => a.accountKey.slice(0, 8)).join(', ')}): start with MAMORU_ONCHAIN_POLICY_V4=1 and MAMORU_GAS_POLICY_ADDRESS set, MamoruActionPolicyV3 and MamoruPauseGate pinned in the registry`)
+  }
   // otto/mamoru#428: v8 accounts need v6's contracts too.
   const v8Ids = new Set([conservadorLiveV8.policyId, conservadorLabV8.policyId])
   const onV8 = accounts.filter((a) => a.policyId && v8Ids.has(a.policyId))
@@ -502,6 +544,19 @@ export function parseRecoveryWatchMs(v: string | undefined): number {
   const n = Number(t)
   if (!/^[0-9]+$/.test(t) || !Number.isSafeInteger(n) || n < 60_000 || n > 3_600_000) throw new Error(`MAMORU_RECOVERY_WATCH_MS must be a whole number of milliseconds from 60000 to 3600000: ${v}`)
   return n
+}
+
+/**
+ * otto/mamoru#607: MAMORU_PRINCIPAL_SCAN, whether the principal scan (otto/mamoru#519) reads the chain: `off` (the default)
+ * or `on`. Its only reader, the vs-mix benchmark, is hidden (MIX_LISTED = false in the app), and the scan cost up to 480
+ * log reads an hour per chain. Off keeps every stored scan and still serves it read-only on the snapshot; it only stops
+ * new reads. Anything else is refused at boot.
+ */
+export function parsePrincipalScan(v: string | undefined): 'off' | 'on' {
+  if (v === undefined || v.trim() === '') return 'off'
+  const t = v.trim()
+  if (t !== 'off' && t !== 'on') throw new Error(`MAMORU_PRINCIPAL_SCAN must be off or on: ${v}`)
+  return t
 }
 
 /** Whole USDC from the env, as base units; refuses anything that is not a positive whole number up to 1e9. */
@@ -696,6 +751,77 @@ export function assertWritePolicy(policy: PolicyVersion, registry: Registry, cha
  */
 const SIDE_PROVIDER_TIMEOUT_MS = 8_000
 const SIDE_CLIENT_TIMEOUT_MS = 60_000
+/**
+ * otto/mamoru#652: the proxy that only the watch of the accounts' Safes on Ethereum reads through: the l1 provider, then the trusted ones,
+ * and the public ones once none of those answers, so that one account out of its quota does not leave the watch blind. A proxy of its
+ * own: what a public node says never reaches a cache that a move from Ethereum reads, and nothing is signed or sent on it. Its name is
+ * that of the other one, for they are the same providers: each has one name and one state of its quota.
+ */
+export function ethereumWatchProxy(o: { upstream: string; trusted: readonly string[]; fallbacks: readonly string[] } & Pick<RpcProxyOptions, 'fetch' | 'metrics' | 'quota' | 'shadow'>): ReturnType<typeof startRpcProxy> {
+  const { upstream, trusted, fallbacks, ...rest } = o
+  return startRpcProxy(upstream, {
+    trusted: [...trusted, ...fallbacks],
+    fallbacks: [],
+    spare: fallbacks,
+    logRanges: {},
+    chunkLogs: false,
+    providerTimeoutMs: SIDE_PROVIDER_TIMEOUT_MS,
+    headLag: 0n,
+    idleTimeoutSec: SIDE_IDLE_TIMEOUT_SEC,
+    chainId: ETHEREUM_CHAIN_ID,
+    name: 'l1',
+    ...rest,
+  })
+}
+
+/**
+ * What BridgeOut and the operator ask each other about an account's owners, on Base only: elsewhere the operator's own chain
+ * is not the home, and the home's address read there would answer the owners the account was created with. Unset, BridgeOut
+ * takes the home as not read and refuses where it decides (spec 018 RC-40, RC-41).
+ */
+export function wireHomeAndEthereum(bo: Pick<BridgeOut, 'backupPort' | 'approverOf' | 'homeOwnersNow'>, operator: Pick<Operator, 'siblingBackup' | 'approverOf' | 'homeOwnersNow'>, chainId: number): void {
+  if (chainId !== BASE_CHAIN_ID) return
+  // otto/mamoru#508: the add of a backup owner follows the home to the account's Safe on Ethereum, through BridgeOut.
+  operator.siblingBackup = bo.backupPort()
+  // otto/mamoru#613: the passkey that approves on Ethereum is the one the request names, under the same flag as on Base.
+  bo.approverOf = (ctx) => operator.approverOf(ctx)
+  bo.homeOwnersNow = (ctx) => operator.homeOwnersNow(ctx)
+}
+
+/**
+ * Spec 018 RC-30: who tells this operator how a recovery stands on the network that the other one sends on. Monad, on the operator of Base: by
+ * its own provider there and two independent ones, because the home is finalized on that word. Base, on the one of Monad: by the one provider it
+ * has there. Anyone can finalize a request whose time is over, so on that word hangs only which of the two goes first.
+ */
+export function recoveryReadersFor(o: { chainId: number; monad?: { client: PublicClient | null; upstream?: string; trusted: readonly string[] }; home?: PublicClient; operators?: string; setting?: string }): { readers: NonNullable<OperatorConfig['recoveryReaders']>; problem: string | null } {
+  if (o.chainId !== BASE_CHAIN_ID) return o.home ? { readers: { [BASE_CHAIN_ID]: { client: o.home, witnesses: 'none' } }, problem: null } : { readers: {}, problem: 'no recovery of an account with a Safe here starts: its home on Base is not read (MAMORU_HOME_RPC_URL)' }
+  if (!o.monad?.client || !o.monad.upstream) return { readers: {}, problem: 'no recovery of an account with a Safe on Monad starts: Monad is not read here (MAMORU_MONAD_RPC_URL)' }
+  try {
+    const { witnesses, problem } = recoveryWitnesses({ upstream: o.monad.upstream, trusted: o.monad.trusted, operators: o.operators, setting: o.setting, forked: isLoopback(o.monad.upstream) })
+    return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses } }, problem: problem && `on Monad, ${problem.replace('MAMORU_RPC_TRUSTED', 'the trusted RPCs of Monad')}` }
+  } catch (e) {
+    // It stops no recovery but those of an account with a Safe there, and nothing else that this operator does. Whoever asks for one is refused for this.
+    const why = e instanceof Error ? e.message : String(e)
+    return { readers: { [BRIDGE_MONAD_CHAIN_ID]: { client: o.monad.client, witnesses: [], problem: why } }, problem: `on Monad, recoveries cannot finish: ${why}` }
+  }
+}
+
+/** What a recovery of every Safe lacks, told to ops at boot: by the live operator, and only once it offers such a recovery (`every`, its own switch). Before that nothing needs it. */
+export const recoveryLacks = (problem: string | null, o: { live: boolean; shadow: boolean; every: boolean }): string | null => (o.every && o.live && !o.shadow ? problem : null)
+
+/** Every URL of a provider that a recovery is confirmed by, or that says how it stands: what one of them answers can end in the log. */
+export const recoveryUrls = (env: Record<string, string | undefined>): string[] => ['MAMORU_MONAD_RPC_URL', 'MAMORU_MONAD_RPC_TRUSTED', 'MAMORU_L1_RPC_URL', 'MAMORU_L1_RPC_TRUSTED', 'MAMORU_HOME_RPC_URL'].flatMap((name) => urlsFromEnv(name, '', env))
+
+/**
+ * otto/mamoru#613 (spec 018 RC-33): who tells the app Worker that a recovery finished: the live operator alone. A shadow, a
+ * lab operator that is not live, or a live one on a fork (a loopback upstream) can hold a copy of the live state, and what
+ * its chain says is not true of the real accounts: on a fork only a Worker that is itself local is told.
+ */
+export function recoveryTellerFor(o: { settingsUrl?: string; secret: string; live: boolean; shadow: boolean; forked: boolean }): Pick<OperatorConfig, 'tellRecovery'> {
+  if (!o.settingsUrl || !o.live || o.shadow || (o.forked && !isLoopback(o.settingsUrl))) return {}
+  return { tellRecovery: recoveryTeller({ url: o.settingsUrl, secret: o.secret }) }
+}
+
 /** Their loopback servers keep a connection open while its failover runs (a little over the client's budget). */
 const SIDE_IDLE_TIMEOUT_SEC = 70
 
@@ -719,6 +845,7 @@ export async function bootOperator(o: BootOptions) {
   const bootedAt = Date.now()
   // otto/mamoru#601: env knobs are refused here, before anything starts, not when the watch is scheduled.
   const recoveryWatchMs = parseRecoveryWatchMs(process.env.MAMORU_RECOVERY_WATCH_MS)
+  const principalScan = parsePrincipalScan(process.env.MAMORU_PRINCIPAL_SCAN)
   const gitSha = await gitShaOnce(process.cwd())
   const rpcMetrics = new RpcMetrics(o.stateDir)
   // otto/mamoru#418: one book of providers out of quota for every proxy of this operator, kept across restarts.
@@ -746,16 +873,27 @@ export async function bootOperator(o: BootOptions) {
     }),
     onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
     alsoPause: sharedLimiter(),
+    journalPath: join(o.stateDir, `chain-journal-${chain.chainId}.sqlite`),
   })
   // otto/mamoru#590: MAMORU_RPC_ROUTERS (a Lasso RPC on the Monad unit) goes to this proxy only, after every other
   // provider; each router proves this chain before its first use. Unset (Base): none.
-  const proxy = startRpcProxy(o.rpcUrl, { trusted: trustedUrls, metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail, routers: routersFromEnv(), ...(o.shadow ? { shadow: true } : {}) })
+  // otto/mamoru#608: on Base, no provider with a quota (the upstream included) spends more than MAMORU_HISTORY_CAP requests
+  // an hour on the history ranges of a capped purpose (history-cap.ts: the principal scan); past it the read is refused,
+  // never answered empty. Off on any other chain (the Monad unit boots here too).
+  const proxy = startRpcProxy(o.rpcUrl, { trusted: trustedUrls, metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, historyCap: historyCapFor(chain.chainId), chainTail, routers: routersFromEnv(), ...(o.shadow ? { shadow: true } : {}) })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
-  const backfillHyper = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(o.rpcUrl).hostname) ? null : hypersyncFromEnv(chain.chainId)
-  const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized'> | undefined =>
+  const forked = isLoopback(o.rpcUrl)
+  // otto/mamoru#613: who confirms that a recovery is final, told apart from the provider behind the proxy: from here on
+  // `o.rpcUrl` is the proxy.
+  const confirm = recoveryWitnesses({ upstream: o.rpcUrl, trusted: trustedUrls, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked })
+  // And who is asked what waits at a nonce of the relayer: every provider a send may have gone to, the public ones too.
+  const relayerPeers = noncePeers([o.rpcUrl, ...trustedUrls, ...fallbacksFromEnv(process.env, chain.chainId)], forked)
+  const backfillHyper = forked ? null : hypersyncFromEnv(chain.chainId)
+  const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized' | 'wideDead'> | undefined =>
     backfillHyper
       ? {
+          wideDead: () => hypersyncDead(backfillHyper.token),
           readWide: hypersyncTransfers(backfillHyper, (page) => safeMetrics(() => rpcMetrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), 'snapshot', HYPERSYNC_LABEL))),
           finalized: async () => {
             const n = (await snapshotClient.getBlock({ blockTag: 'finalized' })).number
@@ -809,6 +947,9 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#428: v8 is offered where v7 is (same contracts), behind `base_v8`.
   const v8Policy = v6Policy ? resolveV8Policy(policy.chain, process.env) : undefined
   if (v8Policy) assertBootPolicies(policy, v8Policy, registry, { live, writes: writes.on })
+  // otto/mamoru#618: v9 where v8 is (same contracts).
+  const v9Policy = v8Policy ? resolveV9Policy(policy.chain, process.env) : undefined
+  if (v9Policy) assertBootPolicies(policy, v9Policy, registry, { live, writes: writes.on })
   if (writes.on) assertWritePolicy(policy, registry, chainId)
   const store = new StateStore(o.stateDir)
   // otto/mamoru#523 (boot v3): a shadow takes the live state file again every SHADOW_FOLLOW_MS, so it decides on what
@@ -834,7 +975,7 @@ export async function bootOperator(o: BootOptions) {
   const refusal = writeRefusal(registry, writes.on ? { chainId, optIn: writes.optIn } : undefined)
   // otto/mamoru#523: every relayer of a shadow carries SHADOW_REFUSAL, checked once they all exist (below).
   const relayers: Relayer[] = []
-  const relayer = new Relayer(relayerKey, relayerClient, via('relayer'), chainId, o.shadow ? SHADOW_REFUSAL : refusal)
+  const relayer = new Relayer(relayerKey, relayerClient, via('relayer'), chainId, o.shadow ? SHADOW_REFUSAL : refusal, relayerPeers)
   relayers.push(relayer)
   // otto/mamoru#215: the bridge leg of v6 accounts (Base operator only, assertBaseOnlyFeatures). The mints on Monad are
   // sent by this same relayer key in its own nonce space there (as on Ethereum for bridge-out): not the Monad
@@ -845,6 +986,7 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#285: the Monad leg goes through its own proxy, like Base: MAMORU_MONAD_RPC_URL and any
   // MAMORU_MONAD_RPC_TRUSTED for reads, public RPCs only for sends and log witnesses. Never one RPC alone.
   let monadProxy: ReturnType<typeof startRpcProxy> | null = null
+  let monadClient: PublicClient | null = null
   if (o.monadRpcUrl) {
     // A configured RPC on another chain is a misconfiguration and refuses the boot; one that is down is not.
     if ((await wrongChainCount([o.monadRpcUrl, ...urlsFromEnv('MAMORU_MONAD_RPC_TRUSTED', '')], BRIDGE_MONAD_CHAIN_ID)) > 0)
@@ -866,6 +1008,7 @@ export async function bootOperator(o: BootOptions) {
     })
     const monadUrl = `${monadProxy.url}c/bridge-monad`
     const monad = createPublicClient({ transport: http(monadUrl, { batch: true, timeout: SIDE_CLIENT_TIMEOUT_MS }) })
+    monadClient = monad as PublicClient
     // Review of #144: a wrong chain or domain refuses the boot; Monad unreachable does not stop the Base operator: the
     // leg starts without reading or sending anything on Monad until the same check passes.
     let checked = true
@@ -897,10 +1040,13 @@ export async function bootOperator(o: BootOptions) {
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
   const knobs = capAndDepth(o, policy)
-  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() })
+  // Said at every start while they are too few: until then no recovery starts or finishes here.
+  if (confirm.problem && live && !o.shadow) logErr('[alert]', confirm.problem)
+  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() }).map((t) => ({ ...t, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) as PublicClient }))
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
+  const homeOperator = peerList.find((p) => p.chainId === BASE_CHAIN_ID)
   // otto/mamoru#251: the operators of v6's remote chains provision each account's own Safe there (Base only, v6 offered).
   // otto/mamoru#293: the V4 stack of this chain, only when its registry file pins all four contracts (none of V4 otherwise).
   const oneAuth = oneAuthV4Deployment(registry) ?? undefined
@@ -908,6 +1054,13 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#293, Monad side: the home chain read before a design-C Safe's step 1 (its home migrated on Base).
   const homeRpcUrl = process.env.MAMORU_HOME_RPC_URL
   const homeClient = oneAuth && chainId !== BASE_CHAIN_ID && homeRpcUrl ? createPublicClient({ transport: http(homeRpcUrl, { timeout: 15_000 }) }) : undefined
+  const recoveryRead = recoveryReadersFor({
+    chainId,
+    monad: { client: monadClient, upstream: o.monadRpcUrl, trusted: urlsFromEnv('MAMORU_MONAD_RPC_TRUSTED', '') },
+    home: homeClient ?? (chainId !== BASE_CHAIN_ID && homeRpcUrl ? createPublicClient({ transport: http(homeRpcUrl, { timeout: 15_000 }) }) : undefined),
+    operators: process.env.MAMORU_RPC_OPERATORS,
+    setting: process.env.MAMORU_RECOVERY_WITNESSES,
+  })
   // otto/mamoru#278: a V4 home's returns from its Safe on Monad, minted here by the relayer (a live, writing operator only).
   const monadV4 = (): { v4: Address; usdc: Address } | null => {
     try {
@@ -936,13 +1089,27 @@ export async function bootOperator(o: BootOptions) {
     checkPeers()
     setTimeout(checkPeers, 60_000).unref?.()
   }
+  // otto/mamoru#615: the team's Safe as a guardian. Unset: not offered, and nothing of it runs. A value that cannot be read stops the
+  // start. Good only when it is on every network served from here: on Base also on the peers', read by this operator itself.
+  const teamSafes = teamSafesFromEnv(process.env)
+  for (const why of teamSafesLost(Object.values(store.state.accounts), teamSafes)) logErr('[alert]', why)
+  const teamSafe = teamSafes ? new TeamSafeReads(teamSafes, [{ chainId, client, registry }, ...(remotePeers[BRIDGE_MONAD_CHAIN_ID] ? [{ chainId: BRIDGE_MONAD_CHAIN_ID, client: monadClient, registry: monadRegistry }] : [])]) : null
+  let teamSafesSaid: string | null = null
+  const onTeamSafes = (app: TeamSafeIds | null) => {
+    if (teamSafe) return teamSafe.compare(app)
+    const why = teamSafesDiffer(null, app)
+    if (why && why !== teamSafesSaid) logErr('[alert]', `${why}. An account that has one beside its recovery file would be refused here`)
+    teamSafesSaid = why
+  }
   let retune = () => {}
   // otto/mamoru#129: reassigned once the snapshot loop exists (it needs `operator`, built below); the settings
   // source is wired to call whatever this holds at the time, on every change it applies, not only the first.
   let syncYieldLedger = (): void => {}
   const settings = o.settingsUrl
-    ? new EngineSettingsSource({ url: o.settingsUrl, secret: o.secret, stateDir: o.stateDir, allocation: policy.allocation, override: settingsOverride(knobs, o), onChange: () => { retune(); syncYieldLedger() } })
+    ? new EngineSettingsSource({ url: o.settingsUrl, secret: o.secret, stateDir: o.stateDir, allocation: policy.allocation, override: settingsOverride(knobs, o), onChange: () => { retune(); syncYieldLedger() }, onTeamSafes })
     : null
+  // otto/mamoru#617: without the settings URL, what the owners chose still holds, from the file of the last accepted pull.
+  const strategies = settings ?? heldStrategies(o.stateDir)
   if (settings && settings.status().override.length) console.log(`[settings] EMERGENCY OVERRIDE from env: ${settings.status().override.join(', ')} win over D1 until removed from the env`)
   // otto/mamoru#245: the stuck deadlines of each account's burns come from its engine settings (bridge.stuckAfterMin).
   if (bridgeMonad && settings) bridgeMonad.stuckAfterOf = (accountKey) => bridgeStuckAfterOf(settings.forAccount(accountKey).settings)
@@ -975,21 +1142,29 @@ export async function bootOperator(o: BootOptions) {
       // otto/mamoru#501: funding's Safe reads kept while the chain tail watches the Safe (null with MAMORU_CHAIN_TAIL off).
       fundingTail: proxy.chainTail,
       ...knobs,
-      trustedClients: trustedParsed.map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
+      trustedClients: trustedParsed.map(({ label, client }) => ({ label, client })),
+      recoveryWitnesses: confirm.witnesses,
+      recoveryReaders: recoveryRead.readers,
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
-      trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
-      ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
+      trustedScrub: makeScrubber([...trustedParsed.map((t) => t.url), ...recoveryUrls(process.env)]),
+      ...(strategies ? { strategies } : {}),
+      ...recoveryTellerFor({ settingsUrl: o.settingsUrl, secret: o.secret, live, shadow: !!o.shadow, forked }),
+      ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts(), opsSettingsFresh: () => settings.fresh() } : {}),
+      ...(teamSafe ? { teamSafe } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),
       ...(v6Policy ? { v6Policy } : {}),
       ...(v7Policy ? { v7Policy } : {}),
       ...(v8Policy ? { v8Policy } : {}),
+      ...(v9Policy ? { v9Policy } : {}),
       guardReadsState: new GuardReadsState(o.stateDir),
       poolStatsStateFile: join(o.stateDir, 'pool-stats.json'),
       ...(peers ? { peers } : {}),
       ...(bridgeMonad ? { bridgeMonad } : {}),
       ...(remoteDepth ? { remoteDepth } : {}),
       ...(Object.keys(remotePeers).length ? { remotePeers } : {}),
+      // otto/mamoru#613 (spec 018 RC-23): who decides of a recovery that has a request here.
+      ...(chainId !== BASE_CHAIN_ID && homeOperator ? { askRecoveryDecision: decisionAsker(homeOperator.url, o.secret) } : {}),
       ...(oneAuth ? { oneAuth } : {}),
       ...(homeClient ? { homeClient } : {}),
       ...(returnHome ? { returnHome } : {}),
@@ -1004,13 +1179,21 @@ export async function bootOperator(o: BootOptions) {
     relayer,
     store,
   )
+  const recoveryNeeds = (problem: string | null) => {
+    const lacks = recoveryLacks(problem, { live, shadow: !!o.shadow, every: operator.everySafe })
+    if (lacks) logErr(`[alert]${namesSetting(lacks)}`, lacks)
+  }
+  recoveryNeeds(recoveryRead.problem)
+  if (chainId === BASE_CHAIN_ID && !o.l1RpcUrl) recoveryNeeds('no recovery of an account starts: Ethereum is not read here (MAMORU_L1_RPC_URL)')
   // otto/mamoru#512: no Safe on another chain for an account whose home holds a recovery guardian (it would hold none).
-  for (const peer of Object.values(remotePeers)) peer.guard = (accountKey, ctx) => operator.guardianBlocksRemote(accountKey, ctx)
+  for (const peer of Object.values(remotePeers)) peer.guard = (accountKey, ctx, step) => operator.remoteMayStart(accountKey, ctx, step)
   // otto/mamoru#251: an account's own Safe on a remote chain is provisioned when its approval lands, and again every
   // minute until its operator reports it running (a deploy that failed, a peer that was down).
   if (Object.keys(remotePeers).length) setInterval(() => void scoped('remotes', () => operator.tickRemotes()), 60_000).unref?.()
   // otto/mamoru#277: each relayer's native balance is read on this minute tick, at most every 10 min (metrics.ts RELAYER_READ_MS).
   setInterval(() => void scoped('relayers', () => operator.tickRelayers()), 60_000).unref?.()
+  // otto/mamoru#624: engine ops signed and never seen landing, of every account; each asked every ENGINE_OP_PENDING_MS.
+  setInterval(() => void scoped('operator', async () => operator.tickStranded()), 60_000).unref?.()
   // otto/mamoru#498: a backup owner add sent and not settled yet is read again every minute; the owner-set lock waits on it.
   let backupTick = false
   setInterval(() => {
@@ -1019,14 +1202,12 @@ export async function bootOperator(o: BootOptions) {
     void scoped('operator', () => operator.tickBackupInFlight()).finally(() => (backupTick = false))
   }, 60_000).unref?.()
   // otto/mamoru#497: recoveries this operator relayed: finalized after their 7-day wait, released once cancelled.
-  let recoveryTick = false
-  setInterval(() => {
-    if (recoveryTick) return
-    recoveryTick = true
-    void scoped('recovery', () => operator.tickGuardianRecoveries()).finally(() => (recoveryTick = false))
-  }, 60_000).unref?.()
+  // One pass at a time: the operator says so itself when one is still running.
+  setInterval(() => void scoped('recovery', () => operator.tickGuardianRecoveries()), 60_000).unref?.()
   // otto/mamoru#512: recovery requests on every Safe this operator holds (relayed by Mamoru or not), for the ops alert and
-  // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a seven-day wait.
+  // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a wait of days.
+  // otto/mamoru#615: the code and the wait of each recovery module of the registry first, now and on every pass until they are known.
+  void scoped('recovery', () => operator.checkRecoveryModules())
   let watchTick = false
   const runWatch = () => {
     if (watchTick) return
@@ -1035,6 +1216,15 @@ export async function bootOperator(o: BootOptions) {
   }
   setTimeout(runWatch, 30_000).unref?.()
   setInterval(runWatch, recoveryWatchMs).unref?.()
+  // otto/mamoru#652: the accounts' Safes on Ethereum, on their own: a provider of Ethereum that hangs does not hold the watch of Base.
+  let ethereumTick = false
+  const runEthereumWatch = () => {
+    if (ethereumTick) return
+    ethereumTick = true
+    void scoped('ethwatch', () => operator.tickRecoveryWatchEthereum()).finally(() => (ethereumTick = false))
+  }
+  setTimeout(runEthereumWatch, 45_000).unref?.()
+  setInterval(runEthereumWatch, recoveryWatchMs).unref?.()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {
@@ -1078,7 +1268,7 @@ export async function bootOperator(o: BootOptions) {
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
     }
     const ledger = withYieldLedger(o.stateDir, read, receipts)
-    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
+    if (principalScan === 'on') startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
     // spec 013 plan §3.5: the CCTP journals ride on the Base snapshot, so the Worker counts USDC in flight once.
     // otto/mamoru#413: each account's savings figure rides on the same snapshot, from the operator's books at its block.
     // otto/mamoru#438: and what the operator vouches of each account's flows (flow-cover.ts), on the same transport and budget.
@@ -1126,7 +1316,7 @@ export async function bootOperator(o: BootOptions) {
       () => budget.over(),
     )
     monadSnapshot.start()
-    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
+    if (principalScan === 'on') startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
     console.log('[snapshot] Monad worked-capital loop on (MAMORU_SNAPSHOT_MONAD=1)')
   }
   let yieldLedgerOn = false
@@ -1143,13 +1333,18 @@ export async function bootOperator(o: BootOptions) {
   // an alert, not a stop: bridge-out is built all the same, so moves in flight keep counting toward the cap and its
   // minute tick finishes them once Ethereum answers again. A wrong chain still refuses the boot.
   let l1Proxy: ReturnType<typeof startRpcProxy> | null = null
+  let l1WatchProxy: ReturnType<typeof startRpcProxy> | null = null
   if (o.l1RpcUrl) {
     // A configured RPC on another chain is a misconfiguration and refuses the boot; one that is down is not.
-    if ((await wrongChainCount([o.l1RpcUrl, ...urlsFromEnv('MAMORU_L1_RPC_TRUSTED', '')], ETHEREUM_CHAIN_ID)) > 0)
+    const l1Trusted = urlsFromEnv('MAMORU_L1_RPC_TRUSTED', '')
+    const l1Fallbacks = urlsFromEnv('MAMORU_L1_RPC_FALLBACKS', L1_PUBLIC_FALLBACKS)
+    // Named from the provider's own URL, as for Base above.
+    const l1Confirm = recoveryWitnesses({ upstream: o.l1RpcUrl, trusted: l1Trusted, operators: process.env.MAMORU_RPC_OPERATORS, setting: process.env.MAMORU_RECOVERY_WITNESSES, forked: isLoopback(o.l1RpcUrl) })
+    if ((await wrongChainCount([o.l1RpcUrl, ...l1Trusted], ETHEREUM_CHAIN_ID)) > 0)
       throw new Error('MAMORU_L1_RPC_URL or MAMORU_L1_RPC_TRUSTED names an RPC that is not on Ethereum Mainnet')
     l1Proxy = startRpcProxy(o.l1RpcUrl, {
-      trusted: urlsFromEnv('MAMORU_L1_RPC_TRUSTED', ''),
-      fallbacks: urlsFromEnv('MAMORU_L1_RPC_FALLBACKS', L1_PUBLIC_FALLBACKS),
+      trusted: l1Trusted,
+      fallbacks: l1Fallbacks,
       logRanges: {},
       chunkLogs: false,
       trustedLogsOnly: true,
@@ -1184,8 +1379,9 @@ export async function bootOperator(o: BootOptions) {
       if (onChain === 'wrong') throw new Error('MAMORU_L1_RPC_URL is not an Ethereum Mainnet RPC (wrong chain)')
       logErr('[alert]', 'MAMORU_L1_RPC_URL and its trusted RPCs are unreachable at boot: moves from Ethereum wait until Ethereum answers and proves its chain')
     }
+    if (chainId === BASE_CHAIN_ID) teamSafe?.chains.push({ chainId: ETHEREUM_CHAIN_ID, client: l1 as unknown as PublicClient, registry: registryFor(ETHEREUM_CHAIN_ID) })
     const enabledFor = (accountKey: string) => settings?.forAccount(accountKey).settings.bridgeOut?.enabled === true
-    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null)
+    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null, noncePeers([o.l1RpcUrl, ...l1Trusted, ...l1Fallbacks], isLoopback(o.l1RpcUrl)))
     relayers.push(l1Relayer)
     // #180: with an ERC-20 paymaster the account pays its own gas in USDC. The operator bundles the userOp itself on a
     // second loopback bundler (no ERC-7562 factory-stake rule, so the Safe deploys in initCode): the relayer fronts
@@ -1215,6 +1411,8 @@ export async function bootOperator(o: BootOptions) {
     bridgeOut = new BridgeOut(l1, l1Relayer, o.stateDir, fetch, Date.now, process.env.ACROSS_API_KEY, enabledFor, aa, chainId === BASE_CHAIN_ID ? { client, relayer } : null)
     guard = bridgeOut.bundlerGuard()
     const bo = bridgeOut
+    bo.recoveryWitnesses = l1Confirm.witnesses
+    recoveryNeeds(l1Confirm.problem && `on Ethereum, ${l1Confirm.problem.replace('MAMORU_RPC_TRUSTED', 'MAMORU_L1_RPC_TRUSTED')}`)
     // otto/mamoru#212: USDC on its way to Base counts toward the account's cap.
     operator.bridgeInFlight = (accountKey) => bo.inFlightUsdc(accountKey)
     // otto/mamoru#309: the sibling's C is the C a V4 home of the account signs on Base.
@@ -1224,9 +1422,20 @@ export async function bootOperator(o: BootOptions) {
     bo.siblingHomeOwners = (ctx) => operator.homeOwnersOnChain(ctx)
     operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
-    // otto/mamoru#508: the add of a backup owner follows the home to the account's Safe on Ethereum, through BridgeOut.
-    if (chainId === BASE_CHAIN_ID) operator.siblingBackup = bo.backupPort()
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
+    bo.siblingGuardians = (account, at) => operator.siblingGuardians(account, at)
+    bo.siblingGuardiansSent = (accountKey, change, nonce) => operator.siblingGuardiansSent(accountKey, change, nonce)
+    bo.siblingGuardiansSet = (accountKey, change) => operator.siblingGuardiansSet(accountKey, change)
+    wireHomeAndEthereum(bo, operator, chainId)
+    if (operator.siblingBackup) {
+      l1WatchProxy = ethereumWatchProxy({ upstream: o.l1RpcUrl, trusted: l1Trusted, fallbacks: isLoopback(o.l1RpcUrl) ? [] : l1Fallbacks, metrics: rpcMetrics, quota, ...(o.shadow ? { shadow: true } : {}) })
+      const nodes = watchNodes({ url: `${l1WatchProxy.url}c/ethwatch`, providers: watchProviders(o.l1RpcUrl, l1Trusted, l1Fallbacks), labelOf: l1WatchProxy.labelOf, operators: rpcOperators(process.env.MAMORU_RPC_OPERATORS), timeoutMs: SIDE_CLIENT_TIMEOUT_MS })
+      const watch = new WatchNodes(nodes)
+      operator.watchEthereum(watch, operator.siblingBackup)
+      const { none, line } = watchLine(watch, bo.recoveryWitnesses === 'none')
+      if (none) logErr('[alert] (MAMORU_RPC_OPERATORS)', line)
+      else console.log(`[recovery-watch] ${line}`)
+    }
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
     if (chainId === BASE_CHAIN_ID && oneAuth) bo.home = { announce: (accountKey, onSigned) => operator.announceSiblingHome(accountKey, onSigned), outcome: (op) => operator.lane1Outcome(op) }
@@ -1239,6 +1448,13 @@ export async function bootOperator(o: BootOptions) {
     if (aa) console.log(`[operator] bridge-out uses userOps on Ethereum: gas paid in USDC through the ${paymaster!.name} paymaster, bundled by the operator`)
     if (bo.pendingCctp() > 0) console.log(`[operator] bridge-out: ${bo.pendingCctp()} CCTP move(s) to finish on Base`)
     console.log(`[operator] bridge-out from Ethereum available (on per account from /ops), relayer ${relayer.address} (${wei ?? 'unknown'} wei on Ethereum)`)
+  }
+  // otto/mamoru#613: what is confirmed by two providers fails for everybody without them, so a deploy looks at this line.
+  console.log(`[operator] ${witnessLine([[chainId, confirm.witnesses], ...(chainId === BASE_CHAIN_ID ? [[ETHEREUM_CHAIN_ID, bridgeOut?.recoveryWitnesses ?? null] as const] : [])])}`)
+  // otto/mamoru#615: the team's Safe, read now and every quarter of an hour. Nothing runs without one.
+  if (teamSafe) {
+    void scoped('recovery', () => teamSafe.read())
+    setInterval(() => void scoped('recovery', () => teamSafe.read()), TEAM_SAFE_READ_MS).unref?.()
   }
   // otto/mamoru#523: every relayer this boot built refuses in a shadow, checked before anything serves or reviews.
   if (o.shadow) assertShadowRelayers(relayers)
@@ -1274,6 +1490,7 @@ export async function bootOperator(o: BootOptions) {
       bundler?.stop()
       proxy.stop()
       l1Proxy?.stop()
+      l1WatchProxy?.stop()
       monadProxy?.stop()
       rpcMetrics.persist()
     },

@@ -88,7 +88,7 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
       const relayer = new Relayer(RELAYER_KEY, pc, rpc, 8453)
       const records = new Map<string, BackupInFlight>()
       // anvil mines only on a send: no block comes to make an add BACKUP_CONFIRM_SECONDS deep (#539), so the depth is 0 here.
-      const relay = new BackupOwnerRelay({ chainId: 8453, registry: baseRegistry, client: pc, confirmations: 0n, relayer: () => relayer.address, send: (tx, onSigned) => relayer.send(tx, undefined, undefined, onSigned), inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) } })
+      const relay = new BackupOwnerRelay({ uncounted: () => false, chainId: 8453, registry: baseRegistry, client: pc, confirmations: 0n, relayer: () => relayer.address, send: (tx, onSigned) => relayer.send(tx, undefined, undefined, onSigned), inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) } })
       const sent: string[] = []
       // The operator's two routes, as server.ts dispatches them, on the context the Worker signs.
       const operatorFetch = async (url: string, init?: RequestInit) => {
@@ -106,7 +106,14 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
         }
       }
       // otto/mamoru#498: the Worker reads the home's owners itself before it records them (its pool wants https URLs).
-      const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-fork.test' }, operatorFetch, chainFetch: (_url, init) => fetch(rpc, init) })
+      // It asks Ethereum too, where this account has no Safe (otto/mamoru#636): only Base is a fork here.
+      const chainFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.startsWith('https://base-fork.test')) return fetch(rpc, init)
+        const { id, method } = JSON.parse(String(init?.body)) as { id: number; method: string }
+        const result = { eth_chainId: '0x1', eth_getCode: '0x', eth_getBlockByNumber: { number: '0x7', timestamp: `0x${Math.floor(Date.now() / 1000).toString(16)}` } }[method] ?? '0x7'
+        return Response.json({ jsonrpc: '2.0', id, result })
+      }
+      const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-fork.test' }, operatorFetch, chainFetch })
       const res = await register(h, PASSKEY_A)
       const cookie = sessionCookie(res)
       const { accountKey, address: safe } = (await res.json()) as { accountKey: string; address: Address }

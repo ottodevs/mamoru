@@ -22,7 +22,15 @@ export async function p256FromSpki(spki: ArrayBuffer | Uint8Array): Promise<{ x:
   return { x: toHex(raw.slice(1, 33)), y: toHex(raw.slice(33, 65)) }
 }
 
-export class PasskeyError extends Error {}
+export class PasskeyError extends Error {
+  constructor(
+    message: string,
+    /** The same browser and authenticator would give the same again: another one is needed. */
+    readonly unsupported = false,
+  ) {
+    super(message)
+  }
+}
 
 /**
  * authData out of a WebAuthn attestationObject (CBOR map with "fmt", "attStmt" and "authData"), for browsers whose
@@ -33,7 +41,7 @@ export function authDataFromAttestationObject(input: ArrayBuffer | Uint8Array): 
   const b = input instanceof Uint8Array ? input : new Uint8Array(input)
   let i = 0
   const fail = (): never => {
-    throw new PasskeyError('Your browser returned a passkey registration Mamoru could not read. Try another browser.')
+    throw new PasskeyError('Your browser returned a passkey registration Mamoru could not read. Try another browser.', true)
   }
   const head = (): { major: number; n: number } => {
     const first = b[i++]
@@ -90,7 +98,7 @@ function fromBase64url(s: string): Uint8Array {
  */
 export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pick<OwnerRequest, 'passkey' | 'proof' | 'transports'> & { userId: string }> {
   if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
-    throw new PasskeyError('This browser does not support passkeys. Open Mamoru in a browser with passkey support and try again.')
+    throw new PasskeyError('This browser does not support passkeys. Open Mamoru in a browser with passkey support and try again.', true)
   }
   const userId = crypto.getRandomValues(new Uint8Array(16))
   const credential = (await navigator.credentials.create({
@@ -109,10 +117,10 @@ export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pi
   if (!credential) throw new PasskeyError('No passkey was created. Try again.')
   const response = credential.response as AuthenticatorAttestationResponse
   if (response.getPublicKeyAlgorithm() !== ES256) {
-    throw new PasskeyError('Your authenticator did not create a P-256 passkey. Use another authenticator and try again.')
+    throw new PasskeyError('Your authenticator did not create a P-256 passkey. Use another authenticator and try again.', true)
   }
   const spki = response.getPublicKey()
-  if (!spki) throw new PasskeyError('Your browser did not return the passkey public key. Try another browser.')
+  if (!spki) throw new PasskeyError('Your browser did not return the passkey public key. Try another browser.', true)
   // Older Safari and Firefox have no getAuthenticatorData(): the same bytes are inside attestationObject.
   const authenticatorData = typeof response.getAuthenticatorData === 'function' ? response.getAuthenticatorData() : authDataFromAttestationObject(response.attestationObject)
   const { x, y } = await p256FromSpki(spki)

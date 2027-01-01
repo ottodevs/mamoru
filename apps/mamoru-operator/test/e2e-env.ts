@@ -45,20 +45,25 @@ export function clearProductionEnv(env: Record<string, string | undefined> = pro
   for (const k of Object.keys(env)) if ((PRODUCTION_ONLY as readonly string[]).includes(k) || /^(ALCHEMY|QUICKNODE)_/.test(k)) delete env[k]
 }
 
-/** The upstream an e2e fork of `chain` reads: E2E_RPC_URL / E2E_L1_RPC_URL, else the public node. Logs which, never the URL of a set one. */
-export function e2eUpstream(chain: keyof typeof PUBLIC_UPSTREAM): string {
+/** A public Base node for a script that reads eth_getLogs over more than the 200 blocks mainnet.base.org answers. It keeps
+ * no archive: only for a fork at the head. */
+export const PUBLIC_BASE_LOGS = 'https://base-rpc.publicnode.com'
+
+/** The upstream an e2e fork of `chain` reads: E2E_RPC_URL / E2E_L1_RPC_URL, else the public node (`publicUrl` for another one). Logs which, never the URL of a set one. */
+export function e2eUpstream(chain: keyof typeof PUBLIC_UPSTREAM, publicUrl: string = PUBLIC_UPSTREAM[chain]): string {
   const name = UPSTREAM_VAR[chain]
   const set = process.env[name]?.trim()
-  console.log(`[e2e] ${chain} fork upstream: ${set ? `${name}` : `public ${PUBLIC_UPSTREAM[chain]} (set ${name} for another)`}`)
-  return set || PUBLIC_UPSTREAM[chain]
+  console.log(`[e2e] ${chain} fork upstream: ${set ? `${name}` : `public ${publicUrl} (set ${name} for another)`}`)
+  return set || publicUrl
 }
 
 /**
  * A Base e2e's environment: production variables cleared, `RPC_URL` (what startForkProxy reads) set to the e2e
- * upstream, and with `livePolicy` the live policy contracts where the script has not set its own.
+ * upstream (`publicUrl` in place of the default public node), and with `livePolicy` the live policy contracts where the
+ * script has not set its own.
  */
-export function e2eBaseEnv(opts: { livePolicy?: boolean } = {}): string {
-  const upstream = e2eUpstream('base')
+export function e2eBaseEnv(opts: { livePolicy?: boolean; publicUrl?: string } = {}): string {
+  const upstream = e2eUpstream('base', opts.publicUrl)
   clearProductionEnv()
   process.env.RPC_URL = upstream
   if (opts.livePolicy) for (const [k, v] of Object.entries(LIVE_BASE_POLICY)) process.env[k] ??= v

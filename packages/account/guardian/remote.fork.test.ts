@@ -26,7 +26,7 @@ import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, monadRegistry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
 import { oneAuthV4Deployment, V4_DOMAIN_BY_CHAIN } from '@mamoru/policy'
 // First: the account modules import one another, and the guardian module must be initialized before its importers.
-import { cancelRecoveryTx, deriveRecoveryOwner, guardianMethods, readGuardian, recoveryRequestCall, signRecoveryRequest, type GuardianRead } from './index.ts'
+import { cancelRecoveryTx, deriveRecoveryOwner, guardianMethods, readGuardian, RECOVERY_MODULE, recoveryRequestCall, signRecoveryRequest, type GuardianRead } from './index.ts'
 import { startForkProxy, type ForkProxy } from '../../scenarios/proxy/index.ts'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../scenarios/fork/anvil.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey, signSafeTxWithPasskey } from '../../scenarios/webauthn/index.ts'
@@ -149,11 +149,11 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       await canonical(r, home)
       // The file starts a recovery on the remote (the relayer pays); the operator's rule reads it as not held; the passkey cancels.
       const owner = deriveRecoveryOwner(FILE_KEY, r.address)
-      const p = { chainId, safe: r.address, newOwners: [owner.address], nonce: g.recoveryNonce, registry: reg }
+      const p = { chainId, safe: r.address, newOwners: [owner.address], nonce: g.recoveryNonce, module: RECOVERY_MODULE, registry: reg }
       const req = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: g.guardians })
       expect((await send(req.to, req.data)).status).toBe('success')
       expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(false)
-      const cancel = cancelRecoveryTx(await nonceOf(r.address), reg)
+      const cancel = cancelRecoveryTx(await nonceOf(r.address), RECOVERY_MODULE)
       expect((await send(r.address, execTransactionData(cancel, signSafeTxWithPasskey(passkey, r.address, chainId, cancel)))).status).toBe('success')
       expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(true)
     },

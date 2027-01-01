@@ -3,6 +3,7 @@
 @theme {
   --color-paper: #f4f0e6;
   --color-rice: #f8f5ef;
+  --color-ground: #f2eee5; /* the average of the Kami A tile: what the page really shows; theme-color and the manifest use it (#631) */
   --color-ink: #0f0f0e;
   --color-wash: #d9d2c3;
   --color-emerald: #2f5d50;
@@ -65,7 +66,7 @@
     margin: 0;
     min-height: 100%;
     overflow-x: clip;
-    background-color: var(--color-rice);
+    background-color: var(--color-ground);
     /* Kami A (otto/mamoru#198): matte card with soft grain, the brand's screen paper. */
     background-image: url("/kami-a-tile.png");
     background-image: image-set(url("/kami-a-tile.webp") type("image/webp"), url("/kami-a-tile.png") type("image/png"));
@@ -375,9 +376,13 @@
     font: inherit;
     text-align: left;
   }
-  .tok-opt:hover:not(:disabled),
   .tok-opt[aria-selected='true'] {
     background: color-mix(in srgb, var(--color-wash) 45%, transparent);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .tok-opt:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--color-wash) 45%, transparent);
+    }
   }
   .tok-opt:disabled {
     cursor: not-allowed;
@@ -420,9 +425,6 @@
   .drawer::backdrop {
     background: color-mix(in srgb, var(--color-ink) 32%, transparent);
   }
-  .drawer[open] {
-    animation: sheet-side 280ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
   .drawer-in {
     display: grid;
     gap: 1.25rem;
@@ -447,9 +449,6 @@
       max-height: 86dvh;
       border-left: 0;
       border-top: 1px solid var(--color-wash);
-    }
-    .drawer[open] {
-      animation: sheet-up 280ms cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     .drawer-in {
       padding-top: 0.6rem;
@@ -506,8 +505,10 @@
     text-align: left;
     cursor: pointer;
   }
-  .row-open:hover {
-    color: var(--color-emerald);
+  @media (hover: hover) and (pointer: fine) {
+    .row-open:hover {
+      color: var(--color-emerald);
+    }
   }
   .row-open:focus-visible {
     outline: 2px solid var(--color-emerald);
@@ -538,9 +539,6 @@
   .xfer::backdrop {
     background: color-mix(in srgb, var(--color-ink) 38%, transparent);
   }
-  .xfer[open] {
-    animation: rise 220ms ease-out;
-  }
   .xfer-title {
     font-size: 1.2rem;
     line-height: 1.3;
@@ -569,9 +567,11 @@
   .xfer .xfer-close:focus-visible {
     outline-offset: 0;
   }
-  .xfer-close:hover {
-    color: var(--color-ink);
-    background: color-mix(in srgb, var(--color-wash) 55%, transparent);
+  @media (hover: hover) and (pointer: fine) {
+    .xfer-close:hover {
+      color: var(--color-ink);
+      background: color-mix(in srgb, var(--color-wash) 55%, transparent);
+    }
   }
   /* One focus ring for every control in a dialog, in the brand's ink green, never the browser's blue. */
   .xfer :where(button, a, summary, input, select, textarea):focus-visible {
@@ -948,8 +948,10 @@
     text-underline-offset: 4px;
     cursor: pointer;
   }
-  .approve-later:hover {
-    color: var(--color-ink);
+  @media (hover: hover) and (pointer: fine) {
+    .approve-later:hover {
+      color: var(--color-ink);
+    }
   }
   .approve .cta {
     padding: 0.85rem 1.35rem;
@@ -1080,8 +1082,10 @@
     background: var(--color-ink);
     color: var(--color-paper);
   }
-  .ob-btn.solid:hover:not(:disabled) {
-    background: var(--color-emerald);
+  @media (hover: hover) and (pointer: fine) {
+    .ob-btn.solid:hover:not(:disabled) {
+      background: var(--color-emerald);
+    }
   }
   .ob-btn.ghost {
     border: 1px solid color-mix(in srgb, var(--color-ink) 30%, transparent);
@@ -1143,16 +1147,6 @@
   to {
     opacity: 0;
     transform: translateY(-8px);
-  }
-}
-@keyframes sheet-side {
-  from {
-    transform: translateX(100%);
-  }
-}
-@keyframes sheet-up {
-  from {
-    transform: translateY(100%);
   }
 }
 @keyframes rise {
@@ -1406,8 +1400,10 @@
   color: var(--color-stone);
   white-space: nowrap;
 }
-.panel-head:hover .panel-toggle {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .panel-head:hover .panel-toggle {
+    color: var(--color-ink);
+  }
 }
 
 /* The engine's status line: the dot breathes as it always did, a soft halo around it. */
@@ -1421,6 +1417,60 @@
   letter-spacing: 0;
   text-transform: none;
   color: var(--color-muted);
+}
+/* otto/mamoru#617: the strategy of the account, a line over Working capital. The state wraps under the name on a phone. */
+.st-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 1.4rem;
+  margin-top: 2rem;
+  padding: 0.9rem 0;
+  border-top: 1px solid var(--color-wash);
+}
+.st-row p {
+  margin: 0;
+}
+.st-now {
+  display: flex;
+  align-items: baseline;
+  gap: 0.9rem;
+}
+.st-now .wc-kicker {
+  margin: 0;
+}
+.st-name {
+  font-size: 1.25rem;
+  line-height: 1.2;
+}
+.st-state {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.875rem;
+  color: var(--color-stone);
+}
+.st-row .chipbtn {
+  margin-left: auto;
+}
+.st-row + .panel.panel-v2 {
+  margin-top: 0.5rem;
+}
+@media (max-width: 700px) {
+  .st-row {
+    margin-top: 1.25rem;
+  }
+  .st-state {
+    order: 1;
+    width: 100%;
+  }
+  .st-row > .st-state:not(:empty) {
+    margin-top: 0.35rem;
+  }
+  .st-row .chipbtn {
+    min-height: 2.75rem;
+    padding-inline: 1rem;
+  }
 }
 .wc-status > .progress-dot {
   flex: none;
@@ -1573,9 +1623,11 @@
   text-decoration: none;
   border-bottom: 1px dotted var(--color-stone);
 }
-a.wc-link:hover {
-  color: var(--color-emerald);
-  border-bottom-color: var(--color-emerald);
+@media (hover: hover) and (pointer: fine) {
+  a.wc-link:hover {
+    color: var(--color-emerald);
+    border-bottom-color: var(--color-emerald);
+  }
 }
 .wc-amount {
   display: flex;
@@ -1886,9 +1938,11 @@ a.wc-link:hover {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.hist-what:hover {
-  text-decoration: underline;
-  text-decoration-color: var(--color-stone);
+@media (hover: hover) and (pointer: fine) {
+  .hist-what:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--color-stone);
+  }
 }
 .hist-what:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -1923,8 +1977,10 @@ a.wc-link:hover {
   border-radius: 999px;
   color: var(--color-ink);
 }
-.hist-lk:hover {
-  border-color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .hist-lk:hover {
+    border-color: var(--color-ink);
+  }
 }
 .hist-more {
   all: unset;
@@ -2042,8 +2098,10 @@ a.wc-link:hover {
     background-color 220ms var(--ease-out),
     transform 220ms var(--ease-out);
 }
-.panel-head:hover {
-  background: color-mix(in srgb, var(--color-wash) 32%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .panel-head:hover {
+    background: color-mix(in srgb, var(--color-wash) 32%, transparent);
+  }
 }
 .panel-head:active {
   background: color-mix(in srgb, var(--color-wash) 50%, transparent);
@@ -2167,8 +2225,10 @@ a.wc-link:hover {
   height: 1.6rem;
   transform: rotate(-90deg);
 }
-.panel-head:hover .chev {
-  border-color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .panel-head:hover .chev {
+    border-color: var(--color-ink);
+  }
 }
 
 .wc-unit {
@@ -2192,27 +2252,25 @@ a.wc-link:hover {
   font-size: 0.85rem;
 }
 
-/* A figure that just changed glows briefly: emerald when it grew, ink when it fell. */
-.num-tick {
-  display: inline-block;
-}
-.num-up {
-  animation: num-up 1400ms ease-out;
-}
-.num-down {
-  animation: num-down 1400ms ease-out;
-}
-@keyframes num-up {
-  0% {
-    color: var(--color-emerald);
-    text-shadow: 0 0 18px color-mix(in srgb, var(--color-emerald) 45%, transparent);
-  }
-}
-@keyframes num-down {
-  0% {
-    color: var(--color-muted);
-  }
-}
+/* otto/mamoru#634: a figure whose digits turn (motion.tsx `Roll`). The text holds the place and is what is read and copied; while
+   they turn it is transparent, and each digit is a column of ten over it, moved to its own. The column is drawn by CSS, so
+   the page holds no other digits than the figure's. */
+.rl { position: relative; display: inline-block; }
+.rl[data-turns] > .rl-t { opacity: 0; }
+.rl-o { position: absolute; left: 0; top: 50%; display: flex; line-height: 1; white-space: pre; transform: translateY(-50%); pointer-events: none; user-select: none; -webkit-user-select: none; }
+.rl-c { position: relative; }
+.rl-c::before { content: attr(data-c); }
+.rl-d { clip-path: inset(-0.02em -0.06em); }
+.rl-d::before { content: '0'; visibility: hidden; }
+.rl-s { position: absolute; left: 0; top: 0; transition: transform 480ms var(--e-out); }
+.rl-s::before { content: '0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9'; }
+.rl-o.is-up > .is-new { animation: rl-new 1.1s ease both; }
+.rl.is-in { animation: rl-in 220ms ease both; }
+.rl.is-again { animation: rl-again 240ms var(--e-out) both; }
+@keyframes rl-new { from { color: var(--color-emerald); } }
+@keyframes rl-in { from { opacity: 0; } }
+@keyframes rl-again { from { opacity: 0; transform: translateY(0.18em); } }
+@media (prefers-reduced-motion: reduce) { .rl.is-again { animation: none; } }
 
 /* The live mark by the brand (#255: a ring alone, no pill): it fills until the next reading, its core breathes; a tap
    reads now. Words only when there is something to say: "Offline", or a refused refresh's "Up to date". */
@@ -2238,8 +2296,10 @@ a.wc-link:hover {
   -webkit-tap-highlight-color: transparent;
   transition: transform 220ms var(--ease-out);
 }
-.live:hover .live-track {
-  stroke: var(--color-stone);
+@media (hover: hover) and (pointer: fine) {
+  .live:hover .live-track {
+    stroke: var(--color-stone);
+  }
 }
 .live:active {
   transform: scale(0.92);
@@ -2386,8 +2446,10 @@ a.wc-link:hover {
   -webkit-tap-highlight-color: transparent;
   transition: color 200ms ease-out;
 }
-.foot-link:hover {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .foot-link:hover {
+    color: var(--color-ink);
+  }
 }
 .foot-link:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -2409,6 +2471,28 @@ a.wc-link:hover {
   color: var(--color-ink);
 }
 
+/* otto/mamoru#616: the beta build's mark, a thin diagonal over the corner. It takes no room, no tap, and crosses only the
+   page's margin: the header's own padding starts after it. */
+.beta-mark { --d: 16px; position: fixed; z-index: 60; top: env(safe-area-inset-top, 0px); right: 0; width: calc(var(--d) * 2 + 14px); height: calc(var(--d) * 2 + 14px); margin: 0; overflow: hidden; pointer-events: none; }
+.beta-mark > [aria-hidden] { position: absolute; top: var(--d); right: calc(var(--d) - 100px); width: 200px; height: 13px; margin-top: -6.5px; transform: rotate(45deg); background: #efe3c4; border-block: 1px solid var(--color-ink); box-sizing: border-box; color: var(--color-ink); font-family: var(--font-mono); font-size: 8px; line-height: 11px; letter-spacing: .16em; text-indent: .16em; text-align: center; text-transform: uppercase; }
+@media (min-width: 1200px) {
+  .beta-mark { --d: 36px; }
+  .beta-mark > [aria-hidden] { height: 17px; margin-top: -8.5px; font-size: 10px; line-height: 15px; }
+}
+/* otto/mamoru#631: on a phone the diagonal would be cut by the top edge, under whatever the bar paints. There the ribbon is not
+   drawn (its screen-reader text stays) and the app's stamp is a small tag with both ends closed, in the header's own row,
+   about 10px right of the mark (components/ui.tsx Brand), a little tilted. Same colours, border and type; no pointer; outside the
+   logo's link. From 760px up the ribbon stays and the tag is not there. */
+.brand-wrap { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.beta-tag { display: none; }
+@media (max-width: 759px) {
+  .beta-mark > [aria-hidden] { display: none; }
+  .beta-tag { display: block; box-sizing: border-box; height: 15px; padding: 0 9px; background: #efe3c4; border: 1px solid var(--color-ink); border-radius: 3px; color: var(--color-ink); font-family: var(--font-mono); font-size: 9px; line-height: 13px; letter-spacing: .16em; text-indent: .16em; text-transform: uppercase; white-space: nowrap; transform: rotate(-3deg); pointer-events: none; }
+}
+/* At 320px the account line (the /ops flag signin_env_hint) and SETTINGS fill the row: the tag gives way, the line names Beta itself. */
+@media (max-width: 359px) {
+  .top-nav:has(.nav-account) .beta-tag { display: none; }
+}
 /* Recovery kit band (#473): full width at the very top of Portfolio, washed green, until the kit is saved. */
 .kit-band {
   display: flex;
@@ -2430,8 +2514,10 @@ a.wc-link:hover {
   text-underline-offset: 0.3em;
   cursor: pointer;
 }
-.kit-band-save:hover {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .kit-band-save:hover {
+    color: var(--color-ink);
+  }
 }
 .kit-band-save:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -2531,8 +2617,10 @@ a.wc-link:hover {
   border-bottom: 1px solid var(--color-wash);
   text-decoration: none;
 }
-.how-links a:hover {
-  color: var(--color-emerald);
+@media (hover: hover) and (pointer: fine) {
+  .how-links a:hover {
+    color: var(--color-emerald);
+  }
 }
 .how-where {
   margin-left: auto;
@@ -2592,14 +2680,18 @@ a.wc-link:hover {
   border-bottom: 1px solid transparent;
   transition: border-color 200ms ease-out;
 }
-.op-tx:hover {
-  border-bottom-color: currentColor;
+@media (hover: hover) and (pointer: fine) {
+  .op-tx:hover {
+    border-bottom-color: currentColor;
+  }
 }
 .op-tx svg {
   transition: transform 220ms var(--ease-out);
 }
-.op-tx:hover svg {
-  transform: translate(1px, -1px);
+@media (hover: hover) and (pointer: fine) {
+  .op-tx:hover svg {
+    transform: translate(1px, -1px);
+  }
 }
 .panel.is-open .op-row.is-new {
   animation: op-new 1800ms ease-out both;
@@ -2672,8 +2764,10 @@ a.wc-link:hover {
   color: var(--color-stone);
   text-decoration: none;
 }
-.mm-link:hover {
-  color: var(--color-emerald);
+@media (hover: hover) and (pointer: fine) {
+  .mm-link:hover {
+    color: var(--color-emerald);
+  }
 }
 .mm-links {
   display: flex;
@@ -2717,9 +2811,13 @@ a.wc-link:hover {
   transform: translateY(-0.12rem) rotate(45deg);
   transition: transform 180ms ease-out;
 }
-.mm-diy > summary:hover,
 .mm-diy[open] > summary {
   color: var(--color-ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  .mm-diy > summary:hover {
+    color: var(--color-ink);
+  }
 }
 .mm-diy[open] > summary::after {
   transform: translateY(0.08rem) rotate(-135deg);

@@ -1,7 +1,7 @@
 import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect } from 'react'
-import { ApiRequestError, useApi, type ApiClient } from './client.ts'
+import { useCallback, useEffect, useReducer } from 'react'
+import { ApiRequestError, useApi, type ApiClient, type VsIdleView } from './client.ts'
 import { whenIdle } from '../lib/lazy.tsx'
 
 export const queryKeys = {
@@ -24,10 +24,18 @@ export const queryKeys = {
   ops: (accountKey: string) => ['ops', accountKey] as const,
   withdrawAssets: (accountKey: string) => ['withdraw-assets', accountKey] as const,
   guardianStatus: (accountKey: string) => ['guardian-status', accountKey] as const,
+  signerNetworks: (accountKey: string) => ['signer-networks', accountKey] as const,
   recoveryRequests: (accountKey: string) => ['recovery-requests', accountKey] as const,
+  strategy: (accountKey: string) => ['strategy', accountKey] as const,
 }
 
 const TERMINAL = new Set(['confirmed', 'failed'])
+
+/** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. */
+export function useStrategy(accountKey: string, enabled: boolean) {
+  const api = useApi()
+  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000, refetchInterval: 60_000, refetchOnWindowFocus: true })
+}
 
 export function useConfig() {
   const api = useApi()
@@ -254,23 +262,148 @@ export const VS_IDLE_RETRY_MS = 15_000
 /** A vs-idle failure that answers the same when asked again: not retried, and polled at the normal pace. */
 const vsIdleFinal = (e: unknown) => e instanceof ApiRequestError && [401, 403, 404].includes(e.status)
 
+/** otto/mamoru#633: the answer says the cover is behind the last read: asked again this soon (the next pull lands it), not at the 5-minute poll. */
+export const VS_IDLE_BEHIND_MS = 20_000
+/** How long, from the first `wait` of a run, the skeleton shows and the page asks every 20 s; after it, the answer as it is and the 5-minute poll. A whole answer in between starts a new count. */
+export const VS_IDLE_WAIT_LIMIT_MS = 3 * 60_000
+
+/**
+ * otto/mamoru#633: what the page keeps of vs-idle beside the answer, in the query's own data (nothing of the owner's goes to storage, and
+ * nothing lives apart from the QueryClient: every purge of the cache, a lock, a sign-out, another tab's, takes it with the query):
+ * the last WHOLE answer and when it was read, and the run of `wait` answers (when it began, when it was last seen).
+ */
+/** What every lock and sign-out removes: every cached read but the named first keys (the session; the config where the page stays). The held vs-idle answer is the query's own data, so it goes with them. */
+export function dropAccountReads(qc: QueryClient, keep: readonly string[]): void {
+  qc.removeQueries({ predicate: (q) => !keep.includes(q.queryKey[0] as string) })
+}
+/** The reads in flight that a purge is about to drop, and no others: the ones it keeps (the session, the config) must finish, or nothing would start them again. */
+export function cancelAccountReads(qc: QueryClient, keep: readonly string[]): Promise<void> {
+  return qc.cancelQueries({ predicate: (q) => !keep.includes(q.queryKey[0] as string) })
+}
+
+export type VsIdleEnvelope = { answer: VsIdleView; whole?: { data: VsIdleView; at: number }; since?: number; seen?: number }
+/** The cache may hold the bare answer (the example account sets it so): that is an envelope with nothing kept. */
+export const envelopeOf = (d: VsIdleEnvelope | VsIdleView | undefined): VsIdleEnvelope | undefined => (d === undefined ? undefined : 'answer' in d ? d : { answer: d })
+
+/** The envelope after a read ends: a whole answer is kept and ends the run; a `wait` keeps the last whole one and counts (or restarts: a silence longer than two polls ends a run). */
+export function vsIdleNext(prev: VsIdleEnvelope | undefined, answer: VsIdleView, now: number): VsIdleEnvelope {
+  // Only an answer with its net is kept as the whole one: an n/a answer with no `wait` between must not push out the good one.
+  if (!answer.wait) return { answer, ...(answer.breakdown?.netUsd != null ? { whole: { data: answer, at: now } } : prev?.whole ? { whole: prev.whole } : {}) }
+  const sameRun = prev?.since !== undefined && now - (prev.seen ?? now) <= VS_IDLE_SAY_AGE_MS
+  return { answer, ...(prev?.whole ? { whole: prev.whole } : {}), since: sameRun ? prev!.since! : now, seen: now }
+}
+
 export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string | undefined, benchmarks = false) {
+  const queryKey = [...queryKeys.vsIdle(accountKey ?? ''), benchmarks ? 'benchmarks' : 'usdc'] as const
   return {
-    queryKey: [...queryKeys.vsIdle(accountKey ?? ''), benchmarks ? 'benchmarks' : 'usdc'] as const,
-    queryFn: () => api.vsIdle(accountKey as string, benchmarks),
+    queryKey,
+    queryFn: async (ctx: { client?: { getQueryData: (k: readonly unknown[]) => unknown }; queryKey: readonly unknown[]; signal?: AbortSignal }): Promise<VsIdleEnvelope> => {
+      const prev = envelopeOf(ctx.client?.getQueryData(ctx.queryKey) as VsIdleEnvelope | VsIdleView | undefined)
+      const v = await api.vsIdle(accountKey as string, benchmarks)
+      // A read that ends after the cache was purged (a lock, a sign-out) or cancelled writes nothing: its answer is of an account
+      // that may no longer be this one's, and the envelope is only ever the query's own data, never a store beside it.
+      if (ctx.signal?.aborted) throw new Error('vs-idle read cancelled')
+      return vsIdleNext(prev, v, Date.now())
+    },
     enabled: accountKey !== undefined,
     retry: (n: number, e: unknown) => n < 2 && !vsIdleFinal(e),
     retryDelay: (n: number) => 1_000 * 2 ** n,
-    refetchInterval: (q: { state: { status: string; error: unknown } }) => (q.state.status === 'error' && !vsIdleFinal(q.state.error) ? VS_IDLE_RETRY_MS : 5 * 60_000),
+    // The error state first (a 401, 403 or 404 never polls at 20 s); then an answer that waits for its cover, until the run's limit.
+    refetchInterval: (q: { state: { status: string; error: unknown; data?: VsIdleEnvelope | VsIdleView } }) => {
+      if (q.state.status === 'error') return !vsIdleFinal(q.state.error) ? VS_IDLE_RETRY_MS : 5 * 60_000
+      const env = envelopeOf(q.state.data)
+      // Only a cover on its way is asked again in 20 s; a movement inside the span clears with the next pull (the normal poll).
+      return env?.answer.wait === 'cover-behind' && Date.now() - (env.since ?? Date.now()) < VS_IDLE_WAIT_LIMIT_MS ? VS_IDLE_BEHIND_MS : 5 * 60_000
+    },
     // Only the same account's answer stands in (the benchmarks flag changed); another account's figures never do.
     placeholderData: <T,>(prev: T | undefined, prevQuery?: { queryKey: readonly unknown[] }) => (accountKey !== undefined && prevQuery?.queryKey[1] === accountKey ? prev : undefined),
   }
 }
 
+/** How long the last good vs-idle answer stands with no newer one, whatever the reason; past it the figures are n/a. */
+export const VS_IDLE_MAX_OLD_MS = 30 * 60_000
+/** Past two polls with no newer answer (a phone offline: its polls pause, they do not fail) the page says how old it is. */
+export const VS_IDLE_SAY_AGE_MS = 10 * 60_000
+type VsIdleRead<T> = { data: T | undefined; isError?: boolean; isPending?: boolean; dataUpdatedAt?: number; fetchStatus?: string; failureCount?: number; netComing?: boolean; waitLeftMs?: number }
+/** The age of the answer in hand; null for one that stands in for a read on its way (the benchmarks flag changed), which has none. */
+const vsIdleAge = <T,>(q: VsIdleRead<T>, now: number) => (q.data !== undefined && q.dataUpdatedAt ? now - q.dataUpdatedAt : null)
+/** A read under way that has not failed yet: its answer is a moment off. */
+const vsIdleOnItsWay = <T,>(q: VsIdleRead<T>) => q.fetchStatus === 'fetching' && !q.failureCount
+/**
+ * otto/mamoru#633: what the page shows of a vs-idle query. A read that fails after one that worked (a poll or a return to the
+ * tab while the phone's network is still waking, a Worker error) leaves the query in `error` with the last good answer still in
+ * `data`: that answer stands, for VS_IDLE_MAX_OLD_MS at most, and the page says how old it is (`vsIdleOldSince`), instead of the
+ * pill turning to n/a at the first failure. Only a query that never answered, or whose answer is past the limit, shows nothing.
+ */
+export function vsIdleShown<T>(q: VsIdleRead<T>, now: number = Date.now()): T | null {
+  if (q.data === undefined) return null
+  return (vsIdleAge(q, now) ?? 0) >= VS_IDLE_MAX_OLD_MS ? null : q.data
+}
+
+/**
+ * When the answer on screen was read, as an ISO time, for the page to name its age: while the latest read failed, or once it is
+ * VS_IDLE_SAY_AGE_MS old, but for the first try of a read under way (back on the tab, the new answer is a moment off).
+ */
+export function vsIdleOldSince<T>(q: VsIdleRead<T>, now: number = Date.now()): string | null {
+  const age = vsIdleAge(q, now)
+  if (age === null || !q.dataUpdatedAt || vsIdleShown(q, now) === null) return null
+  return q.isError || (age >= VS_IDLE_SAY_AGE_MS && !vsIdleOnItsWay(q)) ? new Date(q.dataUpdatedAt).toISOString() : null
+}
+
+/** No figure to show and one on its way: the first read, or the one after an absence longer than the limit. Skeletons, not n/a. */
+export const vsIdleComing = <T,>(q: VsIdleRead<T>, now: number = Date.now()): boolean => q.isPending === true || (vsIdleShown(q, now) === null && !q.isError && q.fetchStatus === 'fetching')
+
+/** How long until what is shown changes by the clock alone (the age appears, goes up a minute, or passes the limit); null: never. */
+export function vsIdleNextChange<T>(q: VsIdleRead<T>, now: number = Date.now()): number | null {
+  // The skeleton for a net that is on its way ends by the clock alone, offline too.
+  if (q.netComing && q.waitLeftMs !== undefined) return Math.max(q.waitLeftMs, 0) + 50
+  const age = vsIdleAge(q, now)
+  if (age === null || age >= VS_IDLE_MAX_OLD_MS) return null
+  if (!q.isError && age < VS_IDLE_SAY_AGE_MS) return VS_IDLE_SAY_AGE_MS - age
+  return Math.min(60_000 - (age % 60_000), VS_IDLE_MAX_OLD_MS - age)
+}
+
+/**
+ * The three above, kept true as time passes with no read ending. `rows`: for the lists that have no skeleton of their own (Working),
+ * the old answer stays until the one on its way lands, so they do not empty and fill again.
+ */
+export function useVsIdleShown<T>(q: VsIdleRead<T>): { view: T | null; oldSince: string | null; coming: boolean; netComing: boolean; rows: T | null } {
+  const [, tick] = useReducer((n: number) => n + 1, 0)
+  const now = Date.now()
+  const next = vsIdleNextChange(q, now)
+  useEffect(() => {
+    if (next === null) return
+    const t = setTimeout(tick, next)
+    return () => clearTimeout(t)
+  })
+  const [view, coming] = [vsIdleShown(q, now), vsIdleComing(q, now)]
+  return { view, oldSince: vsIdleOldSince(q, now), coming, netComing: q.netComing === true && !coming, rows: coming ? (q.data ?? null) : view }
+}
+
+/**
+ * otto/mamoru#633: an answer that waits for the cover is not shown as the figure. The last whole one stays, whole (pill, rows and chart
+ * are that one answer), as old as it is (the page says its age past VS_IDLE_SAY_AGE_MS; VS_IDLE_MAX_OLD_MS ends it). One that has expired
+ * counts as none. With none, what depends on the net (`netComing`: the pill and the deposited line) shows skeletons for the run's limit
+ * (VS_IDLE_WAIT_LIMIT_MS from its first `wait`); the APR, the pools and the fee rows of the answer stay. After it, the answer.
+ * `q.data` is the answer; `env` the envelope it came in.
+ */
+export function vsIdleHeld<Q extends { data: VsIdleView | undefined; dataUpdatedAt: number }>(q: Q, env: VsIdleEnvelope | undefined, now: number = Date.now()): Q & { netComing?: boolean; waitLeftMs?: number } {
+  if (!q.data?.wait) return q
+  const whole = env?.whole
+  if (whole && now - whole.at < VS_IDLE_MAX_OLD_MS) return { ...q, data: whole.data, dataUpdatedAt: whole.at }
+  // A movement inside the span: no skeleton, the answer as it is (n/a) at once; it clears with the next pull.
+  if (q.data.wait === 'movement') return q
+  const left = VS_IDLE_WAIT_LIMIT_MS - (now - (env?.since ?? now))
+  return left > 0 ? { ...q, netComing: true, waitLeftMs: left } : q
+}
+
 export function useVsIdle(accountKey: string | undefined, benchmarks = false) {
   const api = useApi()
   // otto/mamoru#519: `benchmarks` only while the session says the /ops flag vs_benchmarks covers the account.
-  return useQuery(vsIdleQuery(api, accountKey, benchmarks))
+  const q = useQuery(vsIdleQuery(api, accountKey, benchmarks))
+  const env = envelopeOf(q.data as VsIdleEnvelope | VsIdleView | undefined)
+  // Re-rendered by the clock too (useVsIdleShown), so the limit ends the skeleton with no read ending.
+  return vsIdleHeld({ ...q, data: env?.answer }, env)
 }
 
 /** The account address on chains Mamoru does not run on (a transfer sent on the wrong network). Slow poll, no retry: a failure shows nothing. */

@@ -133,6 +133,13 @@ write_unit_env() {
   echo "PORT=${port:-8787}" >"$fdir/units/$u.port"
 }
 
+# Accounts on 70 / 30 (docs/hold-book.md): lady may have sent something after the bundle, so none of them buys until a
+# person clears its hold book. Written in the state itself, before the operator starts.
+doubt_books() {
+  as_op bash -c 'set -e; f="$1/accounts.json"; [ -f "$f" ] || exit 0; umask 077
+    jq --arg at "$2" "(.accounts[] | select(.holdBook and (.holdBook.doubt | not)) | .holdBook.doubt) = {at: \$at, why: \"state restored\"}" "$f" >"$f.new"; mv "$f.new" "$f"' _ "$1" "$(date -u +%FT%TZ)"
+}
+
 if [ "${1:-}" != status ]; then
   exec 8>"$fdir/lock"; flock -n 8 || die "another mamoru-failover is running"
   # A run killed mid-unpack can leave a plain tar behind; holding the lock, none of these is in use.
@@ -193,6 +200,7 @@ case "${1:-}" in
       say "lady silent for ${hb}s; going ahead on --confirm-lady-down. What lady did after $b is not in this state."
     fi
     for u in "${start[@]}"; do [[ $u =~ $unit_re ]] || die "unknown unit $u"; done
+    for u in "${start[@]}"; do doubt_books "$srv/run/$u/state" || die "could not mark the hold books of $u; nothing started, decrypted state erased"; done
     set_fence "active $(now_ts) $b"
     echo "$when" >"$fdir/last-run"
     trap - EXIT

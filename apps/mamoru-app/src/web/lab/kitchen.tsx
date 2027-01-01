@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ApiContext } from '../api/client.ts'
 import { fixtureClient } from '../fixtures/client.ts'
 import { AreaChart, CATS, DayChart, Donut, EMERALD } from '../components/charts.tsx'
-import { Chevron, Fig, Fold, LiveSync, Spark, TweenPct, TweenUsd } from '../components/motion.tsx'
+import { Chevron, Fig, Fold, LiveSync, Spark, RollPct, RollUsd } from '../components/motion.tsx'
 import { showToast } from '../components/toast.tsx'
 import { TokenMark } from '../components/token-mark.tsx'
 import { AddressBlock, BasescanLink, Brand, Copy, Modal, Qr, Waiting } from '../components/ui.tsx'
@@ -152,13 +152,13 @@ function Motion() {
       <Spec name="Waiting (pulse)" file="components/ui.tsx">
         <Waiting>Waiting for the passkey</Waiting>
       </Spec>
-      <Spec name="TweenUsd / TweenPct (count up)" file="components/motion.tsx">
+      <Spec name="RollUsd / RollPct" file="components/motion.tsx">
         <div className="grid gap-2">
           <p className="m-0 font-serif text-[2rem] tabular-nums">
-            <TweenUsd raw={BigInt(Math.round(n * 1_000_000))} countUp />
+            <RollUsd raw={BigInt(Math.round(n * 1_000_000))} />
           </p>
           <p className="m-0 text-[1.2rem]">
-            <TweenPct value={n / 100} countUp />
+            <RollPct value={n / 100} />
           </p>
           <button type="button" className="chipbtn w-fit" onClick={() => setN((v) => v + 500)}>
             +500

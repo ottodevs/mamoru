@@ -87,12 +87,16 @@
 .wc-row-open {
   transition: background 0.15s;
 }
-.wc-row-open:hover,
 .wc-row-open:active {
   background: color-mix(in srgb, var(--color-emerald) 7%, transparent);
 }
-.wc-row-open:hover .wc-chev {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .wc-row-open:hover {
+    background: color-mix(in srgb, var(--color-emerald) 7%, transparent);
+  }
+  .wc-row-open:hover .wc-chev {
+    color: var(--color-ink);
+  }
 }
 
 /* The APR switch (otto/mamoru#517, mock v26): "30D · 24H", no frame; the chosen one inked and underlined. */
@@ -113,8 +117,10 @@
   text-transform: uppercase;
   color: var(--color-stone);
 }
-.wc-sw > button:hover {
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .wc-sw > button:hover {
+    color: var(--color-ink);
+  }
 }
 .wc-sw > button.on {
   color: var(--color-ink);
@@ -216,9 +222,11 @@
   text-align: center;
   color: var(--color-muted);
 }
-.history-panel .hist-more:hover {
-  border-color: var(--color-ink);
-  color: var(--color-ink);
+@media (hover: hover) and (pointer: fine) {
+  .history-panel .hist-more:hover {
+    border-color: var(--color-ink);
+    color: var(--color-ink);
+  }
 }
 .history-panel.panel-v2 .dash-title {
   font-size: 1.75rem;
@@ -375,6 +383,16 @@
 .move-steps .drawer-step-n {
   color: var(--color-stone);
   white-space: nowrap;
+}
+/* On a phone the transaction goes under what the step did: beside it, it ran over the words. */
+@media (max-width: 480px) {
+  .move-steps .drawer-step {
+    grid-template-columns: minmax(3rem, max-content) minmax(0, 1fr);
+    row-gap: 0.2rem;
+  }
+  .move-steps .drawer-step > :nth-child(3) {
+    grid-column: 2;
+  }
 }
 /* The unit stays beside the figure on a phone too (mock v26b): "1,036.76 USDC". */
 .wc-panel.panel-v2 .wc-sum .panel-unit-v2 {

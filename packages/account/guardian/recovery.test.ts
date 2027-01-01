@@ -1,13 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, getAddress, parseAbi, type Hex } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, getAddress, keccak256, pad, parseAbi, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { address, baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry, ethereumRegistry } from '@mamoru/registry'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../scenarios/webauthn/index.ts'
 import { passkeyOwner, signerFactoryAbi, SIGNER_FACTORY } from '../passkey-owner/index.ts'
 import { RECOVERY_MODULE, recoveryTypedData, socialRecoveryModuleAbi, type GuardianRead } from './index.ts'
 import {
+  finalizedToPasskey,
   finalizeToPasskeyCall,
+  finalizeWithSignersCall,
+  hasOwners,
   isRequestFor,
   parsePasskeyKey,
   planRecovery,
@@ -15,6 +18,7 @@ import {
   recoveryPasskeyOwner,
   recoveryRequestMessage,
   recoveryRequestSigner,
+  requestToOwnersCall,
   requestToPasskeyCall,
   verifyRecoveryRequestProof,
   type RecoveryRequestText,
@@ -31,7 +35,7 @@ const owner = recoveryPasskeyOwner(fresh.x, fresh.y)
 const SAFE = getAddress('0x00000000000000000000000000000000005afe97') as Address
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const T0 = Date.parse('2026-12-04T10:00:00Z')
-const text: RecoveryRequestText = { domain: 'app.mamoru.lol', account: SAFE, guardian: file.address, newOwner: owner.address, chainIds: [8453], nonce: 'n'.repeat(43), issuedAt: new Date(T0).toISOString() }
+const text: RecoveryRequestText = { domain: 'app.mamoru.lol', account: SAFE, guardian: file.address, newOwner: owner.address, chainIds: [8453], waitSeconds: 7 * 86_400, nonce: 'n'.repeat(43), issuedAt: new Date(T0).toISOString() }
 const multicall3Abi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'function aggregate3(Call3[] calls) payable returns ((bool success, bytes returnData)[])'])
 
 const read = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): Extract<GuardianRead, { kind: 'safe' }> => ({
@@ -47,6 +51,7 @@ const read = (over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): Extr
   guardianThreshold: 1n,
   recoveryNonce: 0n,
   request: null,
+  requests: over.request ? [{ ...over.request, module: RECOVERY_MODULE }] : [],
   ...over,
 } as Extract<GuardianRead, { kind: 'safe' }>)
 
@@ -83,8 +88,8 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
   })
 
   test('the EIP-712 signer is recovered for exactly the chain, Safe, owner and nonce it was signed for', async () => {
-    const p = { chainId: 8453, safe: SAFE, newOwner: owner.address, nonce: 4n }
-    const sig = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 4n }))
+    const p = { chainId: 8453, safe: SAFE, newOwner: owner.address, nonce: 4n, module: RECOVERY_MODULE }
+    const sig = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 4n, module: RECOVERY_MODULE }))
     expect(await recoveryRequestSigner(p, sig)).toBe(file.address)
     expect(await recoveryRequestSigner({ ...p, nonce: 5n }, sig)).not.toBe(file.address)
     expect(await recoveryRequestSigner({ ...p, chainId: 143 }, sig)).not.toBe(file.address)
@@ -92,8 +97,8 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
   })
 
   test('the request transaction: multiConfirmRecovery for [proxy] with execute, then createSigner, neither allowed to fail', async () => {
-    const sig = (await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 0n }))) as Hex
-    const call = requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n })
+    const sig = (await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: SAFE, newOwners: [owner.address], nonce: 0n, module: RECOVERY_MODULE }))) as Hex
+    const call = requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE })
     expect(call.to).toBe(address('Multicall3', baseRegistry))
     const [calls] = decodeFunctionData({ abi: multicall3Abi, data: call.data }).args as [{ target: Address; allowFailure: boolean; callData: Hex }[]]
     expect(calls.map((c) => [c.target, c.allowFailure])).toEqual([
@@ -106,12 +111,12 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
     const mk = decodeFunctionData({ abi: signerFactoryAbi, data: calls[1]!.callData })
     expect(mk.args).toEqual([fresh.x, fresh.y, owner.webauthn.verifiers])
     // The file is not a guardian here, or the owner is not this passkey's proxy: nothing is built.
-    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: stranger.address, signature: sig, guardians: [file.address], nonce: 0n })).toThrow()
-    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner: { ...owner, address: stranger.address }, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n })).toThrow()
+    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner, guardian: stranger.address, signature: sig, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE })).toThrow()
+    expect(() => requestToPasskeyCall({ chainId: 8453, safe: SAFE, owner: { ...owner, address: stranger.address }, guardian: file.address, signature: sig, guardians: [file.address], nonce: 0n, module: RECOVERY_MODULE })).toThrow()
   })
 
   test('the finalize transaction: createSigner then finalizeRecovery', () => {
-    const call = finalizeToPasskeyCall(SAFE, owner)
+    const call = finalizeToPasskeyCall(SAFE, RECOVERY_MODULE, owner)
     const [calls] = decodeFunctionData({ abi: multicall3Abi, data: call.data }).args as [{ target: Address; allowFailure: boolean; callData: Hex }[]]
     expect(calls.map((c) => c.target)).toEqual([SIGNER_FACTORY, RECOVERY_MODULE])
     expect(decodeFunctionData({ abi: socialRecoveryModuleAbi, data: calls[1]!.callData })).toMatchObject({ functionName: 'finalizeRecovery', args: [SAFE] })
@@ -129,5 +134,38 @@ describe('recovery with the recovery file for a new passkey (#497)', () => {
     expect(recoveredHoldsRule(read({ owners: [owner.address] }), owner.address, file.address)).toBe(true)
     expect(recoveredHoldsRule(read({ owners: [owner.address], guardians: [] }), owner.address, file.address)).toBe(false)
     expect(recoveredHoldsRule(read(), owner.address, file.address)).toBe(false)
+  })
+
+  test('RC-37: for the owners of a home, each passkey of them is made with it, and the plan and the event name them all', async () => {
+    const second = recoveryPasskeyOwner(new SoftwarePasskey(PASSKEY_SCALARS.a1).x, new SoftwarePasskey(PASSKEY_SCALARS.a1).y)
+    const to = { owners: [owner.address, second.address, stranger.address], threshold: 2 }
+    const signedFor = { chainId: 1, safe: SAFE, newOwners: to.owners, newThreshold: 2n, nonce: 4n, module: RECOVERY_MODULE }
+    const sig = (await file.signTypedData(recoveryTypedData(signedFor))) as Hex
+    const p = { chainId: 1, safe: SAFE, guardian: file.address, signature: sig, guardians: [file.address], nonce: 4n, module: RECOVERY_MODULE, registry: ethereumRegistry }
+    expect(await recoveryRequestSigner({ ...p, newOwner: to }, sig)).toBe(file.address)
+    expect(await recoveryRequestSigner({ ...p, newOwner: { ...to, threshold: 1 } }, sig)).not.toBe(file.address)
+    const calls = (data: Hex) => (decodeFunctionData({ abi: multicall3Abi, data }).args as [{ target: Address; allowFailure: boolean; callData: Hex }[]])[0]
+    const sent = calls(requestToOwnersCall({ ...p, to, signers: [owner, second] }).data)
+    expect(sent.map((c) => [c.target, c.allowFailure])).toEqual([[RECOVERY_MODULE, false], [SIGNER_FACTORY, false], [SIGNER_FACTORY, false]])
+    expect(decodeFunctionData({ abi: socialRecoveryModuleAbi, data: sent[0]!.callData }).args).toEqual([SAFE, to.owners, 2n, [{ signer: file.address, signature: sig }], true])
+    expect(sent.slice(1).map((c) => decodeFunctionData({ abi: signerFactoryAbi, data: c.callData }).args![0])).toEqual([owner.webauthn.x, second.webauthn.x])
+    expect(calls(finalizeWithSignersCall(SAFE, RECOVERY_MODULE, [second], ethereumRegistry).data).map((c) => c.target)).toEqual([SIGNER_FACTORY, RECOVERY_MODULE])
+    // A key that is none of the owners, or whose address is another.
+    expect(() => requestToOwnersCall({ ...p, to: { owners: [owner.address], threshold: 1 }, signers: [second] })).toThrow('not this passkey')
+    expect(() => finalizeWithSignersCall(SAFE, RECOVERY_MODULE, [{ ...second, address: owner.address }], ethereumRegistry)).toThrow('not this passkey')
+
+    const request = { approvals: 1n, newThreshold: 2n, executeAfter: 1_000n, newOwners: to.owners }
+    const turned = [...to.owners].reverse()
+    expect([planRecovery(read({ request }), to, 999n).kind, planRecovery(read({ request }), to, 1_000n).kind]).toEqual(['wait', 'finalize'])
+    for (const other of [{ ...request, newThreshold: 1n }, { ...request, newOwners: turned }, { ...request, newOwners: to.owners.slice(0, 2) }]) expect(planRecovery(read({ request: other }), to, 1_000n).kind).toBe('foreign')
+    expect(hasOwners({ owners: turned, threshold: 2n }, to)).toBe(true)
+    expect(hasOwners({ owners: turned, threshold: 1n }, to)).toBe(false)
+    for (const owners of [turned.slice(1), [...turned, SAFE], [SAFE, ...turned.slice(1)]]) expect(hasOwners({ owners, threshold: 2n }, to)).toBe(false)
+
+    // The hash of an indexed array is of its elements alone, without where it begins and how long it is.
+    const hashed = (owners: Address[]) => keccak256(`0x${encodeAbiParameters([{ type: 'address[]' }], [owners]).slice(2 + 128)}`)
+    const log = (owners: Address[], threshold: bigint, nonce: bigint) => ({ address: RECOVERY_MODULE as Address, topics: [encodeEventTopics({ abi: socialRecoveryModuleAbi, eventName: 'RecoveryFinalized' })[0]!, pad(SAFE), hashed(owners)], data: encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [threshold, nonce]) })
+    const of = (l: ReturnType<typeof log>) => finalizedToPasskey([l], SAFE, to, 4n, RECOVERY_MODULE)
+    expect([log(to.owners, 2n, 4n), log(to.owners, 1n, 4n), log(turned, 2n, 4n), log(to.owners, 2n, 5n), log([owner.address], 2n, 4n)].map(of)).toEqual([true, false, false, false, false])
   })
 })

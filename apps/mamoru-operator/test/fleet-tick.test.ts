@@ -242,18 +242,39 @@ describe('fleet tick, shadow (otto/mamoru#534)', () => {
     expect(t.metrics()).toMatchObject({ anchors: 1, anchorDisagree: 1, compared: 0, observations: 0 })
   })
 
-  test('armed with no engine observation for two minutes: anchors at the head, measured only', async () => {
+  test('armed with no engine observation: nothing is read until one comes, however late in the period (otto/mamoru#614)', async () => {
     const c = chain()
     const clock = timers()
     const { t } = tickOf(c, clock)
     const inp = input(0)
-    t.noteEngineObservation('k0', await observe(c.client, inp), inp)
+    const obs = await observe(c.client, inp)
     await t.tick()
-    const wait = clock.pending.at(-1)!
-    expect(wait.ms).toBe(120_000)
-    wait.fn()
+    expect(clock.pending).toHaveLength(0)
     await settle(t)
-    expect(t.metrics()).toMatchObject({ anchors: 1, observations: 1, compared: 0 })
+    expect(t.metrics()).toMatchObject({ ticks: 1, anchors: 0, observations: 0, compared: 0 })
+    t.noteEngineObservation('k0', obs, inp)
+    await settle(t)
+    expect(t.metrics()).toMatchObject({ anchors: 1, observations: 1, compared: 1 })
+  })
+
+  test('an engine the rotation waits for that stops observing does not end the comparisons (otto/mamoru#614)', async () => {
+    const c = chain()
+    const { t } = tickOf(c)
+    const inputs = [0, 1].map((i) => input(i))
+    const obs = await Promise.all(inputs.map((x) => observe(c.client, x)))
+    // k1 observed once, before the first tick, and never again.
+    t.noteEngineObservation('k1', obs[1]!, inputs[1]!)
+    const period = async () => {
+      await t.tick()
+      t.noteEngineObservation('k0', obs[0]!, inputs[0]!)
+      await settle(t)
+      return t.stats.compared
+    }
+    expect(await period()).toBe(1)
+    // Compared already in this rotation: this period waits for k1.
+    expect(await period()).toBe(1)
+    // k1 did not come: a new rotation, and k0 is compared again.
+    expect(await period()).toBe(2)
   })
 })
 

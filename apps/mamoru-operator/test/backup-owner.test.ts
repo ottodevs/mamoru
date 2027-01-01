@@ -97,6 +97,7 @@ function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simu
     safe.nonce += 1n
   }
   const relay = new BackupOwnerRelay({
+    uncounted: () => false,
     chainId: o.chainId ?? 8453,
     registry: o.registry ?? baseRegistry,
     // otto/mamoru#508: another chain's depth in blocks differs; these tests mine past it at once.
@@ -440,7 +441,7 @@ describe('backup owner relay, operator side (#507)', () => {
   test('#539: the depth fits in the submit wait; Base is 30 blocks (200 ms, measured 4 Dec: 10,000 blocks in 2,000 s); a chain without a block time refuses to build', () => {
     expect(BACKUP_CONFIRM_SECONDS * 1000).toBeLessThanOrEqual(BACKUP_CONFIRM_WAIT_MS - BACKUP_CONFIRM_POLL_MS)
     expect(BACKUP_CONFIRMATIONS).toBe(30n)
-    const deps = { registry: baseRegistry, client: {} as PublicClient, relayer: () => RELAYER, send: async () => ({}) as never, inFlight: { get: () => undefined, set: () => {}, clear: () => {} } }
+    const deps = { uncounted: () => false, registry: baseRegistry, client: {} as PublicClient, relayer: () => RELAYER, send: async () => ({}) as never, inFlight: { get: () => undefined, set: () => {}, clear: () => {} } }
     // chainOf's own refusal, not any other error of the constructor (ChainDescriptor.blockTimeMs is a required number)
     expect(() => new BackupOwnerRelay({ ...deps, chainId: 999_999 })).toThrow('chain id 999999 is not in SUPPORTED_CHAINS')
   })

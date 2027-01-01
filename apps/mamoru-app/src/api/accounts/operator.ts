@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono'
 import type { AccountContext, Address, MigrateV4Input, MonadSellInput, RemoteSpec, ReturnHomeInput, StopInput } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
+import { GuardianError, guardianFollow, guardiansHeld, sameFollow, type GuardianFollow, type SafeKnown } from '@mamoru/account/guardian'
 import { buildMonadSell, buildReturnHome, monadSellDeadlineMismatch, monadSellLines, monadSellPrice, RETURN_HOME_WMON_DUST, returnHomeLines, summaryMismatch } from '@mamoru/account/return-home'
 import { buildStop, parseRefundPolicy, quoteFloorMismatch, refundMismatch, stopQuotes, stopSummaryMismatch, uncoveredSessions } from '@mamoru/account/stop'
 import { registryFor, type Registry } from '@mamoru/registry'
@@ -12,11 +13,13 @@ import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { reconciledOwnerSet } from './owner-set.ts'
+import { ownerRpcUrls, readGuardiansTwice } from './safe-owners.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { accountFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
 import { defaultRemoteRegistry, remoteOf, upsertRemoteSleeve, verifyRemote, type RemoteRegistry } from '../remote.ts'
+import { answerWithCredentials, approvalsOf, approverNamed, credentialNamed, prepareFor, type ApproverKey } from './approver.ts'
 import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain-funding.ts'
 
 // Live funds (sprint amendment 2026-09-26 21:40): after the device session proves it owns the account,
@@ -33,7 +36,8 @@ export const OPERATOR_TIMEOUT_MS = 90_000
  */
 export const FUNDING_TIMEOUT_MS = 20_000
 
-export function accountContext(row: AccountRow): AccountContext {
+/** `approver`: otto/mamoru#613, the key of the passkey that approves this request, when it is not the creation one (approver.ts). */
+export function accountContext(row: AccountRow, approver?: ApproverKey): AccountContext {
   return {
     accountKey: row.account_key,
     chainId: row.chain_id,
@@ -43,6 +47,7 @@ export function accountContext(row: AccountRow): AccountContext {
     passkey: { credentialId: row.passkey_credential_id, x: row.passkey_x, y: row.passkey_y },
     ...(row.remote_json ? { remote: JSON.parse(row.remote_json) as RemoteSpec } : {}),
     ...(row.guardian ? { guardian: row.guardian } : {}),
+    ...(approver ? { approver } : {}),
   }
 }
 
@@ -80,7 +85,7 @@ export async function operatorSignature(secret: string, method: string, path: st
 }
 
 /** A signed GET of `/api/accounts/<key>/<what>` at the operator of `row`'s chain; null when it cannot be had (unset, unreachable, not OK). */
-async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> {
+export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> {
   const env = c.env
   const operatorUrl = operatorUrlFor(env, row.chain_id)
   if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return null
@@ -106,7 +111,14 @@ const tooLarge = (c: Context) => apiError(c, 413, 'Request body too large.', 'BO
  */
 const operatorFailed = (status: number) => status >= 500
 
-export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFunding, remoteRegistry: RemoteRegistry = defaultRemoteRegistry) {
+/**
+ * otto/mamoru#618 (strategy-move.ts): a check of its own around a request forwarded like any other. It gives a refusal, before
+ * the operator is called, or what to do with the operator's answer (null: none came): another answer in its place, or null
+ * to pass it on.
+ */
+export type ForwardGuard = (c: Context<AppEnv>, row: AccountRow, body: string) => Promise<Response | ((answer: { status: number; text: string } | null) => Promise<Response | null>)>
+
+export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFunding, remoteRegistry: RemoteRegistry = defaultRemoteRegistry, guards?: { strategyMove: { prepare: ForwardGuard; submit: ForwardGuard } }) {
   const routes = new Hono<AppEnv>()
 
   /**
@@ -230,6 +242,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const why = (() => {
       const home = BigInt(input.home) !== 0n
       if (body.chainId !== input.chainId) return 'chain'
+      if (input.guardians && !sibling) return 'guardians'
       if (input.addOwners?.length && !sibling) return 'owners'
       if (sibling) {
         // The account's own address on Ethereum, its home that same account on Base.
@@ -266,7 +279,28 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       if (sibling && hash.toLowerCase() !== (body.built?.safeTxHash ?? '').toLowerCase()) return 'hash'
       return null
     })()
-    return why ? refusedBuild(c, row, why) : null
+    if (why || !sibling) return why ? refusedBuild(c, row, why) : null
+    // otto/mamoru#613 (spec 018 RC-13): a sibling is set up with exactly the guardians the account's Safe on Base has. Both Safes are
+    // read here and the change is worked out again, whether or not the operator's answer has one: it does not get to say who can
+    // recover the account, nor to leave out that somebody should, or that the file of the creation should not any more.
+    try {
+      return sameFollow(input.guardians, await siblingFollow(c.env, row, BigInt(input.safeNonce) > 0n)) ? null : refusedBuild(c, row, 'guardians')
+    } catch (e) {
+      if (e instanceof GuardianError && e.code === 'NOT_READ') return apiError(c, 503, 'Your recovery method could not be checked just now. Nothing was signed. Try again in a minute.', 'SIBLING_UNAVAILABLE')
+      return refusedBuild(c, row, `guardians: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  /**
+   * What leaves the account's Safe on Ethereum with the guardians of the one on Base, each said by two of the Worker's own providers. `made`:
+   * what is signed spends a later nonce than the first, so that Safe is there, and providers that find none have not read it.
+   */
+  const siblingFollow = async (env: AppEnv['Bindings'], row: AccountRow, made: boolean): Promise<GuardianFollow | null> => {
+    const known = async (id: number): Promise<SafeKnown> => {
+      const r = chain ? await readGuardiansTwice(chain.fetch, ownerRpcUrls(env, id), id, row.address as Address) : null
+      return r?.kind === 'safe' ? guardiansHeld(r.modules, registryFor(id)) : r?.kind === 'none' && !(made && id === 1) ? 'not-made' : 'not-read'
+    }
+    const [home, there] = await Promise.all([known(BASE), known(1)])
+    return guardianFollow(there, home, (row.guardian ?? null) as Address | null, registryFor(1))
   }
   /**
    * otto/mamoru#428 (spec 014, step 1 of leaving Monad): a return home is passed on only when the Worker, with the same
@@ -456,7 +490,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -484,6 +518,11 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    const then = await opts.guard?.(c, row, body)
+    if (then instanceof Response) return then
+    // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
+    // names. With the flag off neither says anything and this is one call, as before.
+    const approvals = method === 'POST' ? await approvalsOf(c, row, 'owner') : null
     // Spec 014 RH-11: the Base fence first; the Monad operator is asked to prepare only behind it.
     if (method === 'POST' && row.chain_id !== BASE && c.req.path.endsWith('/return-home/prepare')) {
       const refused = await fenceFirst(c, row)
@@ -491,42 +530,60 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     }
     const url = new URL(c.req.url)
     const path = url.pathname + url.search
-    const header = base64url(JSON.stringify(accountContext(row)))
-    const ts = Math.floor(Date.now() / 1000).toString()
-    const sig = await operatorSignature(env.OPERATOR_SECRET, method, path, header, body, ts)
-    const headers: Record<string, string> = { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json' }
-    if (method !== 'GET') headers['content-type'] = 'application/json'
-
-    let res: Response
-    let text: string
-    try {
-      res = await operatorFetch(operatorUrl + path, {
-        method,
-        headers,
-        ...(method !== 'GET' ? { body } : {}),
-        signal: AbortSignal.timeout(opts.timeoutMs?.(c, row) ?? OPERATOR_TIMEOUT_MS),
-      })
-      text = await res.text()
-    } catch (e) {
-      console.error('operator unreachable', e instanceof Error ? e.message : String(e))
-      return (await opts.fallback?.(c, row)) ?? unavailable(c)
+    const secret = env.OPERATOR_SECRET
+    const send = async (approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
+      const header = base64url(JSON.stringify(accountContext(row, approver)))
+      const ts = Math.floor(Date.now() / 1000).toString()
+      const sig = await operatorSignature(secret, method, path, header, body, ts)
+      const headers: Record<string, string> = { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json' }
+      if (method !== 'GET') headers['content-type'] = 'application/json'
+      try {
+        const res = await operatorFetch(operatorUrl + path, {
+          method,
+          headers,
+          ...(method !== 'GET' ? { body } : {}),
+          signal: AbortSignal.timeout(opts.timeoutMs?.(c, row) ?? OPERATOR_TIMEOUT_MS),
+        })
+        return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
+      } catch (e) {
+        console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+        return (await opts.fallback?.(c, row)) ?? unavailable(c)
+      }
     }
-    if (opts.fallback && operatorFailed(res.status)) {
-      const answer = await opts.fallback(c, row)
-      if (answer) return answer
+    const preparing = c.req.path.endsWith('/prepare')
+    const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
+    if (approver instanceof Response) return approver
+    const answered = async (): Promise<Response> => {
+      const { r, by } = preparing ? await prepareFor(approvals, send) : { r: await send(approver), by: null }
+      if (r instanceof Response) return (await then?.(null)) ?? r
+      if (opts.fallback && operatorFailed(r.status)) {
+        const answer = await opts.fallback(c, row)
+        if (answer) return answer
+      }
+      const ok = r.status >= 200 && r.status < 300
+      if (ok && row.chain_id === BASE) {
+        const refused = await checkRemote(c, row, method, c.req.path, r.text)
+        if (refused) return refused
+      }
+      if (ok && method === 'POST') {
+        const refused = await checkBuilt(c, row, c.req.path, r.text)
+        if (refused) return refused
+      }
+      const instead = await then?.(r)
+      if (instead) return instead
+      const out = await answerWithCredentials(c, approvals, by, r)
+      return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
     }
-    if (res.ok && row.chain_id === BASE) {
-      const refused = await checkRemote(c, row, method, c.req.path, text)
-      if (refused) return refused
+    const answer = answered()
+    // What a guard does with the answer is done whether or not the owner still waits for it.
+    if (then) {
+      try {
+        c.executionCtx.waitUntil(answer.then(() => {}, () => {}))
+      } catch {
+        // No ExecutionContext in this runtime (e.g. tests): the request itself holds it.
+      }
     }
-    if (res.ok && method === 'POST') {
-      const refused = await checkBuilt(c, row, c.req.path, text)
-      if (refused) return refused
-    }
-    return new Response(text, {
-      status: res.status,
-      headers: { 'content-type': res.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-store' },
-    })
+    return answer
   }
 
   const forward = forwardWith()
@@ -539,6 +596,10 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
     routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
     routes.post(`/:accountKey/${action}`, forward)
+  }
+  if (guards) {
+    routes.post('/:accountKey/strategy-move/prepare', forwardWith({ guard: guards.strategyMove.prepare }))
+    routes.post('/:accountKey/strategy-move', forwardWith({ guard: guards.strategyMove.submit }))
   }
   return routes
 }

@@ -85,7 +85,10 @@ export const NO_WALLET_CONNECTED = 'No wallet connected.'
 
 /** Opens the WalletConnect picker (its code loads now) and resolves with the connected wallet; the picker closed: NO_WALLET_CONNECTED. */
 export async function connectWithWalletConnect(projectId: string): Promise<EIP1193Provider> {
+  // A dialog that closes while the code loads: no picker comes up on the page behind it (otto/mamoru#634 holds that from there on).
+  const asked = document.querySelector<HTMLDialogElement>('dialog[open]')
   const wc = await loadWalletConnect()
+  if (asked && !asked.open) throw new Error(NO_WALLET_CONNECTED)
   try {
     return await wc.connectWalletConnect(projectId)
   } catch (e) {

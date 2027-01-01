@@ -1,11 +1,12 @@
-import type { EthereumSiblingToSign, EthereumSiblingView } from '@mamoru/domain'
+import type { EthereumSiblingToSign, EthereumSiblingView, OwnerSignature } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
-import { signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
+import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
+import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from './sign-banner.tsx'
 
@@ -117,6 +118,13 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  // otto/mamoru#587: the passkey dialog goes with this notice: unmounted, or its plan moved on.
+  const { report, forget } = usePasskeyReporter()
+  const latest = useRef({ accountKey, prepared })
+  latest.current = { accountKey, prepared }
+  const approveRef = useRef<() => Promise<void>>(async () => undefined)
+  approveRef.current = approve
+  useEffect(() => forget, [accountKey, prepared, forget])
 
   async function prepare() {
     setError(null)
@@ -140,7 +148,16 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(prepared, storedCredential(accountKey))
+      // Only the prompt may open the passkey dialog; the submit has its own error and never offers a second signature.
+      let sig: OwnerSignature
+      try {
+        sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
+      } catch (e) {
+        const problem = promptProblemOf(e)
+        if (!problem) throw e
+        report({ problem, step: 'sign', retry: () => void approveRef.current() }, () => latest.current.accountKey === accountKey && latest.current.prepared === prepared)
+        return
+      }
       qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
       setPrepared(null)
     } catch (e) {

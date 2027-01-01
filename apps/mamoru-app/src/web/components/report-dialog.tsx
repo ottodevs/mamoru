@@ -6,6 +6,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { downloadBlob } from '../lib/download.ts'
+import { pop } from '../lib/pop.ts'
 import { REPORT_PERIODS, reportAllowed, reportRange, utcDay, type ReportPeriod, type ReportRange } from '../lib/report.ts'
 import { dayLabel } from './charts.tsx'
 import '../report.css'
@@ -123,7 +124,7 @@ export function ReportCard({ id, since, status, onDownload, onClose, now = Date.
   }
   const working = status.kind === 'working'
   return (
-    <div className="tr-card rep-card" id={id} role="dialog" aria-label={reportCopy.title} data-testid="report-dialog">
+    <div ref={pop} className="tr-card rep-card" id={id} role="dialog" aria-label={reportCopy.title} data-testid="report-dialog">
       <div className="tr-ph">
         <span>{reportCopy.title}</span>
         <button type="button" className="tr-x" aria-label={reportCopy.close} onClick={onClose}>

@@ -3,10 +3,13 @@
 // bundle. The picker lists the wallets installed on the phone (deep links) and shows a QR code on a computer.
 import { EthereumProvider } from '@walletconnect/ethereum-provider'
 import type { EIP1193Provider } from 'viem'
+import { putOver } from './sheet.ts'
 
 const BASE = 8453
 
 type Wc = Awaited<ReturnType<typeof EthereumProvider.init>>
+/** The part of the picker that is used here; the provider does not type it. */
+type Picker = { subscribeState?: (told: (state: { open: boolean }) => void) => () => void; close?: () => unknown }
 let shared: { projectId: string; provider: Promise<Wc> } | null = null
 
 /**
@@ -20,9 +23,6 @@ function hostPicker(): HTMLDialogElement | null {
   if (el.parentElement !== host) host.appendChild(el)
   return dialog
 }
-
-/** Esc closes the picker (it listens for it itself) and not the dialog around it: the dialog's cancel is held while it is open. */
-const holdCancel = (e: Event) => e.preventDefault()
 
 function providerFor(projectId: string): Promise<Wc> {
   if (shared?.projectId === projectId) return shared.provider
@@ -47,7 +47,7 @@ function providerFor(projectId: string): Promise<Wc> {
 
 /** Opens the wallet picker and resolves once a wallet is connected; rejects when the owner closes the picker. */
 export async function connectWalletConnect(projectId: string): Promise<EIP1193Provider> {
-  hostPicker()
+  const dialog = hostPicker()
   const p = await providerFor(projectId)
   // Each add starts from the picker: a session left from an earlier add (another wallet perhaps) is ended first.
   if (p.session) {
@@ -63,14 +63,28 @@ export async function connectWalletConnect(projectId: string): Promise<EIP1193Pr
       throw new Error('Could not reset the wallet connection. Try again.')
     }
   }
-  const dialog = hostPicker()
-  dialog?.addEventListener('cancel', holdCancel)
+  // The dialog that asked was closed meanwhile: no picker comes up on a page that did not ask for one.
+  if (dialog && !dialog.open) throw new Error('Connection request reset: the dialog that asked was closed.')
+  hostPicker()
+  const picker = p.modal as Picker | undefined
+  let release: (() => void) | undefined
+  // A task later: Escape closes the picker, which listens for it itself, and in the same task the browser sends the dialog its cancel.
+  const drop = () => {
+    if (release) setTimeout(release, 0)
+    release = undefined
+  }
+  // Only while the picker is on the screen: until then the dialog closes as ever, and a picker that comes after that has no place.
+  const told = ({ open }: { open: boolean }) => {
+    if (!open) drop()
+    else if (dialog?.open) release ??= putOver(dialog, () => void picker?.close?.())
+    else if (dialog) picker?.close?.()
+  }
+  const off = picker?.subscribeState?.(told)
   try {
     await p.connect()
   } finally {
-    // Esc reaches the picker (its keydown handler closes it, which ends connect()) before the browser sends the dialog its
-    // cancel: the hold is dropped a task later, after that cancel.
-    setTimeout(() => dialog?.removeEventListener('cancel', holdCancel), 0)
+    off?.()
+    drop()
   }
   return p as unknown as EIP1193Provider
 }

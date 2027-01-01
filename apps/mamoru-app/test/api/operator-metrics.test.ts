@@ -5,7 +5,7 @@ import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
 const SECRET = 'test-operator-secret'
 
-const AUTH = { account: '3f9a7c21', active: true, policyId: 'conservador-live-v2', policyVersion: '2', pools: ['pool:USDC/cbBTC/500'], validUntil: '2026-11-01T00:00:00.000Z', grants: [{ grant: 'enter-swap:pool:USDC/cbBTC/500', usedBps: 1200 }], capUsdc: 2000, capSource: 'override' as const, signedCapUsdc: 1000, holds: ['SESSION_RENEWAL_DUE'], deactivated: null }
+const AUTH = { account: '3f9a7c21', active: true, policyId: 'conservador-live-v2', policyVersion: '2', pools: ['pool:USDC/cbBTC/500'], validUntil: '2026-11-01T00:00:00.000Z', grants: [{ grant: 'enter-swap:pool:USDC/cbBTC/500', usedBps: 1200 }], capUsdc: 2000, capSource: 'override' as const, signedCapUsdc: 1000, holds: ['SESSION_RENEWAL_DUE'], deactivated: null, strategy: { choice: { id: 7, strategy: 'vault', policyId: null, kept: false }, runs: 'vault' as const, finished: true } }
 
 function rawMetrics(over: Partial<OperatorMetricsWire> = {}): OperatorMetricsWire {
   return {
@@ -302,5 +302,18 @@ describe('toStoredMetrics: authorizations (otto/mamoru#26)', () => {
     const old = rawMetrics() as Partial<OperatorMetricsWire>
     delete old.authorizations
     expect(toStoredMetrics(old).authorizations).toEqual([])
+  })
+
+  test('otto/mamoru#617: what the owner chose, field by field; a state this Worker does not know reads as unknown; null from an older operator', () => {
+    const of = (strategy: unknown) => toStoredMetrics(rawMetrics({ authorizations: [{ ...AUTH, strategy }] as never })).authorizations[0]!.strategy
+    const { choice } = AUTH.strategy!
+    expect(of({ ...AUTH.strategy, approval: '0xab', choice: { ...choice, proof: '0xab' } })).toEqual(AUTH.strategy)
+    expect(of({ choice: { ...choice, strategy: 'policy', policyId: 'conservador-live-v9', kept: true }, runs: 'unknown', finished: false })).toEqual({ choice: { id: 7, strategy: 'policy', policyId: 'conservador-live-v9', kept: true }, runs: 'unknown', finished: false })
+    expect(of({ choice: null, runs: 'none', finished: false })).toEqual({ choice: null, runs: 'none', finished: false })
+    expect(of({ choice, runs: 'half', finished: 'yes' })).toEqual({ choice, runs: 'unknown', finished: false })
+    const waits = { code: 'DECIDE_WAIT_DEPTH', since: '2026-12-27T01:00:00.000Z' }
+    expect(of({ ...AUTH.strategy, waits: { ...waits, amount: '5' } })).toEqual({ ...AUTH.strategy!, waits })
+    for (const bad of [null, { code: 7, since: waits.since }, { code: 'x', since: 'soon' }]) expect(of({ ...AUTH.strategy, waits: bad })).toEqual(AUTH.strategy)
+    for (const none of [undefined, null, 7, {}]) expect(of(none)).toBeNull()
   })
 })

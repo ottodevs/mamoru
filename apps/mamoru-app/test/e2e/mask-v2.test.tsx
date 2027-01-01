@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { dashboardV23, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
+import { dashboardV23, strategyOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
 import { activePlan } from '../../src/web/lib/plan.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { maskAmounts, setAmountsHidden } from '../../src/web/lib/mask.ts'
 import { PositionSheet } from '../../src/web/components/position-sheet.tsx'
 import type { OpView } from '@mamoru/domain'
-import { MoveDetail, OpDetail, Sheet } from '../../src/web/components/activity-detail.tsx'
+import { EntryDetail, MoveDetail, OpDetail, Sheet } from '../../src/web/components/activity-detail.tsx'
 import { historyEntries, type Move } from '../../src/web/lib/moves.ts'
 import { History, IdleNote, Working } from '../../src/web/routes/home.tsx'
 import { render } from './render.ts'
@@ -85,5 +85,12 @@ describe('History detail dialogs (#486)', () => {
     expect(noRange(text)).not.toMatch(money)
     expect(text).toContain('Fees collected')
   })
+  test('a change of strategy (#617): each step and the cost; its name and the counts stay', () => {
+    const entry = historyEntries(strategyOps('done', NOW)).find((e) => e.type === 'strategy')!
+    expect(render(<EntryDetail entry={entry} />).text).toMatch(money)
+    setAmountsHidden(true)
+    const { text } = render(<EntryDetail entry={entry} />)
+    expect(text).not.toMatch(money)
+    expect(text).toContain('1 of 3')
+  })
 })
-

@@ -5,7 +5,7 @@ token is ever written in this repository, in a ticket or in a log.
 
 | Process | Chain | Variable | Order |
 |---|---|---|---|
-| Operator | Base (8453) | `RPC_URL`, `MAMORU_RPC_FALLBACKS`, `MAMORU_RPC_TRUSTED` in the operator env file | Alchemy, then QuickNode, then public nodes (never for decision reads) |
+| Operator | Base (8453) | `RPC_URL`, `MAMORU_RPC_FALLBACKS`, `MAMORU_RPC_TRUSTED` in the operator env file | Infura, then dRPC and Alchemy, then public nodes (never for decision reads) |
 | App Worker (`mamoru-app`, `mamoru-app-beta`) | Ethereum (1), read-only, wrong-network notice | secret `ETHEREUM_RPC_URLS` | Alchemy, then QuickNode |
 
 ## Operator: quotas, budgets and the read spread
@@ -17,10 +17,117 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 |---|---|---|
 | `MAMORU_RPC_WEIGHTS` | 1 each | `quiknode.pro=3,alchemy.com=1`: the share of pinned reads (and heads) each trusted provider starts, by label or domain. 0 keeps a provider out of the spread; it stays a fallback. |
 | `MAMORU_RPC_MONTHLY_BUDGET` | `alchemy.com=30000000,quiknode.pro=80000000` | Units per quota cycle: Alchemy CU, QuickNode credits, requests for any other. Usage is counted and kept per endpoint (a stable id from its normalised URL, never the URL), so reordering URLs or adding and removing caps never moves or loses a count. A key by domain (`alchemy.com=30000000`) is a cap on the sum of every endpoint of that domain. A key by label (`alchemy.com#2=30000000`) is a cap on that one endpoint (the label resolves to its endpoint at boot; `#n` follows the URL order); `alchemy.com#2=0` leaves it without a cap of its own. Both may apply; the tighter one steers the read spread, and the endpoints of a domain together never draw more than its cap has left. Past 64 endpoints in use the rest are counted under their domain (logged once), never dropped. Every label-capped endpoint of a domain is charged that domain's whole overflow, used or not, and alerted on it: past 64 endpoints, a label-capped endpoint in a domain whose overflow is at or above its cap reads as exhausted until that domain's cycle rolls (it fails closed). The default cap of a domain gives way when the env names labels of that domain. A count an earlier version kept under the bare domain counts, until its cycle ends, as usage of the domain cap and as the starting usage of every label cap of that domain. Merged over the defaults; 0 on a domain turns it off. |
-| `MAMORU_RECOVERY_WATCH_MS` | 300000 (5 min) | How often the read-only recovery watch reads every served Safe (otto/mamoru#512): whole milliseconds, 60000 to 3600000. Anything else refuses the boot. About 720 `eth_call` an hour at the default. |
+| `MAMORU_RECOVERY_WATCH_MS` | 300000 (5 min) | How often the read-only recovery watch reads every served Safe (otto/mamoru#512): whole milliseconds, 60000 to 3600000. Anything else refuses the boot. About 720 `eth_call` an hour at the default. While a request waits, one `eth_blockNumber` a pass; when it is gone, one `eth_getLogs` of its module for each 1,000 blocks from five minutes before it was last seen, until its events say how it ended: 25 a pass for all the requests together. The operator of Base does the same for its accounts' Safes on Ethereum, on a timer of its own (below). |
+| `MAMORU_RPC_OPERATORS` | `alchemy.com=alchemy,quiknode.pro=quicknode` | Who runs the nodes behind each provider domain, `domain=operator`, comma separated, over the defaults (otto/mamoru#613). A recovery is final only when two operators of `MAMORU_RPC_TRUSTED` say so, each on its own, and the upstream's (`RPC_URL`) is not one of them: two domains can resell the same nodes, so a domain nobody named does not count, and none counts while the upstream's own domain has no name here. With fewer than two the operator starts, says so in an `[alert]`, and no recovery starts or finishes there. Every start prints how many each chain has and who they are (`independent providers that confirm recoveries`): look at it at each deploy, because an account created with a recovery file gets Mamoru on Ethereum only while two of them read its home, and two of Ethereum its Safe there if that file left the home (otto/mamoru#613). A malformed entry refuses the boot. |
+| `MAMORU_RECOVERY_WITNESSES` | none set | `none`, on a fork alone (a loopback upstream): its one node is all there is. Anywhere else, or with another value, it refuses the boot. |
+| `MAMORU_HISTORY_CAP` | 40 | The main proxy of Base and of Monad (otto/mamoru#608). Requests a provider may spend per clock hour on the history ranges of each of these purposes: the search for what became of a lost engine op (`stranded`, and `stranded_near` for a recent one and `stranded_tip` for an old one at its end: both chains, every provider, at least 40 whatever is set here), and the principal scan (`principal`, Base only, providers with a quota; off by default: `MAMORU_PRINCIPAL_SCAN`). No other loop is capped: engine reviews and every decision or action path must not wait, and the flow-cover backfill narrows its page on a refusal (a page narrowed to 4 requests or fewer is no history), so it stays bounded by its own per-tick page limit. A history range is an `eth_getLogs` range that takes that provider more than 4 requests (the line #367 drew for the keyed fallback). A provider has a quota when `MAMORU_RPC_MONTHLY_BUDGET` (or its default) gives it a budget, or when it is a keyed fallback (`MAMORU_RPC_TRUSTED`), wherever it sits; the boot says which, and warns when the upstream has none. At the default, a 500k-block scan window on Infura (50 requests) is never read from it: without HyperSync the scan waits. The search asks for 100,000 blocks of Base (ten requests on Infura, four of those an hour) or 1,000,000 of Monad: one HyperSync request each, and narrower ones when a provider refuses them. 0: no history for the principal scan; the search keeps its share. Anything but a whole number refuses the boot. |
 | `MAMORU_RPC_QUOTA_RESET_DAY` | 1 | `quiknode.pro=14`: the day of the month (UTC, 1 to 28) a provider's quota resets on, its billing cycle. |
 | `MAMORU_RPC_ROUTERS` | none | Multi-provider routers (a Lasso RPC URL), comma separated, for the operator's own chain only. They carry sends only, after every other provider. Never trusted, never a decision read, never a log range or its witness: one URL picks a node per request, so two answers may come from different nodes. A router named as the upstream refuses the boot. Each must answer the chain id first. Set on the Monad unit (otto/mamoru#590); unset on Base. |
 
+- **Who confirms a recovery** (otto/mamoru#613). On Base the upstream is Infura, and dRPC and Alchemy are the two that confirm.
+  Alchemy is named by default and the other two are not, so what `guardian_recovery` needs there is their names and no other
+  provider: `MAMORU_RPC_OPERATORS=infura.io=infura,drpc.live=drpc`, and a restart. Check it, and every other chain, with that
+  chain's own environment: `bun apps/mamoru-operator/scripts/recovery-providers.ts --safe 0x<a deployed Safe> --chain 8453`.
+  What a provider calls final is measured seven times against its head, both in one batch where it takes one, and the middle
+  answer counts: on Monad finality is two blocks of 0.3 s, and a provider whose nodes are not at one block is off by one or two.
+  The last three different blocks it called final are asked for again after the wait, of it and of the others, and must be the same
+  ones. A cancel, and a finalize of ours, are confirmed by the receipt of their transaction: two of them give it, with the module's
+  event, in the same block. An end without a transaction of ours to ask for (someone else finalized it, or others hold the Safe) is
+  read by two of them in the state of the final block, by its hash. So each has to have that state: one that keeps the state of its
+  last blocks alone confirms no such end, and the recovery then stays open and the account locked.
+  The limit of it: dRPC is counted as one operator, and it is a router. It passes a request on to nodes of several companies and
+  does not say which, so one of its answers can come from the company behind the upstream, or behind the other one that confirms.
+  Two answers that agree are then one company twice. A provider that runs its own nodes would close that.
+- **How a recovery stands on the other network** (otto/mamoru#613). The operator of Base finalizes the home of an account only when
+  Monad says that the request there is due too, so it asks Monad itself: `MAMORU_MONAD_RPC_URL` and two operators of
+  `MAMORU_MONAD_RPC_TRUSTED`, counted as above. It asks Ethereum the same way, of two operators of `MAMORU_L1_RPC_TRUSTED`. Without
+  them no recovery of an account with a Safe there starts. The operator of Monad asks Base for one thing, that the home is recovered,
+  of `MAMORU_HOME_RPC_URL` alone: a request whose time is over can be finalized by anyone, so on that answer hangs only which of the
+  two goes first. Without it no recovery of an account with a Safe on Monad starts either. Each operator says at boot what it lacks,
+  once every Safe of an account is recovered (`RECOVERS_EVERY_SAFE`); before that nothing needs it.
+- **Recoveries at once** (otto/mamoru#613). Once a minute the operator follows every recovery, eight at a time, and skips the
+  pass that is due while one runs. With every provider answering that is well under a second for each. A witness that hangs
+  costs up to 5 s each time it is asked, twice at most for one recovery: with one down, about 48 that end together fill a
+  minute, and above that they are looked at less often, never skipped for good. What they send goes one after another, and the
+  relayer waits up to three minutes for the receipt of each: a finalize that is not mined holds the other sends, and one of the
+  eight. A skipped pass is a log line with the accounts the running one is at; one that has run for six minutes is an
+  `[alert]`, and again every hour.
+- **A finalize with no outcome** (otto/mamoru#613). The record keeps the hashes, the relayer that signed them and its nonce.
+  While nobody knows them another one is sent at that nonce, by the same relayer key alone. Nothing else ends the recovery before
+  that nonce is spent in a final block, so after an hour it is an `[alert]`. Then: any other transaction of that relayer spends
+  the nonce. With the key gone, anyone can call `finalizeRecovery(safe)` on the recovery module, and the recovery is found done.
+- **A recovery whose end nobody settles** (otto/mamoru#613). Its request is gone and the module's events do not say how it ended, or
+  two providers deny the block that this operator's node shows. From such a denial on, that the new passkey is an owner among others
+  says nothing of the end: the event does, by two providers. It is linked only if they read it as an owner right before that, at home
+  ready and at bound: one that was removed since stays as it is until a person has looked. It is asked again every minute, the account stays locked, and an
+  `[alert]` says so, with the reason and the block to look from: on the first pass when no event says it, after an hour when the providers
+  do not, and once a day. A search of the events reads pages of 1,000 blocks, from five minutes before the
+  last block where the request was seen. All the recoveries together have 25 pages a pass, a minute each, and the watch has 25 of its
+  own for each of its passes. They are shared out among the searches that lack some. A search that got to its end reads the new blocks and the five
+  minutes before them. Once an hour it also reads again from its start to the first block that no longer had the request, for its event is
+  in no later one (less often when that is more than two hours of blocks: after half of them). Look at the Safe in an
+  explorer, not through this operator's provider: the module's events for it (`RecoveryExecuted`, `RecoveryCanceled`,
+  `RecoveryFinalized`, `NonceInvalidated`), `getRecoveryRequest(safe)`, `nonce(safe)` and `getOwners()`. After a `NonceInvalidated`, which
+  only the Safe itself can cause, the event of the end carries a higher nonce than the one that the file signed: it is that end all the same, and
+  the operator does not take it. If another provider has the event, change the
+  order of the operator's providers and restart: the search begins again and finds it in the next pass, or in as many as it needs at 25
+  pages each when it is long. If it was cancelled and nobody serves the event, release the
+  record: `POST /recovery-release/<account key>` on the operator's local port with the body `{ "reason": "<why, 8 characters or
+  more>" }`, signed as the request in [hold-book.md](../hold-book.md). It is refused while a request waits on chain or its transaction is on
+  its way. It frees the account for the owners it has now and the app is told nothing of the end, so never do it for one that was
+  finalized: the new passkey would not sign in by itself (`force` is for that, and then the passkey is linked by hand, only when
+  `getOwners()` still has it).
+- **What a file signed stays good** (otto/mamoru#648). A recovery file signs for one nonce of one module, with no expiry: whoever has the
+  signature can send it for as long as that nonce is unspent, the module is on and the file is a guardian there. So a first request
+  does not end because the file asked again on another module, nor because its record was released. The operator keeps it on the
+  account (`recoverySigned` in its state: module, nonce, file, new owner) until two independent providers have the nonce spent in a
+  final block. Until then the app refuses to set up that same file on that module (`GUARDIAN_SIGNED_BEFORE`); a new recovery file goes
+  in. An `[alert]` says it when a release leaves one good, and the watch says it once each time that its module is on with that file.
+  Then ask the person whether they still want that recovery. If not, the account's passkey takes the file off, or the Safe itself
+  calls `invalidateNonce()` on that module, which the app has no button for: that spends the nonce and nothing else. If somebody
+  sends it first, it is a recovery like any other: the watch alerts, and the passkey can cancel it during the wait.
+- **The recovery watch on Ethereum** (otto/mamoru#652). No operator serves the accounts' Safes there, so the one of Base reads them,
+  at the address of every account: one `eth_call` a pass for each 33 accounts, 288 passes a day. It has a proxy of its own (`ethwatch`
+  in the counters of `/metrics`) over `MAMORU_L1_RPC_URL` and `MAMORU_L1_RPC_TRUSTED`, and only when none of those answers over
+  `MAMORU_L1_RPC_FALLBACKS`: the l1 account can be out of its day's quota for hours. In each of the two groups another one is the first
+  each time. The same `eth_call` brings the time of its block, and one more than three minutes old gives its place to the next provider;
+  with none newer the pass does not count. A new request, or one with a higher nonce, is kept and told to its owner once a second
+  independent provider reads it at that block; while only one says it, ops is told so once a day and nothing is kept. What is kept and a
+  later read contradicts is asked again of two before it goes. Each operator that `MAMORU_RPC_OPERATORS` names has one vote, and all the
+  domains that nobody named have one together, for one company can run them: it takes two votes, and more than those that say another
+  thing. By the same votes, while a request waits or how it ended is not known, the block of the read is asked of every provider (one
+  header each a pass): without two that have it, as one of these last minutes, the pass does not count and the request is kept with the
+  block it had. A pass looks at 10 requests where none was known; with more it does not count, ops is told once a day, and the next pass
+  begins with another provider. Each start prints how many
+  named operators it has, and with none it says in an `[alert]` that no new recovery there is told to its owner: name one more than the l1
+  provider's, so that this does not end with its quota. Nothing is signed or sent through it, and the end of a request still needs two of
+  the named ones. A pass that cannot read is not a whole one: after 30 minutes without one the ops channel gets the card "Vigilancia de
+  recuperaciones ciega en Ethereum". The same card comes with no `MAMORU_L1_RPC_URL`, or with an operator from before this.
+- **What was sent to Ethereum for an account** (otto/mamoru#613). A recovery is complete only once nothing sent there can still
+  create a Safe of the lost passkey. `stateDir/bridge-out.json` keeps for that, under `onEthereum`, the highest nonce each
+  relayer address signed for the account, and each userOp its owner signed that a later one does not cover. Keep the file when
+  the relayer's key changes, and keep the old key until its last nonce is spent, or a transaction it signed stays open for good
+  (a transfer of 0 from that address to itself spends it).
+- **A transaction to Ethereum that the network lost** (otto/mamoru#613). The operator passes the ones of its present relayer by
+  itself: a recovery at home ready for six hours that still waits for one makes the relayer send itself 0, from the day's
+  budget and with the flag `guardian_recovery` on. That send is for the account's nonce and no other: it goes only while that is
+  the first one missing, every address of `MAMORU_L1_RPC_URL`, its trusted ones and its fallbacks is asked, none has anything
+  waiting there, and two different providers answer. When an
+  earlier nonce is the one missing, or the nonce was signed for another account since, it waits for another send or for a person.
+  One of an earlier key needs a person with that key.
+- **Accounts marked `earlier`** (otto/mamoru#613). An earlier version kept none of the above. Its accounts are marked when this
+  one first reads the file, and all of them again if what is under `onEthereum` cannot be read. With a Safe on Ethereum its
+  owners say the rest. Without one a recovery stays at home ready, with the lock and a daily `[alert]`, until a person has shown
+  that nothing of it is on its way. The hashes in the account's `routes`, `siblings` and `converts` do not show that: a later
+  attempt wrote over the row of the one before, and a send that failed may have left no hash. What does, from outside the file
+  and all in one final block of Ethereum:
+  - for every address that has been the operator's relayer there, its transaction count is above the highest nonce it ever
+    signed (its transactions in an explorer, and the operator's log for those that were never mined);
+  - for its owner's userOps, the nonce of the EntryPoint (`getNonce(safe, 0)`) is above the highest one they signed, or the
+    block's time is past the latest `validUntil` of them all. A userOp is valid for ten minutes after its prepare, by the time
+    of the blocks and not by the clock.
+
+  With both shown, take the mark out with the operator stopped. Without them the mark stays, and so does the lock.
 - **Spent quota.** An answer that says the plan is spent (Alchemy's 429 "Monthly capacity limit exceeded", a 402,
   "insufficient credits", "quota exceeded") parks that provider until its reset: the time the answer gives (a
   `Retry-After` header, a date after "reset" in the message, within 40 days), else the next reset day at 00:00 UTC.
@@ -34,6 +141,21 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 - **Budget.** Each provider's use in its cycle is counted (`stateDir/rpc-usage.json`, `budget`). One `[alert]` line at
   70% and one at 90% per cycle, with the forecast date at the cycle's average rate. Only the Base proxy is counted;
   the Monad and Ethereum proxies of the operator are not.
+- **History cap** (otto/mamoru#608: the principal scan on Base, the search for a lost engine op on Base and Monad). A history
+  range is charged to its purpose's hourly window on each provider it is capped on before that one is asked, on every pass. A provider whose window
+  cannot take it ends the walk over the providers: the ones after it are not asked, since without the cap they would
+  only have been asked had it failed, so no read moves to a keyless node that would not have been accepted there. When
+  nothing was asked, the request fails with JSON-RPC -32002, `history read capped for <purpose> on <label> until
+  <hour>` (spent for now) or `... more than the whole window ...; never read from it`. When providers before it were
+  asked and failed, their own error is returned. Never an empty list: the scan and the search stay where they were
+  and ask again at their next run. The search asks for a page that was refused as too wide, or that failed, ten times
+  narrower, down to 1,000 blocks, so each of its ranges is charged, whatever its size. An account waits for it, so on a
+  provider of short ranges its hour is what reads two hours of the chain (at 100 blocks a request: 360 requests on Base,
+  240 on Monad), and the setting only raises it: 0 stops the principal scan alone. A search that began in the last four
+  hours is a purpose of its own (`stranded_near`) whose hour reads six, so an owner who withdraws now is not behind what
+  an old search spends; an old one with one hour of blocks left goes on with the chain on a third (`stranded_tip`). A fork on this machine is
+  never capped. One journal line per provider per hour; `/metrics` `rpc.historyCapped` counts the ranges the cap kept from a
+  provider. The windows live in memory: a restart opens new ones.
 - **Spread.** A read pinned to a block, and `eth_blockNumber`, start at a trusted provider drawn by weight among those
   not cooling. A read pinned to block N starts only at a provider that has shown block N (its head, or a block it
   returned), so a read and the simulation of the same decision see a block every provider asked has. For 30 s the

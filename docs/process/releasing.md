@@ -43,6 +43,23 @@ before it reaches beta, not on beta.
 The operator and the engine Worker are not part of this path. They have one owner and their own procedure
 (`AGENTS.md`, "Releases"; `ops/systemd/README.md`).
 
+### The team's Safe (otto/mamoru#615)
+
+`MAMORU_TEAM_SAFE`, `MAMORU_TEAM_SAFE_BETA` and `MAMORU_TEAM_SAFE_FORMER` are the same in four places: a secret of each Worker, the
+env files of the two operators, and the shell that builds the app (the browser takes no other address for the team's; only the
+address and its number of keys go in the bundle). `bun run team:safe` prints the values. They name the signers, so they are not
+written in the repository, a ticket or a pull request.
+
+- While none of the four has one, none of this stops a deploy.
+- `deploy:beta` and `deploy:prod` refuse a build that has not the same variables as its Worker, or not the same Safes, with what each
+  must be now, as both operators. After the build they read which Safes its code carries. The Worker's values nobody can read back:
+  each operator compares them with its own at every pull of the settings, and says a difference in an alert.
+- `operator:deploy` reads the values of both operators before it stops the running one, and refuses when one cannot be read or when the
+  two differ. So a new value goes in both env files and in the Worker first, and then the deploys.
+- A refusal names a variable and never says what is in it. `bun packages/account/team-safe/for-build.ts`, with the same values, does.
+- A value is never taken out, nor left empty, which is the same: accounts have that Safe as a guardian. It moves to `MAMORU_TEAM_SAFE_FORMER`, in the four places. An operator
+  that starts without one that an account has says so in an alert.
+
 ## Cutting a beta
 
 When: after a merge that changes what a user sees or what the API answers, or a batch of them. Not on a

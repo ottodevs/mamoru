@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { StatsView } from '@mamoru/domain'
 import { EARLY_STATS_MAX_MS, earlyStats, earlyStatsView } from '../../src/web/api/client.ts'
+import { notOurs, ownCall } from '../own-call.ts'
 
 // otto/mamoru#595: index.html asks for /api/stats as /stats starts; the app takes that answer once, at its first paint
 // when it is already here, else at its first Stats read.
@@ -13,6 +14,7 @@ let fetched: string[] = []
 const fakeFetch = () => {
   fetched = []
   g.fetch = (async (input: RequestInfo | URL) => {
+    if (!ownCall(input)) return notOurs(input)
     fetched.push(String(input))
     return new Response(JSON.stringify(view('fetch')), { status: 200 })
   }) as typeof fetch

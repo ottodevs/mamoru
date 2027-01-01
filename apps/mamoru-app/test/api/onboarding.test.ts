@@ -24,7 +24,23 @@ describe('config', () => {
     expect(res.status).toBe(200)
     expect((await res.json()) as AppConfig).toEqual({
       mode: 'production', chainId: 8453, banner: { kind: 'simulation', text: PRODUCTION_BANNER }, fundsGate: 'closed', dryRun: true,
+      chainReads: { 1: { addresses: 2, domains: 2 }, 143: { addresses: 0, domains: 0 }, 8453: { addresses: 0, domains: 0 } },
     })
+  })
+
+  test('otto/mamoru#613: how many RPC addresses two answers can come from, as they are used, and nothing else of them', async () => {
+    const h = harness()
+    const env = {
+      ...h.env,
+      // Not https, twice the same, a fourth one: none of them is asked.
+      BASE_RPC_URLS: 'https://base.one.test/key-1, http://two.test/rpc https://base.one.test/key-1,https://eu.one.test/key-2,https://three.test/x,https://four.test/x',
+      MONAD_RPC_URLS: 'https://one.test/key-3',
+      ETHEREUM_RPC_URLS: 'https://one.test/key-4',
+      ETH_RPC_URL: 'https://one.test/key-4',
+    }
+    const body = await (await h.app.request('https://app.mamoru.lol/api/config', {}, env)).text()
+    expect((JSON.parse(body) as AppConfig).chainReads).toEqual({ 1: { addresses: 1, domains: 1 }, 143: { addresses: 1, domains: 1 }, 8453: { addresses: 3, domains: 2 } })
+    expect(body).not.toMatch(/\.test|key-/)
   })
 
   test('refuses to serve without CORE_DRY_RUN=true', async () => {
@@ -94,6 +110,33 @@ describe('config: signin_env_hint (otto/mamoru#531)', () => {
     // The read was made and the timer ended it, not an error from a stub that did not match the call.
     expect(asked).toBe(1)
     expect(Date.now() - t0).toBeGreaterThanOrEqual(45)
+  })
+})
+
+describe('config: recovery (otto/mamoru#613)', () => {
+  test('the link of the sign-in card: only while the flag is on for everyone (on beta, for every account of beta), never without the second passkey', async () => {
+    const h = harness()
+    let t = 0
+    const flag = (name: string, enabled: 0 | 1, accounts: string | null) => h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 'ot', 'test', ?, ?)").run(name, enabled, `2026-12-04T02:00:${String(t++).padStart(2, '0')}Z`, accounts)
+    const link = async () => {
+      const at = async (host: string) => ((await (await h.app.request(`https://${host}/api/config`, {}, h.env)).json()) as AppConfig).recovery
+      return [await at('app.mamoru.lol'), await at('beta.mamoru.lol'), await at('mamoru-app.example.workers.dev')]
+    }
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, '0x5a7e00000000000000000000000000000000beef')
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, '*')
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, '0x5a7e00000000000000000000000000000000beef')
+    flag('second_passkey_live', 1, null)
+    // It names one account: nobody is shown a link that opens nothing for them.
+    expect(await link()).toEqual([undefined, undefined, undefined])
+    flag('guardian_recovery', 1, 'beta')
+    expect(await link()).toEqual([undefined, true, undefined])
+    flag('guardian_recovery', 1, '*')
+    expect(await link()).toEqual([true, true, undefined])
+    flag('guardian_recovery', 0, null)
+    expect(await link()).toEqual([undefined, undefined, undefined])
   })
 })
 
@@ -500,7 +543,7 @@ describe('registration proof', () => {
     // No user row is left behind by a refused registration.
     expect(h.db.raw.query('SELECT count(*) AS n FROM users').get()).toEqual({ n: 1 })
     // The database itself refuses a second row, whatever the code above it does.
-    expect(() => h.db.raw.exec(`INSERT INTO accounts SELECT '${crypto.randomUUID()}', user_id, chain_id, '0x00000000000000000000000000000000000000bb', owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, recovery_ack_at, created_at, 0, env, is_test, remote_json, passkey_verified_at, passkey_backup_eligible, passkey_backed_up, passkey_transports, guardian FROM accounts`)).toThrow(/UNIQUE/)
+    expect(() => h.db.raw.exec(`INSERT INTO accounts SELECT '${crypto.randomUUID()}', user_id, chain_id, '0x00000000000000000000000000000000000000bb', owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, recovery_ack_at, created_at, 0, env, is_test, remote_json, passkey_verified_at, passkey_backup_eligible, passkey_backed_up, passkey_transports, guardian, session_epoch, session_owners, session_owners_block FROM accounts`)).toThrow(/UNIQUE/)
   })
 
   test('the session that owns the account is answered again without a new proof', async () => {

@@ -630,6 +630,16 @@ export function exitOnlyV3Grant(p: V4PoolSpec, usage: V4Usage): GrantTemplate {
   return { ...g, usageLimit: usage.manageAny, actions: g.actions.filter((a) => !enters(a)) }
 }
 
+/**
+ * otto/mamoru#618 (spec 020 HB-02): `p` as the place a held token is bought and sold, never a position: v6's manage-any
+ * under MamoruActionPolicyV3 alone without mint and increase. It swaps both ways (V3 pins the recipient to the account,
+ * the price to the band and the value to the budget) and still closes the positions an earlier policy left there.
+ */
+export function holdV3Grant(p: V4PoolSpec, usage: V4Usage): GrantTemplate {
+  const g = manageAnyV3Only(p, usage)
+  return { ...g, usageLimit: usage.enterSwap + usage.manageAny, actions: g.actions.filter((a) => a.signature !== MINT_SIG && a.signature !== POLICY_INCREASE_SIG) }
+}
+
 /** The policy can add to a held position in `pool` (otto/mamoru#171): its manage-any there carries the policy's increase. */
 export function hasIncrease(policy: { session: { grants: readonly GrantTemplate[] } }, pool: string): boolean {
   return policy.session.grants.some((g) => g.name === 'manage-any' && g.pool === pool && g.actions.some((a) => a.signature === POLICY_INCREASE_SIG))

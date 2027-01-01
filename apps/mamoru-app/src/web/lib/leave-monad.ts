@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys, useOps } from '../api/queries.ts'
 import { errorText } from './owner-flow.ts'
-import { signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
 /**
  * otto/mamoru#428 (spec 014): leaving Monad. One screen, one decision, one passkey prompt per step: first on Monad (the
@@ -150,7 +150,7 @@ export function useLeaveMonad(baseKey: string, monadKey: string, home: string, s
       }
       setSigning(kind)
       try {
-        const sig = await signOwnerTx(cur.tx, storedCredential(baseKey))
+        const sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(baseKey)))
         const op = kind === 'monad-sell' ? await api.monadSell(monadKey, sig) : kind === 'return-home' ? await api.returnHome(monadKey, sig) : await api.renew(baseKey, sig)
         setSent((x) => ({ ...x, [kind]: op }))
         setHeld((h) => ({ ...h, [kind]: { ...EMPTY } }))

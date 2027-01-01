@@ -29,7 +29,9 @@ const ALLOWED: Record<string, string> = {
   TAIL_WINDOW_MIN_BLOCKS: 'bounds of the chain-tail window, whichever variable sets it (#461)',
   TAIL_WINDOW_MAX_BLOCKS: 'bounds of the chain-tail window, whichever variable sets it (#461)',
   ALL_BLOCKS_MAX: 'response size of one HyperSync chain-tail read: every header of the span (#500)',
+  JOURNAL_ANCHOR_BLOCKS: 'a count of headers the chain journal keeps under the cursor for a resume\'s rollback probes, not a duration (#547)',
   SCAN_WINDOW_BLOCKS: 'eth_getLogs request size of the principal scan; HyperSync answers it in a few pages, the proxy splits it for RPC (#519)',
+  STRANDED_PAGE_BLOCKS: 'eth_getLogs request size of the search for a lost op, per chain: one HyperSync request (#608)',
   // How far back a search reads: RPC budget per look, sized per chain where it matters (#419 cuts RPC volume).
   OWNER_LOG_SEARCH_BLOCKS: 'search budget in blocks; later ops settle by Safe nonce',
   LOG_WINDOW_BLOCKS: 'search budget in blocks',
@@ -40,7 +42,9 @@ const ALLOWED: Record<string, string> = {
   BASE_CATCH_UP_BLOCKS: 'search budget in blocks (Base only)',
   LANE1_SCAN_FALLBACK_BLOCKS: 'a chain without a block time: no duration to convert (#461)',
   HEAD_LAG_MS: 'milliseconds per chain, turned into its blocks by headLagBlocks (#529)',
+  FINAL_LAG_SECONDS: 'seconds per chain, compared with block times (#624)',
   HEAD_LAG_FALLBACK: 'a chain without a block time: no duration to convert (#529)',
+  ETHEREUM_BLOCK_SECONDS: 'the seconds of one block, that turn a wait into a count of them (#613)',
   // Ethereum sibling scan: chain 1, not an engine chain.
   SIBLING_SCAN_LAG: 'Ethereum only',
   // Stats sync on the engine: block windows of the pool history, labelled per chain.

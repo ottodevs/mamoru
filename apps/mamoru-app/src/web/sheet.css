@@ -1,0 +1,155 @@
+/*
+ * otto/mamoru#634: how a dialog comes and goes. It comes by a transition; closed half way in, or pulled down by a finger, its picture
+ * leaves from there (lib/sheet.ts). The picture is a popover and not a modal dialog, so its place is said here for both.
+ */
+:is(.drawer, .xfer) {
+  --t-sheet: 260ms;
+  --e-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --away: translateY(12px);
+  --there: 0;
+  position: fixed;
+  transition: transform var(--t-sheet) var(--e-sheet), opacity var(--t-sheet) var(--e-out), translate 250ms var(--e-sheet);
+}
+:is(.drawer, .ink-dialog)[open] {
+  --t-sheet: 340ms;
+}
+/* From the side on a wide screen, from below on a phone. */
+.drawer {
+  --away: translateX(100%);
+  --there: 1;
+}
+.xfer {
+  inset: 0;
+  height: fit-content;
+}
+.xfer:not(.ink-dialog) {
+  --t-sheet: 160ms;
+}
+.xfer:not(.ink-dialog)[open] {
+  --t-sheet: 220ms;
+}
+@media (max-width: 760px) {
+  :is(.drawer, .xfer) {
+    --away: translateY(100%);
+    --there: 1;
+  }
+  /* On a phone every dialog is a sheet: at the bottom, where the thumb is, and over the keyboard (lib/sheet.ts). */
+  .xfer:not(.ink-dialog) {
+    --t-sheet: 260ms;
+    inset: auto 0 0;
+    width: 100%;
+    max-width: none;
+    max-height: calc(100dvh - 44px - env(safe-area-inset-top, 0px));
+    margin: 0;
+    border-width: 1px 0 0;
+  }
+  .xfer:not(.ink-dialog)[open] {
+    --t-sheet: 340ms;
+  }
+  /* Its action takes the width, at a height for a finger; the way out (`sheet-out`) goes under it, as words. */
+  .xfer .sheet-acts {
+    display: grid;
+    justify-content: stretch;
+    /* What comes where a button was does not take the second press of that one: Withdraw, and then its approval. */
+    animation: sheet-acts-late;
+    /* Nothing moves in it, so reduced motion (styles.css: 1 ms for all) does not shorten it. */
+    animation-duration: 400ms !important;
+  }
+  @keyframes sheet-acts-late {
+    from,
+    to {
+      pointer-events: none;
+    }
+  }
+  .xfer .sheet-acts > button {
+    justify-content: center;
+    width: 100%;
+    min-height: 48px;
+  }
+  .xfer .sheet-acts > .sheet-out {
+    order: 1;
+    justify-self: center;
+    width: auto;
+    min-height: 44px;
+    margin-block: -8px;
+    padding-inline: 1rem;
+  }
+  /* What the phone keeps free at the bottom belongs to what is in it: a press on the dialog itself closes it, as on what is behind. */
+  .xfer:not(.ink-dialog) > div:first-of-type {
+    padding-bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
+  }
+  /* It can be pulled: the same mark as on a drawer (`.drawer-grip`). */
+  .xfer:not(.ink-dialog) > div:first-of-type::before {
+    content: '';
+    position: absolute;
+    top: 0.6rem;
+    left: calc(50% - 1.25rem);
+    width: 2.5rem;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--color-wash);
+  }
+  /* With the keyboard up: what is left to see, almost to the top. */
+  .xfer[data-keyboard] {
+    max-height: calc(var(--room) - 8px - env(safe-area-inset-top, 0px));
+  }
+  .xfer[data-keyboard] > div:first-of-type {
+    padding-bottom: 1.5rem;
+  }
+}
+@starting-style {
+  :is(.drawer, .xfer)[open] {
+    transform: var(--start, var(--away));
+    opacity: var(--start-o, var(--there));
+  }
+}
+:is(.drawer, .xfer)[popover] {
+  display: block;
+  pointer-events: none;
+  animation: sheet-leave var(--t-sheet) var(--e-sheet) forwards;
+}
+@keyframes sheet-leave {
+  from {
+    transform: var(--from, none);
+    translate: var(--from-up, none);
+    opacity: var(--from-o, 1);
+  }
+  to {
+    transform: var(--away);
+    translate: var(--to-up, none);
+    opacity: var(--there);
+  }
+}
+:is(.drawer, .xfer)::backdrop {
+  opacity: calc(1 - var(--pull, 0));
+  animation: scrim-in 260ms var(--e-out);
+}
+:is(.drawer, .xfer)[popover]::backdrop {
+  opacity: 0;
+  animation: scrim-out 260ms var(--e-out);
+}
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes scrim-out {
+  from {
+    opacity: calc(1 - var(--left, 0));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.drawer, .xfer) {
+    --away: none;
+    --there: 0;
+    transition: opacity 120ms ease !important;
+  }
+  :is(.drawer, .xfer)[popover] {
+    --from: none !important;
+    --to-up: var(--from-up, none);
+    animation-duration: 120ms !important;
+  }
+  :is(.drawer, .xfer)::backdrop {
+    animation-duration: 120ms !important;
+  }
+}

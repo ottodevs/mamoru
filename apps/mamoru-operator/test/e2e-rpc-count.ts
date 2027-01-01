@@ -11,9 +11,9 @@ import { baseRegistry, address, nonfungiblePositionManagerAbi } from '@mamoru/re
 import { historyCursor, observe, type ObserveInput } from '@mamoru/rpc'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
-import { e2eBaseEnv } from './e2e-env.ts'
+import { e2eBaseEnv, PUBLIC_BASE_LOGS } from './e2e-env.ts'
 
-e2eBaseEnv()
+e2eBaseEnv({ publicUrl: PUBLIC_BASE_LOGS })
 /** Requests of one batched review, steady state (packages/rpc/test/observe-batch.test.ts). */
 const MAX_BATCHED = 12
 const HISTORY_BLOCKS = 1_500n

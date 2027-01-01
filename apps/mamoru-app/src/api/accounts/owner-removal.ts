@@ -4,8 +4,11 @@ import { isRemoveOwnerOnly, ownersAfterRemove, prevOwnerOf, safeTxHashOf, sameOw
 import type { Db, Env } from '../env.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
 import type { ChainFetch } from './other-chains.ts'
+import { secondPasskeyLive } from './approver.ts'
 import { readSafeOwners } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
+import { ownerRpcUrls, readOwnersTwice } from './safe-owners.ts'
+import { endedByRemoval, heldOf, raised, sessionsUnder, type Seen } from './session-owners.ts'
 
 // otto/mamoru#594: the owner removal an account is making (account_owner_removals), and the records that follow it once
 // the home Safe shows it: account_owner_sets (the set every other Safe follows) and second_passkeys (a passkey's key).
@@ -33,11 +36,31 @@ export async function removalOf(db: Db, accountKey: string): Promise<Removal | n
 }
 
 /**
- * The records once the home Safe holds `after` (the removal ran): the owner set every other Safe follows, and the second
- * passkey's key when the owner was one. account_owner_sets keeps its named backup (an add in flight is settled against
- * it); its row goes only when the set is back to the one the Safe was created with and the backup is the owner removed.
+ * The home's owners now, to settle a removal by. While second_passkey_live is on, as every reader that ends sessions needs
+ * them: said by two providers, at or after the block the kept set is from. Off: the first provider's word that answers, in
+ * their order, and no block. Null: not read.
  */
-export async function recordRemoval(db: Db, row: AccountRow, owner: Address, after: Address[], at: string, txHash?: string | null): Promise<void> {
+export async function homeNow(env: Env, fetcher: ChainFetch, row: AccountRow): Promise<{ owners: Address[]; block: number } | null> {
+  if (!(await secondPasskeyLive(env.DB))) {
+    const owners = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address)
+    return owners && { owners, block: 0 }
+  }
+  const held = await heldOf(env.DB, row.account_key)
+  const read = await readOwnersTwice(fetcher, ownerRpcUrls(env, row.chain_id), row.chain_id, row.address, held?.session_owners_block ?? 0)
+  return read.kind === 'safe' ? read : null
+}
+
+/**
+ * The records once the home Safe holds `seen.owners` (the removal ran, as homeNow read it): the owner set every other Safe
+ * follows, and the second passkey's key when the owner was one. account_owner_sets keeps its named backup (an add in flight
+ * is settled against it); its row goes only when the set is back to the one the Safe was created with and the backup is the
+ * owner removed. With second_passkey_live on it also ends the account's sessions and its open support links
+ * (session-owners.ts): `epoch` is the one a session needs from there on, null when this call ended none. The flag is read
+ * before anything is written: a read that fails throws there, the removal stays 'named' and the next reader settles it.
+ */
+export async function recordRemoval(db: Db, row: AccountRow, owner: Address, seen: Seen, at: string, txHash?: string | null): Promise<{ epoch: number | null }> {
+  const after = seen.owners
+  const ends = await endedByRemoval(db, row, owner, seen)
   const created = ownersOf(row)
   const set = await db.prepare('SELECT backup FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string }>()
   if (set && isAddressEqual(set.backup as Address, owner) && sameOwners(after, created)) {
@@ -55,7 +78,12 @@ export async function recordRemoval(db: Db, row: AccountRow, owner: Address, aft
   } catch (e) {
     console.error('second passkey not cleared', e instanceof Error ? e.message : String(e))
   }
-  await db.prepare("UPDATE account_owner_removals SET state = 'done', home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND lower(owner) = ?").bind(txHash ?? null, at, row.account_key, owner.toLowerCase()).run()
+  const done = db.prepare("UPDATE account_owner_removals SET state = 'done', home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND lower(owner) = ?").bind(txHash ?? null, at, row.account_key, owner.toLowerCase())
+  if (!ends.length) {
+    await done.run()
+    return { epoch: null }
+  }
+  return { epoch: raised(await db.batch([...ends, done]), ends.length - 1) }
 }
 
 /**
@@ -68,21 +96,44 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
   if (!r) return { state: 'none' }
   if (r.state === 'done') return { state: 'done' }
   if (!fetcher) return { state: 'unsettled', why: 'no chain read' }
-  const chain = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address as Address)
-  if (!chain) return { state: 'unsettled', why: 'the home Safe could not be read' }
+  const home = await homeNow(env, fetcher, row).catch((e) => {
+    console.error('home owners not read', e instanceof Error ? e.message : String(e))
+    return null
+  })
+  if (!home) return { state: 'unsettled', why: 'the home Safe could not be read' }
+  const chain = home.owners
+  const record = async (): Promise<{ state: 'done' } | { state: 'unsettled'; why: string }> => {
+    try {
+      await recordRemoval(env.DB, row, r.owner, { owners: r.after, block: home.block }, at)
+      return { state: 'done' }
+    } catch (e) {
+      // It ran and is not recorded: still named, so the next reader tries again. The error stays in the log.
+      console.error(`owner removal of ${row.account_key} not recorded: ${e instanceof Error ? e.message : String(e)}`)
+      return { state: 'unsettled', why: 'the removal could not be recorded' }
+    }
+  }
   if (sameOwners(chain, r.after)) {
-    await recordRemoval(env.DB, row, r.owner, r.after, at)
-    console.log(`owner removal of ${row.account_key} recorded from the home Safe`)
-    return { state: 'done' }
+    const s = await record()
+    if (s.state === 'done') console.log(`owner removal of ${row.account_key} recorded from the home Safe`)
+    return s
   }
   if (sameOwners(chain, r.before)) return { state: 'named' }
   // The home moved some other way. The owner gone: the removal ran (with something else since, which the owner-set
   // settle judges on its own). The owner still there: the Safe's nonce moved past the one the removal was prepared at
   // (any owner change spends it), so that approval can never run: the row is dropped and nothing waits on it.
   if (!chain.some((o) => isAddressEqual(o, r.owner))) {
-    await recordRemoval(env.DB, row, r.owner, r.after, at)
-    console.error(`owner removal of ${row.account_key} recorded, the home Safe holds ${chain.join(',')}`)
-    return { state: 'done' }
+    const s = await record()
+    if (s.state === 'done') console.error(`owner removal of ${row.account_key} recorded, the home Safe holds ${chain.join(',')}`)
+    return s
+  }
+  // otto/mamoru#660: the row may be the account's only record that its signers changed (SIGNERS_MOVED), so what two providers
+  // just said is kept before it goes. With no block it is one provider's word (homeNow), and that ends nothing.
+  try {
+    const held = home.block ? await heldOf(env.DB, row.account_key) : null
+    if (held && (await sessionsUnder(env.DB, held, home, false)) === null) return { state: 'unsettled', why: 'the owners of the home could not be kept' }
+  } catch (e) {
+    console.error(`owners of ${row.account_key} not kept: ${e instanceof Error ? e.message : String(e)}`)
+    return { state: 'unsettled', why: 'the owners of the home could not be kept' }
   }
   await env.DB.prepare("DELETE FROM account_owner_removals WHERE account_key = ? AND state = 'named' AND lower(owner) = ?").bind(row.account_key, r.owner.toLowerCase()).run()
   console.error(`owner removal of ${row.account_key} dropped: it can no longer run, the home Safe holds ${chain.join(',')}`)

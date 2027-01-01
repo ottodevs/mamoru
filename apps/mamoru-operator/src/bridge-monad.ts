@@ -1301,7 +1301,7 @@ export function burnOf(logs: Log[], b: Pick<BridgeBurn, 'account' | 'depositor' 
   return ok ? { message: sent[0]!.args.message } : null
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let t: ReturnType<typeof setTimeout>
   const timeout = new Promise<never>((_, reject) => {
     t = setTimeout(() => reject(new Error(`no answer in ${ms} ms`)), ms)

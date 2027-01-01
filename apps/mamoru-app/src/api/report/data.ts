@@ -15,6 +15,7 @@
 // gas reserve (native ETH or MON the Safe keeps for fees) is not money of the account and is never counted.
 // Money is in cents (integers) so the layout adds nothing up itself. Anything not known is null, never 0, and a figure
 // that cannot be given says why (`unavailable`), never a bare n/a.
+import { HOLD_SAMPLE } from '@mamoru/domain'
 import { registryFor } from '@mamoru/registry'
 import type { Db } from '../env.ts'
 import { rangeView, rowsBetween, type RowsPoint } from '../../web/lib/period.ts'
@@ -25,6 +26,7 @@ import { priceOn } from '../../web/lib/benchmark.ts'
 import { rowsOf } from '../accounts/pool-earnings.ts'
 import { COVERAGE_MIN, overlapS, sampledIntervals, sampledShare } from '../accounts/sampled.ts'
 import { bridgeMoves } from '../accounts/value-series.ts'
+import { HELD_AT } from '../accounts/worked.ts'
 import { sleevesOfUser, type AccountRow } from '../accounts/store.ts'
 import { bridgesOf, EMPTY_USDC } from '../flow-cover.ts'
 
@@ -46,7 +48,7 @@ export function assetsOf(name: string): Asset[] {
 }
 
 export type ReportMove = { at: string; kind: 'in' | 'out'; cents: Cents; chain: string; tx: string | null }
-export type ReportPlace = { label: string; chain: string; cents: Cents; pct: number; kind: 'pool' | 'vault' | 'idle'; savingsCents?: Cents }
+export type ReportPlace = { label: string; chain: string; cents: Cents; pct: number; kind: 'pool' | 'vault' | 'held' | 'idle'; savingsCents?: Cents }
 export type ReportInRange = { label: string; chain: string; pct: number; outHours: number; backInRange: number; missedCents: Cents | null }
 /**
  * Why the result (and the price effect, its residual) cannot be given for the range:
@@ -353,12 +355,12 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   // Where the money is now: the latest snapshot per chain. A transfer between networks that the source's last read still
   // holds and the destination already holds (Leave Monad: the Monad read is not refreshed after it) is taken out of the
   // source once, as value-series.ts does for the closes; a transfer in neither read makes the split partial.
-  type Snap = { idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; total_usdc: number; positions_json: string; block: number; tokens_json?: string | null }
+  type Snap = { idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; total_usdc: number; positions_json: string; block: number; read_at?: string; tokens_json?: string | null }
   const snaps = new Map<number, Snap>()
   for (const s of sleeves) {
     let r: Snap | null
     try {
-      r = await db.prepare('SELECT idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, block, tokens_json FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<Snap>()
+      r = await db.prepare('SELECT idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, block, read_at, tokens_json FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<Snap>()
     } catch (e) {
       if (!missing(e)) throw e
       r = await db.prepare('SELECT idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, block FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<Snap>()
@@ -417,8 +419,10 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       byToken = null
     }
     const split = byToken?.reduce((n, [, v]) => n + v, 0) ?? 0
+    // otto/mamoru#618 (HB-23): the token the account holds on purpose, by its last sample up to this read, is no idle money.
+    const holds = r.read_at ? new Set((await orEmpty(db.prepare(`SELECT ${HELD_AT} AS held FROM (SELECT ? AS chain_id, ? AS account_key, ? AS read_at) l`).bind(s.chain_id, s.account_key, r.read_at).all<{ held: string | null }>())).flatMap((x) => (x.held ? [x.held.slice(HOLD_SAMPLE.length)] : []))) : new Set<string>()
     if (r.idle_usdc > 0) {
-      if (byToken && split > 0) for (const [tok, v] of byToken) parts.push({ label: `Idle ${tok}`, kind: 'idle', raw: (v / split) * r.idle_usdc })
+      if (byToken && split > 0) for (const [tok, v] of byToken) parts.push({ ...(holds.has(tok) ? { label: `Held ${tok}`, kind: 'held' as const } : { label: `Idle ${tok}`, kind: 'idle' as const }), raw: (v / split) * r.idle_usdc })
       else parts.push({ label: byToken ? 'Idle USDC' : 'Idle', kind: 'idle', raw: r.idle_usdc })
     }
     const placedCents = rawToCents(r.total_usdc * keep)
@@ -582,10 +586,10 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   // The volatile assets held in the range: the pools of the range's income, closes and samples, the latest positions and
   // idle tokens when the range ends today. Market: each one's daily close from price_daily (never derived here).
   const held = new Set<Asset>()
-  const addName = (name: string) => assetsOf(name).forEach((a) => held.add(a))
+  const addName = (name: string) => assetsOf(name.replace(HOLD_SAMPLE, '')).forEach((a) => held.add(a))
   for (const s of sleeves) {
     for (const r of await orEmpty(db.prepare('SELECT DISTINCT pool FROM yield_ledger_position_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ?').bind(s.chain_id, s.account_key, from, to).all<{ pool: string }>())) addName(r.pool)
-    for (const r of await orEmpty(db.prepare("SELECT DISTINCT pool FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'pool:%' AND value_usd > 0 AND t_s > ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, endS).all<{ pool: string }>())) addName(r.pool)
+    for (const r of await orEmpty(db.prepare("SELECT DISTINCT pool FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND (pool LIKE 'pool:%' OR pool LIKE 'hold:%') AND value_usd > 0 AND t_s > ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, endS).all<{ pool: string }>())) addName(r.pool)
   }
   for (const k of byKey.keys()) addName(k.slice(k.indexOf(':') + 1))
   if (to >= utcDayOf(Math.floor(now.getTime() / 1000))) {

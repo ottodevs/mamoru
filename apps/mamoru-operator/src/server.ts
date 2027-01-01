@@ -1,3 +1,4 @@
+import { hypersyncAccessSnapshot } from './hypersync.ts'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { QuotaBook } from './quota.ts'
 import type { ReadCacheStats } from './read-cache.ts'
@@ -13,6 +14,7 @@ import type { RpcMetrics } from './metrics.ts'
 import { HttpError, type Operator } from './operator.ts'
 import { EXPOSURE_PATH, parseExposurePath } from './exposure.ts'
 import { SHADOW_REFUSAL } from './shadow.ts'
+import { RECOVERY_DECISION_PATH } from './recovery-attempt.ts'
 
 /**
  * The old (pre-#140) 3-line payload has no `ts` segment, so it is just `${method} ${path}\n${header}\n${body}`
@@ -67,7 +69,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/close\/prepare|guardian\/close|guardian\/safes|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|guardian-safe|recovery-safe|recovery-stage|recovery-alone|recovery-decide|recovery-stands|guardian-recovery\/targets|guardian-recovery\/start|guardian-recovery\/alone|guardian-recovery\/alone\/start|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery|guardian-recovery\/progress)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -122,6 +124,8 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       last48h: rpc.last48h,
       // eth_getLogs ranges per provider since boot: accepted with a witness, or rejected (no_witness, hash_mismatch, provider_error).
       logRanges: rpc.logRanges,
+      // otto/mamoru#608: history ranges not asked of a provider with a quota (its history cap spent), by component then provider.
+      historyCapped: rpc.historyCapped,
       // The same requests by component (engine reviews, armed watcher, operator, relayer) and method.
       byComponent: rpc.byComponent,
       // otto/mamoru#499: requests answered without any provider (block clock, read cache), by component and method.
@@ -138,6 +142,8 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       // otto/mamoru#500: the chain tail (null when off): state, cursor and lag, reorgs, witness checks, requests it answered
       // or compared (shadow), and why it did not cover the rest.
       tail: chainTail?.() ?? null,
+      // otto/mamoru#606: whether HyperSync is off for a refused (expired) token, since when, and the alerts raised (at most one).
+      hypersync: hypersyncAccessSnapshot(),
       note: 'cuEstimate is a static per-method estimate (see metrics.ts CU_TABLE), not Alchemy\'s billed figure',
     },
     engines: op.engineHealthSnapshot(),
@@ -233,25 +239,55 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         admission.leave('other')
       }
     }
-    if (url.pathname.startsWith('/recovery-release/')) {
-      // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed over the path, the exact body
-      // and a unix time (verifyOpsRequest: x-mamoru-sig, x-mamoru-ts, a 60 s window); body { reason, all? }. Never while a
-      // recovery waits on chain or its transaction is in flight.
+    if (url.pathname.startsWith(RECOVERY_DECISION_PATH)) {
+      // otto/mamoru#613 (spec 018 RC-23): an operator that holds a request asks what the home's decided of its attempt. Signed like the exposure reads.
+      if (req.method !== 'GET') return json(405, { error: 'method not allowed' })
+      if (!(await verifyMetricsSignature(opts.secret, 'GET', url.pathname, req.headers.get('x-mamoru-sig')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      return json(200, { decision: op.recoveryDecision(url.pathname.slice(RECOVERY_DECISION_PATH.length)) })
+    }
+    if (url.pathname.startsWith('/hold-book/')) {
+      // otto/mamoru#618 (spec 020 HB-17): ops puts an account's hold book in doubt, or clears it with what was left to buy.
+      // Signed as /recovery-release/ is; body { action: 'doubt' | 'clear', dueUsdc?, reason }.
       if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
       const text = await req.text()
       if (text.length > 4096) return json(413, { error: 'body too large' })
       if (!(await verifyOpsRequest(opts.secret, url.pathname, text, req.headers.get('x-mamoru-sig'), req.headers.get('x-mamoru-ts')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
-      const key = decodeURIComponent(url.pathname.slice('/recovery-release/'.length))
-      let body: { reason?: unknown; all?: unknown } = {}
+      const key = decodeURIComponent(url.pathname.slice('/hold-book/'.length))
+      let body: { action?: unknown; dueUsdc?: unknown; reason?: unknown } = {}
       try {
         body = JSON.parse(text) as typeof body
       } catch {
         return json(400, { error: 'bad body', code: 'BAD_REQUEST' })
       }
+      if (body.action !== 'doubt' && body.action !== 'clear') return json(400, { error: 'action: doubt or clear', code: 'BAD_REQUEST' })
       try {
-        return json(200, await op.releaseGuardianRecovery(key, typeof body.reason === 'string' ? body.reason : '', body.all === true))
+        return json(200, await op.opsHoldBook(key, { action: body.action, reason: typeof body.reason === 'string' ? body.reason : '', ...(typeof body.dueUsdc === 'string' ? { dueUsdc: body.dueUsdc } : {}) }))
       } catch (e) {
-        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code, ...(e.txHash ? { txHash: e.txHash } : {}) })
+        throw e
+      }
+    }
+    if (url.pathname.startsWith('/recovery-release/')) {
+      // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed over the path, the exact body
+      // and a unix time (verifyOpsRequest: x-mamoru-sig, x-mamoru-ts, a 60 s window); body { reason, all?, force?, chainId? } (the Safe on another chain that this operator sends on). Never while a
+      // recovery waits on chain or its transaction is in flight; one that ran and the app was not told of, only with force.
+      if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
+      const text = await req.text()
+      if (text.length > 4096) return json(413, { error: 'body too large' })
+      if (!(await verifyOpsRequest(opts.secret, url.pathname, text, req.headers.get('x-mamoru-sig'), req.headers.get('x-mamoru-ts')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      const key = decodeURIComponent(url.pathname.slice('/recovery-release/'.length))
+      let body: { reason?: unknown; all?: unknown; force?: unknown; chainId?: unknown } = {}
+      try {
+        body = JSON.parse(text) as typeof body
+      } catch {
+        return json(400, { error: 'bad body', code: 'BAD_REQUEST' })
+      }
+      // Never the home in place of another Safe that was named badly.
+      if (body.chainId !== undefined && typeof body.chainId !== 'number') return json(400, { error: 'chainId is a number', code: 'BAD_REQUEST' })
+      try {
+        return json(200, await op.releaseGuardianRecovery(key, typeof body.reason === 'string' ? body.reason : '', body.all === true, body.force === true, body.chainId as number | undefined))
+      } catch (e) {
+        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code, ...(e.txHash ? { txHash: e.txHash } : {}) })
         throw e
       }
     }
@@ -359,6 +395,11 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, await op.prepareRenew(ctx))
         case 'POST renew':
           return json(200, await op.submit(ctx, 'renew', parse()))
+        // otto/mamoru#618 (spec 020 HB-03): the owner chose `70 / 30`; the Worker asks who may and stores the choice.
+        case 'POST strategy-move/prepare':
+          return json(200, await op.prepareStrategyMove(ctx, parse()))
+        case 'POST strategy-move':
+          return json(200, await op.submitStrategyMove(ctx, parse()))
         // otto/mamoru#293: the move to MamoruActionPolicyV4, one step at a time (0 Base, 1 the design-C Safe on Monad).
         case 'POST migrate-v4/prepare':
           return json(200, await op.prepareMigrateV4(ctx, parse()))
@@ -416,15 +457,20 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST remote-key':
           return json(200, op.remoteKey(ctx))
         case 'POST provision':
-          return json(200, await op.provision(ctx))
+          return json(200, await op.provision(ctx, parse()))
         // otto/mamoru#507: a backup owner on the account's Safe (addOwnerWithThreshold(backup, 1), signed by the passkey).
         case 'POST backup-owner/prepare':
           return json(200, await op.prepareBackupOwner(ctx, parse()))
         case 'POST backup-owner':
           return json(200, await op.submitBackupOwner(ctx, parse()))
-        // otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule, and the passkey's cancel.
+        // otto/mamoru#512: the recovery file as guardian of the recovery module, and the passkey's cancel.
         case 'GET guardian':
           return json(200, await op.guardianStatus(ctx))
+        // otto/mamoru#613: the guardians on every Safe of the account, and what the home's operator asks this one of its own.
+        case 'GET guardian/safes':
+          return json(200, await op.guardianSafes(ctx))
+        case 'POST guardian-safe':
+          return json(200, await op.guardianSafeHere(ctx, parse()))
         case 'POST guardian/prepare':
           return json(200, await op.prepareGuardian(ctx, parse()))
         case 'POST guardian':
@@ -435,9 +481,13 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST guardian/remove':
           return json(200, await op.submitGuardianRemove(ctx, parse()))
         case 'POST guardian/cancel/prepare':
-          return json(200, await op.prepareCancelRecovery(ctx))
+          return json(200, await op.prepareCancelRecovery(ctx, parse()))
         case 'POST guardian/cancel':
           return json(200, await op.submitCancelRecovery(ctx, parse()))
+        case 'POST guardian/close/prepare':
+          return json(200, await op.prepareCloseRecovery(ctx, parse()))
+        case 'POST guardian/close':
+          return json(200, await op.submitCloseRecovery(ctx, parse()))
         // otto/mamoru#508: the recovery guardian of the account's V4 remote: the Worker asks the home's operator, which asks
         // the remote's operator (remote-guardian/*) to plan it, keep the passkey's signature for the deploy, or send it.
         case 'POST guardian/remote/prepare':
@@ -445,14 +495,35 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         case 'POST guardian/remote':
           return json(200, await op.submitRemoteGuardianFor(ctx, parse()))
         case 'POST remote-guardian/prepare':
-          return json(200, await op.prepareRemoteGuardianHere(ctx))
+          return json(200, await op.prepareRemoteGuardianHere(ctx, parse()))
         case 'POST remote-guardian':
           return json(200, await op.submitRemoteGuardianHere(ctx, parse()))
         // otto/mamoru#497: a recovery by the recovery file (guardian) for a new passkey; no session, the Worker checked the file's request.
         case 'POST guardian-recovery/prepare':
           return json(200, await op.prepareGuardianRecovery(ctx, parse()))
+        case 'POST guardian-recovery/progress':
+          return json(200, op.recoveryProgress(ctx, parse()))
         case 'POST guardian-recovery':
           return json(200, await op.requestGuardianRecovery(ctx, parse()))
+        // otto/mamoru#613 (spec 018 RC-20 to RC-23): the recovery of every Safe, asked by the Worker of the home's operator, and what that one asks here.
+        case 'POST guardian-recovery/targets':
+          return json(200, await op.recoveryTargets(ctx, parse()))
+        case 'POST guardian-recovery/start':
+          return json(200, await op.startRecovery(ctx, parse()))
+        case 'POST recovery-safe':
+          return json(200, await op.recoverySafeHere(ctx, parse()))
+        case 'POST recovery-stage':
+          return json(200, await op.stageRecoveryHere(ctx, parse()))
+        case 'POST guardian-recovery/alone':
+          return json(200, await op.recoveryAlone(ctx, parse()))
+        case 'POST guardian-recovery/alone/start':
+          return json(200, await op.startRecoveryAlone(ctx, parse()))
+        case 'POST recovery-alone':
+          return json(200, await op.recoveryAloneHere(ctx, parse()))
+        case 'POST recovery-decide':
+          return json(200, await op.decideRecoveryHere(ctx, parse()))
+        case 'POST recovery-stands':
+          return json(200, op.recoveryStandsHere(ctx, parse()))
         // otto/mamoru#348 (A1): the home's operator asks this one to prove the account's V4 remote Safe here ready to its home.
         case 'POST remote-announce':
           return json(200, await op.announceRemote(ctx, parse()))
@@ -464,7 +535,7 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       // operator.ts's SAFE_ERROR_MESSAGE table (or static/safe-dynamic text audited there) —
       // never a raw caught exception's message — so it is safe to return as-is here. Anything
       // that is NOT an HttpError is an unexpected failure: redact it to the journal, never to the client.
-      if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+      if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code, ...(e.txHash ? { txHash: e.txHash } : {}) })
       logErr(`[http] ${route}:`, e)
       return json(500, { error: 'the operator hit an unexpected error handling this request', code: 'OPERATOR_ERROR' })
     }

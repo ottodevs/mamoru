@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
@@ -213,5 +213,169 @@ describe('V4 remote moves to a new owner set (#508)', () => {
     s.chain.ready = false
     await s.tick()
     expect(s.w.op.ownerMoves()).toMatchObject([{ account: 'k', step: 'draining', from: s.old.address, owners: 2 }])
+  })
+})
+
+// otto/mamoru#613 (spec 018 RC-13): the account's guardians came after its creation, and every Safe is recovered.
+describe('the remote of a home with guardians on record', () => {
+  const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+  type Guarded = { cfg: OperatorConfig; homeHolds: () => Promise<Address[]> }
+  function guarded(home: Address[] = [FILE]) {
+    const s = setup()
+    const g = s.op as unknown as Guarded
+    g.cfg.recoversEverySafe = true
+    g.homeHolds = async () => home
+    s.acc.guardian = { address: FILE, at: '' }
+    const says: { guardian?: 'held' | 'missing' | 'unknown'; guardians?: Address[] } = {}
+    const peer = g.cfg.remotePeers![143] as unknown as { provision: (c: AccountContext) => Promise<unknown> }
+    peer.provision = async (c) => (s.provisioned.push(c), { state: 'active', address: c.address, ...says })
+    const bridges = async () => (await s.op.remoteOf(s.acc).remote!(1n)).ready
+    return { ...s, says, bridges, mark: () => s.acc.oneAuth?.remote?.guardian }
+  }
+
+  test('one that is not ready waits for them, and goes on waiting once it is ready', async () => {
+    const s = guarded()
+    s.chain.ready = false
+    Object.assign(s.says, { guardian: 'missing', guardians: [FILE] })
+    await s.tick()
+    expect(s.mark()).toMatchObject({ held: false, address: s.old.address })
+    expect(s.readiness).toEqual([])
+    s.chain.ready = true
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+    // An answer that names none, or others, is not about what this home holds.
+    Object.assign(s.says, { guardian: 'held', guardians: undefined })
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+    Object.assign(s.says, { guardians: [B] })
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+    Object.assign(s.says, { guardians: [FILE] })
+    await s.tick()
+    expect(await s.bridges()).toBe(true)
+    // Nothing more goes once the home's change.
+    ;(s.op as unknown as Guarded).homeHolds = async () => [FILE, B]
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
+  })
+
+  test('a pass waits while a change of the account is on its way, and takes it up after it', async () => {
+    const s = guarded()
+    s.chain.ready = false
+    const release = s.w.op.ownerSetLock('k')!
+    await s.tick()
+    expect([s.provisioned.length, s.mark()]).toEqual([0, undefined])
+    release()
+    await s.tick()
+    expect([s.provisioned.length, s.mark()]).toMatchObject([1, { held: false, address: s.old.address }])
+    // Until every Safe is recovered it goes on as it did.
+    const today = guarded()
+    ;(today.op as unknown as Guarded).cfg.recoversEverySafe = false
+    today.chain.ready = false
+    expect(!!today.w.op.ownerSetLock('k')).toBe(true)
+    await today.tick()
+    expect(today.provisioned.length).toBe(1)
+  })
+
+  test('that it waits is written with the line that names it or calls it ready: a disk that fails leaves none that takes money', async () => {
+    const quiet = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      for (const record of ['none', 'not ready'] as const) {
+        const s = guarded()
+        const store = (s.w.op as unknown as { store: { save: () => void } }).store
+        if (record === 'none') delete s.acc.oneAuth!.remote
+        else s.acc.oneAuth!.remote!.ready = false
+        const disk: unknown[] = []
+        store.save = () => {
+          disk.push(structuredClone(s.acc.oneAuth?.remote))
+          throw new Error('ENOSPC')
+        }
+        await s.tick()
+        expect([record, disk[0]]).toMatchObject([record, { address: s.old.address, ready: true, guardian: { held: false, address: s.old.address } }])
+        expect([record, await s.bridges()]).toEqual([record, false])
+      }
+    } finally {
+      quiet.mockRestore()
+    }
+  })
+
+  test('that line keeps the mark of that Safe, and gives none to one that waits for nothing', async () => {
+    const s0 = guarded()
+    const held = { held: true, at: '2026-01-01T00:00:00.000Z', address: s0.old.address }
+    const cases: [string, (s: ReturnType<typeof guarded>) => void, unknown][] = [
+      ['nothing at home', (s) => (delete s.acc.guardian, delete s.acc.oneAuth!.remote), undefined],
+      ['until every Safe is recovered', (s) => (((s.op as unknown as Guarded).cfg.recoversEverySafe = false), delete s.acc.oneAuth!.remote), undefined],
+      ['another Safe had it', (s) => Object.assign(s.acc.oneAuth!.remote!, { address: B, guardian: { ...held, address: B } }), { held: false, at: expect.any(String), address: s0.old.address }],
+      ['the same one', (s) => Object.assign(s.acc.oneAuth!.remote!, { capUsd: '1', guardian: held }), held],
+    ]
+    for (const [name, change, want] of cases) {
+      const s = guarded()
+      change(s)
+      const disk: { guardian?: unknown }[] = []
+      ;(s.w.op as unknown as { store: { save: () => void } }).store.save = () => void disk.push(structuredClone(s.acc.oneAuth!.remote!))
+      await s.tick()
+      expect([name, disk[0]?.guardian]).toEqual([name, want])
+    }
+  })
+
+  test('what a refusal could not write is written by the next pass', async () => {
+    const s = guarded()
+    const inside = s.w.op as unknown as { store: { save: () => void }; recordUnsaved: Set<string> }
+    let saves = 0
+    inside.store.save = () => void saves++
+    await s.tick()
+    expect(saves).toBe(0)
+    inside.recordUnsaved.add('k')
+    await s.tick()
+    await s.tick()
+    expect([saves, inside.recordUnsaved.size]).toEqual([1, 0])
+  })
+
+  test('it is proven ready only with them', async () => {
+    const s = guarded()
+    s.chain.ready = false
+    Object.assign(s.says, { guardian: 'held', guardians: [FILE] })
+    await s.tick()
+    expect(s.readiness.map((r) => r.address)).toEqual([s.old.address])
+  })
+
+  test('one at work before the file goes on, and is not asked', async () => {
+    const s = guarded()
+    await s.tick()
+    expect([await s.bridges(), s.provisioned.length, s.mark()]).toEqual([true, 0, undefined])
+  })
+
+  test('one whose record this operator lost, ready or not, is not taken for one from before the file', async () => {
+    const s = guarded()
+    delete s.acc.oneAuth!.remote
+    await s.tick()
+    expect(s.mark()).toMatchObject({ held: false, address: s.old.address })
+    expect(await s.bridges()).toBe(false)
+  })
+
+  test('an owner change: the new one is proven ready only with them, and gets nothing until a read of it says that it holds them', async () => {
+    const s = guarded()
+    s.sleeve.value = 0n
+    s.chain.owners = [B, SIGNER]
+    s.chain.ready = false
+    await s.tick()
+    s.chain.remote = s.next.address
+    Object.assign(s.says, { guardian: 'missing', guardians: [FILE] })
+    await s.tick()
+    expect(s.acc.oneAuth?.ownerMove?.step).toBe('provisioning')
+    expect(s.readiness).toEqual([])
+    Object.assign(s.says, { guardian: 'held' })
+    await s.tick()
+    expect(s.readiness.map((r) => r.address)).toEqual([s.next.address])
+    s.chain.ready = true
+    await s.tick()
+    expect(s.acc.oneAuth?.ownerMove).toBeUndefined()
+    expect(s.acc.oneAuth?.remote).toMatchObject({ address: s.next.address, ready: true, guardian: { held: false, address: s.next.address } })
+    expect(await s.bridges()).toBe(false)
+    await s.tick()
+    expect(await s.bridges()).toBe(true)
+    Object.assign(s.says, { guardian: 'missing' })
+    await s.tick()
+    expect(await s.bridges()).toBe(false)
   })
 })

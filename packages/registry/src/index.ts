@@ -57,11 +57,20 @@ export type Registry = {
    * retired address. Never resolved by `entry`/`address`.
    */
   retired?: RetiredEntry[]
+  /**
+   * otto/mamoru#615: the deployments of the recovery module (Candide SocialRecoveryModule) an account of this chain may have
+   * on. Each fixes its own wait in its code, so the wait is which one the Safe has enabled. Apart from `entries`, which the
+   * scenario prestate must hold. Empty: none was read on this chain.
+   */
+  recoveryModules: RecoveryModulePin[]
 }
+
+/** One deployment of the recovery module. `setUp`: the one new set-ups on this chain use; exactly one per chain. */
+export type RecoveryModulePin = { address: Address; codeHash: Hex; waitSeconds: number; setUp?: true }
 
 export type RetiredEntry = { name: string; address: Address; codeHash: Hex; reason: string }
 
-type RegistryFile = { chain: string; chainId: number; block: number; blockHash: string; entries: unknown[]; undeployed?: { name: string; address: null }[]; retired?: { name: string; address: string; codeHash: string; reason: string }[] }
+type RegistryFile = { chain: string; chainId: number; block: number; blockHash: string; entries: unknown[]; undeployed?: { name: string; address: null }[]; retired?: { name: string; address: string; codeHash: string; reason: string }[]; recoveryModules?: { address: string; codeHash: string; waitSeconds: number; setUp?: boolean }[] }
 
 function load(file: RegistryFile): Registry {
   const entries = (file.entries as RegistryEntry[]).map((e) => ({ ...e, address: getAddress(e.address) }))
@@ -76,7 +85,14 @@ function load(file: RegistryFile): Registry {
     if (!r.reason) throw new Error(`${file.chain} registry: retired ${r.name} gives no reason`)
     return { name: r.name, address: a, codeHash: r.codeHash as Hex, reason: r.reason }
   })
-  return { chain: file.chain, chainId: file.chainId, block: file.block, blockHash: file.blockHash as Hex, entries, undeployed, retired }
+  const recoveryModules = (file.recoveryModules ?? []).map((m): RecoveryModulePin => {
+    if (!Number.isSafeInteger(m.waitSeconds) || m.waitSeconds <= 0) throw new Error(`${file.chain} registry: recovery module ${m.address} has no wait`)
+    if (!/^0x[0-9a-f]{64}$/.test(m.codeHash)) throw new Error(`${file.chain} registry: recovery module ${m.address} has no code hash`)
+    return { address: getAddress(m.address), codeHash: m.codeHash as Hex, waitSeconds: m.waitSeconds, ...(m.setUp ? { setUp: true as const } : {}) }
+  })
+  if (new Set(recoveryModules.map((m) => m.address)).size !== recoveryModules.length) throw new Error(`${file.chain} registry: a recovery module is listed twice`)
+  if (recoveryModules.length && recoveryModules.filter((m) => m.setUp).length !== 1) throw new Error(`${file.chain} registry: one recovery module, and only one, is for new set-ups`)
+  return { chain: file.chain, chainId: file.chainId, block: file.block, blockHash: file.blockHash as Hex, entries, undeployed, retired, recoveryModules }
 }
 
 /** `load`, for the registry tests (a retired address pinned again is refused). */

@@ -480,6 +480,31 @@ describe('pullWorkedSamples, spec 013 B1: Monad daily totals', () => {
     await pullYieldLedger(db, 'http://op', 'secret', fetcher(200, base), new Date(`${D}T09:00:05Z`))
     expect((db.raw.query('SELECT chain_id FROM account_daily ORDER BY chain_id').all() as { chain_id: number }[]).map((r) => r.chain_id)).toEqual([143, 8453])
   })
+
+  test('otto/mamoru#619: a stopped Safe that was emptied ends with a latest row of 0, and gets no row anywhere else', async () => {
+    const db = memoryD1()
+    seedAccount(db)
+    db.raw.exec(
+      `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at)
+       VALUES ('${ACCOUNT_KEY}-monad', 'u1', 143, '${SAFE.toLowerCase()}', '[]', 'cred', '0x1', '0x2', '1', 'v6', '2026-11-01T00:00:00.000Z')`,
+    )
+    const at = new Date(`${D}T09:00:05Z`)
+    const zero = { positions: [], idleUsdc: '0', lpUsdc: '0', feesUsdc: '0', owedUsdc: '0', totalUsdc: '0' }
+    const count = (t: string) => (db.raw.query(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n
+    await pullWorkedSamples(db, 143, 'http://op', 'secret', fetcher(200, snapshot({ chainId: 143, safes: [safe({ positions: [], totalUsdc: '449550202', idleUsdc: '449550202' })] })), at)
+    const before = [count('account_daily'), count('account_worked_samples')]
+    const later = (over: Partial<SafeWire>, minute: number) => pullWorkedSamples(db, 143, 'http://op', 'secret', fetcher(200, snapshot({ chainId: 143, block: String(1000 + minute), readAt: `${D}T09:${minute}:00.000Z`, safes: [safe({ active: false, armed: false, ...over })] })), at)
+    await later(zero, 10)
+    expect(db.raw.query('SELECT total_usdc, idle_usdc, positions_json, block FROM account_snapshot_latest').all()).toEqual([{ total_usdc: 0, idle_usdc: 0, positions_json: '[]', block: 1010 }])
+    expect([count('account_daily'), count('account_worked_samples')]).toEqual(before)
+    expect((db.raw.query('SELECT total_close_usdc AS u FROM account_daily').get() as { u: number }).u).toBe(449550202)
+    // A stopped Safe that holds money again is money like any other.
+    await later({ ...zero, idleUsdc: '28860000', totalUsdc: '28860000' }, 20)
+    expect((db.raw.query('SELECT total_close_usdc AS u FROM account_daily').get() as { u: number }).u).toBe(28860000)
+    // An account that runs and holds nothing keeps its daily row: it is not a left one.
+    await later({ ...zero, active: true }, 30)
+    expect((db.raw.query('SELECT total_close_usdc AS u FROM account_daily').get() as { u: number }).u).toBe(0)
+  })
 })
 
 describe('spec 013 B5: stats facts (accrued fees per sample, CCTP transfers)', () => {

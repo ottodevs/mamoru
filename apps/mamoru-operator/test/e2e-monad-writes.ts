@@ -25,6 +25,7 @@ import { buyUsdc } from '../../../packages/scenarios/monad/harness.ts'
 import { bootOperator } from '../src/boot.ts'
 import { signedCall } from './e2e-client.ts'
 import { e2eMonadEnv } from './e2e-env.ts'
+import { catchUpClock, settledForkArgs } from './fork-funding.ts'
 
 const DEPOSIT = 50_000_000n // 50 USDC, under the 100 USDC default cap
 const POOL = 'pool:WMON/USDC/3000'
@@ -44,7 +45,7 @@ const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Respo
 const port = probe.port as number
 probe.stop(true)
 // Chain id 143 kept on purpose: this is the mainnet configuration, which the lab chain ids never reach.
-const argv = ['--fork-url', proxy.url, '--chain-id', '143', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
+const argv = ['--fork-url', proxy.url, ...(await settledForkArgs(proxy.url, '')), '--chain-id', '143', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--block-time', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['MONAD_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-operator-e2e-monad-writes-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })
@@ -81,6 +82,8 @@ try {
   await buyUsdc({ lab, registry: monadRegistry, pool: POOL }, buyer, DEPOSIT)
   const dep = await lab.send(buyer, address('USDC', monadRegistry), encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [ctx.address, DEPOSIT] }))
   check(dep.ok && (await lab.balanceOf('USDC', ctx.address)) === DEPOSIT, `deposit: ${DEPOSIT} USDC units sent to counterfactual Safe ${ctx.address}`)
+  // After the purchase above, which moved the pool: the average price reaches where it left it.
+  await catchUpClock(lab)
 
   // --- the operator, opted into writing to Monad --------------------------------------------------------------------
   process.env.MAMORU_LIVE = '1'

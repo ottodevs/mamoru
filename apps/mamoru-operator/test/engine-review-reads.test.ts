@@ -1,7 +1,7 @@
 // otto/mamoru#461: what one engine review asks the providers for, through the operator's proxy (read cache on, one
 // upstream and one witness of another operator), and that the fewer requests leave the review's view and decision as
 // they were: the same review run against the chain directly gives the same observation and the same decision.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test, setDefaultTimeout } from 'bun:test'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { POLICIES, grantKey, instantiateGrant } from '@mamoru/policy'
@@ -9,6 +9,9 @@ import { permissionIdOf, toSmartSession } from '@mamoru/account/sessions'
 import { Engine, type EngineSession } from '@mamoru/scenarios/driver/engine.ts'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
+
+// A limit is here to catch a test that hangs: these take seconds of their own, and several times that on a loaded machine.
+setDefaultTimeout(30_000)
 
 const UPSTREAM = 'https://example.base-mainnet.quiknode.pro/test-key/'
 const WITNESS = 'https://base-rpc.publicnode.com'

@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { accountFlagsFor, depositFirstFor, guardianRecoveryFor, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
+import { accountFlagsFor, depositFirstFor, guardianRecoveryOffered, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
 import { allFlagsOff } from '@mamoru/policy'
 import { memoryD1 } from './d1.ts'
+
+const guardianRecoveryFor = async (db: Parameters<typeof guardianRecoveryOffered>[0], account: Parameters<typeof accountFlagsFor>[2]) => (await guardianRecoveryOffered(db, account.env === 'beta' ? 'beta' : 'prod'))?.(account) ?? false
 
 function insert(db: ReturnType<typeof memoryD1>, flag: string, enabled: 0 | 1, createdAt = '2026-10-18T00:00:00Z') {
   db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES (?, ?, ?, ?, ?)`).run(flag, enabled, 'ot', 'test', createdAt)
@@ -82,6 +84,26 @@ describe('scoped flags (otto/mamoru#217, migrations/d1/0021_ops_flag_accounts.sq
     expect(await readOpsFlagState(db)).toMatchObject({ flags: { multichain_v6: false, vaults_v7: false, stables_lp_exit: false, yield_fee: false }, scopedFlags: { multichain_v6: [] } })
   })
 
+  test('team_safe_trial covers the accounts its newest change names, and a change that names none is off (otto/mamoru#615)', async () => {
+    const db = memoryD1()
+    const [mine, safe] = [{ accountKey: 'Acct_X', address: '0xAbC0000000000000000000000000000000000001', env: 'beta' }, '0xabc0000000000000000000000000000000000001']
+    const on = async () => (await accountFlagsFor(db, ['team_safe_trial'], mine)).team_safe_trial
+    expect(await on()).toBe(false)
+    for (const [accounts, list] of [[null, null], ['acct_x', ['acct_x']], [null, null], ['*', null], [safe, [safe]], ['beta', null], ['prod', null], ['', null], ['[oops', null], ['beta, Acct_X, *', ['acct_x']], ['acct_y', ['acct_y']]] as const) {
+      row(db, 'team_safe_trial', 1, accounts)
+      const s = await readOpsFlagState(db)
+      // What the operators are sent says the same: never everyone, and no entry when it is off.
+      expect([accounts, s.flags.team_safe_trial, s.scopedFlags]).toEqual([accounts, false, list ? { team_safe_trial: [...list] } : {}])
+      expect([accounts, await on()]).toEqual([accounts, !!list && list[0] !== 'acct_y'])
+    }
+    row(db, 'team_safe_trial', 1, 'acct_x')
+    row(db, 'team_safe_trial', 0, 'acct_x')
+    expect(await on()).toBe(false)
+    db.raw.exec('ALTER TABLE ops_flag_changes DROP COLUMN accounts')
+    insert(db, 'team_safe_trial', 1)
+    expect([await on(), (await readOpsFlagState(db)).scopedFlags]).toEqual([false, {}])
+  })
+
   test('other flags ignore the column and keep their boolean', async () => {
     const db = memoryD1()
     row(db, 'yield_ledger', 1, 'acct_x')
@@ -155,8 +177,15 @@ describe('environment scope of the recovery flags (otto/mamoru#493)', () => {
     for (const f of ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']) scoped(db, f, 'beta')
     expect(await accountFlagsFor(db, ['account_security', 'recovery_alert_banner', 'recovery_kit_copy'], beta)).toEqual({ account_security: true, recovery_alert_banner: true, recovery_kit_copy: true })
     expect(await accountFlagsFor(db, ['account_security', 'recovery_alert_banner', 'recovery_kit_copy'], prod)).toEqual({ account_security: false, recovery_alert_banner: false, recovery_kit_copy: false })
+    // Spec 018 RC-50: refused until the passkey it installs can sign in and approve for that account.
+    expect(await guardianRecoveryFor(db, beta)).toBe(false)
+    scoped(db, 'approve_any_passkey', `${beta.accountKey},${prod.accountKey}`)
+    expect(await guardianRecoveryFor(db, beta)).toBe(false)
+    db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('second_passkey_live', 1, 'ot', 'test', 'x', NULL)").run()
     expect(await guardianRecoveryFor(db, beta)).toBe(true)
     expect(await guardianRecoveryFor(db, prod)).toBe(false)
+    scoped(db, 'approve_any_passkey', prod.accountKey)
+    expect((await accountFlagsFor(db, ['guardian_recovery'], beta)).guardian_recovery).toBe(false)
   })
 
   test('an account without its environment, `prod`, or a flag that moves funds, never widens by environment', async () => {

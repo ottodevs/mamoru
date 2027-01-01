@@ -42,7 +42,7 @@ import { sleevesOfUser } from './store.ts'
 import { loadWorked } from './worked.ts'
 import { COVERAGE_MIN, coverage, sampledIntervals, sampledShare, type Interval } from './sampled.ts'
 import { loadPoolEarnings, type PoolEarning } from './pool-earnings.ts'
-import { loadValueSeriesDetail, type Flow, type NetDeposited } from './value-series.ts'
+import { loadValueSeriesDetail, type Flow, type NetDeposited, type WaitReason } from './value-series.ts'
 
 /** Mamoru's yield fee, 10 %. Mirrors the operator's rule (apps/mamoru-operator/src/yield-fee.ts); read here, never charged here. */
 export const MAMORU_FEE_BPS = 1_000n
@@ -78,6 +78,8 @@ export type VsIdleView = {
   /** The first day with a value. */
   since: string | null
   /** Rows in USDC (2 decimals), signed: yield (collected, vault growth and uncollected fees) +, price move ±, costs -, Mamoru fee -. Price move and net are null while the baseline is not complete. */
+  /** otto/mamoru#633: the net is missing only because the operator's cover has not caught up with the last read; ask again shortly (a reason, not a text): 'cover-behind' asks again in 20 s, 'movement' (a deposit or withdrawal inside the read's span) clears with the next pull. */
+  wait?: WaitReason
   breakdown: { feesUsd: number; priceMoveUsd: number | null; costsUsd: number; mamoruFeeUsd: number; netUsd: number | null } | null
   /** Uncollected fees inside the total value, shown apart from `breakdown`. */
   pendingUsd: number
@@ -140,7 +142,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   if (snapshot) snapshot.flows = flows
   const complete = baselineComplete ?? isComplete(view.netDeposited)
   const last = view.points.at(-1)
-  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: 0, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
+  const empty: VsIdleView = { ...(view.netDeposited.wait ? { wait: view.netDeposited.wait } : {}), asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: 0, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
   if (!last) return empty
   const notCounted = new Set<NotCounted>()
   // The value itself is stale or carries a chain forward (value-series `partial`): the figure is an estimate.

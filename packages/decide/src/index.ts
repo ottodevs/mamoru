@@ -9,7 +9,8 @@ import { pausedBuckets } from './guard/pause.ts'
 import { depeggedPool, depegExitOf } from './guard/depeg.ts'
 import { estimateFees, harvestOf, harvestSaleOf, principalObs } from './harvest/index.ts'
 import { bucketObs, savingsSweepOf } from './savings/index.ts'
-import { weightTargets } from './rebalance/weights.ts'
+import { holdEmptied, holdReserved, holdSeen, holdStepOf, outsideHold, type HoldStep } from './hold/index.ts'
+import { exposureOf, weightedPolicy } from './rebalance/weights.ts'
 import { releaseOf } from './release/index.ts'
 import { CHAIN_EXIT_IMPACT_BPS, chainExitStep } from './guard/chain-exit.ts'
 import { depthOf } from './depth/index.ts'
@@ -25,13 +26,14 @@ export type * from './types.ts'
 export { capRoomOf, placedOf, withinCap } from './cap.ts'
 export { estimateFees, harvestSaleOf, principalObs, reinvestFits, reinvestRoomOf, HARVEST_SALE_AGE_SECONDS, REINVEST_RESERVE_BPS } from './harvest/index.ts'
 export { bucketObs, savingsPending, savingsSweepOf, sweepFloorOf, SWEEP_FLOOR_BPS } from './savings/index.ts'
+export { holdBacking, holdFloorOf, holdOpeningOf, holdReserved, type HoldOpening } from './hold/index.ts'
 export { safeSavings } from './enter/index.ts'
 export { amountsForLiquidity, bucketVaults, inSavings, poolTvlInSavings, vaultValue, volatileOf } from './value.ts'
 export { PACKAGING_STABLES_DAY_PCT, PACKAGING_TVL_DROP_PCT, PACKAGING_VOLUME_RULES, poolStatsShadowRisk } from './shadow-pool-stats.ts'
 export { eelOf, impactAt, PACKAGING_EEL_CAP_USD, PACKAGING_EEL_RULES, poolDepthShadowRisk } from './shadow-pool-depth.ts'
 export { fallBpsOf, fallFreezeOf, marketOf, type CumulativePoint } from './guard/index.ts'
 export { belowShareOf, edgeBpsOf, meanTickAt, rangeFor, realizedVolOf, regimeOf, skewedRange, spiking, volWidthTicks, widenEarly, widthFor, type Regime } from './geometry/index.ts'
-export { allocate, reusablePosition, DEFAULT_INCREASE_TOLERANCE_BPS, DEFAULT_MIN_ENTRY, RETURN_DWELL_SECONDS, RETURN_IDLE_BPS, widthOf, type Allocation, type BucketValue, type Waiting } from './allocate/index.ts'
+export { allocate, reusablePosition, vaultFloorOf, DEFAULT_INCREASE_TOLERANCE_BPS, DEFAULT_MIN_ENTRY, RETURN_DWELL_SECONDS, RETURN_IDLE_BPS, widthOf, type Allocation, type BucketValue, type Waiting } from './allocate/index.ts'
 export { depthOf, twapFloor, type Depth } from './depth/index.ts'
 export { MAX_FEE_APR_BPS, outOfRangeSinceOf, rerangeWorth, RERANGE_OPS, withOutOfRangeSince, type RerangeWorth } from './rebalance/lazy.ts'
 export { weightTargets } from './rebalance/weights.ts'
@@ -94,7 +96,11 @@ function inRange(tick: number, lower: number, upper: number): boolean {
  * FR-DEC-001: pure and deterministic. The same observation and policy give
  * the same decision, codes and trail, byte for byte.
  */
-export function decide(obs: Observation, given: PolicyVersion): Decision {
+export function decide(observed: Observation, given: PolicyVersion): Decision {
+  // otto/mamoru#618 (spec 020 HB-04): under a policy with `hold`, every step but the hold one, the cap and a chain exit reads
+  // the account without the held token and the USDC reserved for its buy. Without it, `obs` is the observation itself.
+  const seen = holdSeen(observed, given)
+  const obs = outsideHold(seen, given)
   // otto/mamoru#212, #353: the cap limits only the new savings an entry places. Under target weights allocate takes the
   // room and reads everything else (total, targets, sales, returns) from the observation as it is; the fixed-weight
   // entries size from `entryObs`. Re-range, harvest, reduce, merges and idle sales read the observation as it is.
@@ -106,11 +112,13 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   const principal = principalObs(obs)
   const held = bucketObs(principal, given)
   const entryObs = withinCap(held, given)
-  const room = capRoomOf(principal, given)
+  const room = roomBeside(capRoomOf(given.hold ? principalObs(seen) : principal, given), given.hold ? holdReserved(seen, given) : 0n)
   // Lab (#101 experiment 6): every step reads the scaled preferences; the decision still names the policy as given.
   // otto/mamoru#413 (review of #392, P1): Lab weight scaling reads the bucket books too, so savings never move a weight.
-  const targets = weightTargets(bucketObs(obs, given), given)
-  const policy: PolicyVersion = targets ? { ...given, buckets: targets } : given
+  const weighted = weightedPolicy(bucketObs(obs, given), given)
+  const policy: PolicyVersion = weighted ?? given
+  // otto/mamoru#552, #617: the share of the volatile weight in force where the weights were scaled, or null for none.
+  const exposure = weighted ? exposureOf(given) : null
   const observationCodes: ReasonCode[] = ['OBS_OK']
   const unsafeDeposit = obs.deposits.some((d) => !d.safe)
   if (obs.deposits.some((d) => d.safe)) observationCodes.push('OBS_DEPOSIT_DETECTED')
@@ -138,10 +146,16 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   // band, as a change of weights always has. Only where the weights were scaled: a policy `weightTargets` leaves alone
   // is left alone here.
   const emptied = new Set<string>()
-  if (targets && given.volatileExposureBps !== undefined) for (const b of given.buckets) {
+  // otto/mamoru#617: under the `vault` strategy also one the signed policy already had at 0 (v7's USDC/cbBTC), which the
+  // band would leave for ever. The one held until the account opts in to its exit (USDC/USDT) stays held (`reduceOf`).
+  if (exposure !== null) for (const b of given.buckets) {
     // By the exposure alone: a bucket another rule of the Lab brings to 0 (a CPPI floor, a staged exit) keeps that rule's band.
-    if (b.id !== 'stables' && b.pools[0] && b.preference > 0 && Number.isInteger(given.volatileExposureBps) && given.volatileExposureBps >= 0 && Math.floor((b.preference * given.volatileExposureBps) / 10_000) === 0) emptied.add(b.id)
+    if (b.id === 'stables' || !b.pools[0]) continue
+    if (given.strategy === 'vault' || (b.preference > 0 && Math.floor((b.preference * exposure) / 10_000) === 0)) emptied.add(b.id)
   }
+
+  // otto/mamoru#618 (HB-05): a policy with `hold` leaves every pool it names, whatever is there.
+  for (const id of holdEmptied(given)) emptied.add(id)
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
   const harvests: Proposal[] = []
@@ -173,7 +187,9 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
         const r = rerangeOf(obs, policy, p, pool)
         if (r.code) codes.push(r.code)
         if (!within && !r.proposal && !rangeHold && r.code && RANGE_HOLD_CODES.has(r.code)) rangeHold = r.code
-        if (r.proposal) reranges.push(r.proposal)
+        // otto/mamoru#617: a re-range sells to buy again: none starts while the owner's strategy is not known.
+        // otto/mamoru#618 (HB-05): nor in a pool that is only being left.
+        if (r.proposal && policy.strategy !== 'unknown' && !policy.hold) reranges.push(r.proposal)
         const h = harvestOf(p, pool, policy, est)
         codes.push(h.code)
         if (h.proposal) harvests.push(manageAny ? { ...h.proposal, grant: convertKey(policy, pool.name) } : h.proposal)
@@ -285,6 +301,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   let proposal: Proposal | null = null
   let reason: ReasonCode
   let releasing = false
+  let hold: HoldStep | null = null
   if (obs.slot) {
     reason = 'DECIDE_SLOT_BUSY'
   } else if (obs.intents.paused) {
@@ -296,7 +313,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])
-    const merge = exit || reranges.length ? null : mergeOf(obs, policy, policyPools, still)
+    const merge = exit || reranges.length || policy.strategy === 'unknown' ? null : mergeOf(obs, policy, policyPools, still)
     if (merge) reranges.push(merge)
     // A frozen bucket's idle token waits where it is: the guard never turns a pause into a sell-back.
     const frozenPools = guards.filter((g) => frozen.has(g.bucket)).map((g) => g.pool)
@@ -323,11 +340,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
     const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
-    // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
+    // otto/mamoru#552: under an exposure setting (or the `vault` strategy, #617) the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
     let idle = idleAt(keep)
-    if (targets && given.volatileExposureBps !== undefined) {
+    if (given.hold || (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined))) {
       const waits = new Set<string>(keep)
       let sale: EnterSwapProposal | null = null
       for (let tries = 0; idle && tries <= obs.pools.length; tries++) {
@@ -347,7 +364,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
     // otto/mamoru#427: a chain being left does nothing but leave, after an open release (which sends savings home).
-    const leaving = release ? null : chainExitStep(obs, policy, policyPools)
+    // otto/mamoru#618 (HB-06): the held token leaves with everything else.
+    const leaving = release ? null : chainExitStep(seen, policy, policyPools)
     if (release) {
       releasing = true
       proposal = exit ?? release.proposal
@@ -358,7 +376,10 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
       proposal = exit ?? leaving.proposal
       reason = exit ? PROPOSAL_CODE[exit.kind] : leaving.code
     } else {
-      proposal = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? entries[0] ?? null
+      // otto/mamoru#618: the held token goes once the pools have given everything back, and before a vault deposit.
+      const first = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? null
+      if (given.hold && !first) hold = holdStepOf(seen, policy, new Set([...frozenPools, ...still]), paused)
+      proposal = first ?? hold?.proposal ?? entries[0] ?? null
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
     }
   }
@@ -430,6 +451,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
       // otto/mamoru#408: savings the cap holds back say so; the operator logs the cap, elsewhere and room beside it.
       return idle?.code ?? (capHold ? 'DECIDE_NO_CAPITAL' : 'DECIDE_IN_RANGE')
     }
+    if (hold?.wait) return hold.wait.code
     const blocking = buckets.find((b) => b.code !== 'PLAN_BUCKET_NO_EXECUTABLE_POOL')
     return blocking?.code ?? 'PLAN_BUCKET_NO_EXECUTABLE_POOL'
   }
@@ -438,12 +460,18 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   const code = kind === 'hold' ? 'DECIDE_HOLD' : PROPOSAL_CODE[kind]
   const policyRef = { policyId: given.policyId, version: given.version, hash: policyHash(given) }
   // FR-LC-001: without `policy.guards` the body, and so every hash, is the one of today.
-  const body = { policyRef, observationCodes, kind, code, reason, trail, proposal, shadow, buckets, positions, ...(policy.guards ? { guards } : {}), ...(targets ? { targets: targets.map((b) => ({ bucket: b.id, preference: b.preference })) } : {}), ...(labGuards.length ? { labGuards } : {}) } as const
+  const body = { policyRef, observationCodes, kind, code, reason, trail, proposal, shadow, buckets, positions, ...(policy.guards ? { guards } : {}), ...(weighted ? { targets: weighted.buckets.map((b) => ({ bucket: b.id, preference: b.preference })) } : {}), ...(labGuards.length ? { labGuards } : {}) } as const
   const observationRef = { block: obs.block.number, hash: obs.block.hash }
   // otto/mamoru#219: a rerange's `why` and old range are for the owner's history only; the premise stays today's.
   const premiseHash = hashOf(proposal?.kind === 'rerange' ? { ...body, proposal: premiseOf(proposal) } : body)
   // `waiting` moves with every price, so it is reported beside the decision and never part of its premise or id.
-  return { decisionId: hashOf({ observationRef, premiseHash }), premiseHash, observationRef, ...body, ...(waiting.length ? { waiting } : {}), ...(returnDue ? { returnDue } : {}), ...(shadowRisk.length ? { shadowRisk } : {}) } as Decision
+  return { decisionId: hashOf({ observationRef, premiseHash }), premiseHash, observationRef, ...body, ...(waiting.length ? { waiting } : {}), ...(returnDue ? { returnDue } : {}), ...(hold?.wait ? { holdWait: hold.wait } : {}), ...(shadowRisk.length ? { shadowRisk } : {}) } as Decision
+}
+
+/** The room new savings have under the cap once `reserved` is spoken for (otto/mamoru#618). Null: no cap. */
+function roomBeside(room: bigint | null, reserved: bigint): bigint | null {
+  if (room === null || reserved === 0n) return room
+  return room > reserved ? room - reserved : 0n
 }
 
 /** otto/mamoru#223: the re-range codes that say why an out-of-range position waits. */

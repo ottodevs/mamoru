@@ -1,5 +1,7 @@
 // Every time on screen is in the viewer's own time zone. Data stays ISO/UTC.
-const hm = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+// otto/mamoru#655: the hour is always 24 h ("14:05"), whatever the browser's language; a locale-less formatter wrote
+// "2:05 PM" for one account and "14:05" for another. Every clock on screen comes from here.
+const hm = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 const dm = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
 const dmy = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
 
@@ -23,7 +25,12 @@ export function localTime(iso: string, now: Date = new Date()): string {
 export function clockOrDate(iso: string, now: Date = new Date()): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
-  return sameDay(d, now) ? hm.format(d) : `${dm.format(d)}, ${hm.format(d)}`
+  return sameDay(d, now) ? hm.format(d) : dateAndClock(d)
+}
+
+/** "2 Nov, 00:12": the day and the 24-hour clock of an instant, in the viewer's time zone. */
+export function dateAndClock(d: Date): string {
+  return `${dm.format(d)}, ${hm.format(d)}`
 }
 
 /** "10:36": the clock time of an ISO instant in the viewer's time zone; empty for an unreadable one. */

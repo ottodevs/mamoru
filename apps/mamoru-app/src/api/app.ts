@@ -5,7 +5,11 @@ import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
+import { ApproversUnread } from './accounts/approver.ts'
+import { strategyMoveGuards } from './accounts/strategy-move.ts'
+import { strategyRoutes } from './accounts/strategy.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
+import { renewalEpoch } from './accounts/session-owners.ts'
 import { signIn } from './auth/routes.ts'
 import { supportSignIn } from './auth/support-link.ts'
 import { opsViewRoutes, readOnlyGuard } from './auth/ops-view.ts'
@@ -19,8 +23,10 @@ import { pools } from './pools/routes.ts'
 import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
 import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
-import { passkeyRoutes, passkeyBackupTicked } from './accounts/passkeys.ts'
+import { ownerRpcCounts } from './accounts/safe-owners.ts'
+import { passkeyRef, passkeyRoutes, passkeyBackupTicked } from './accounts/passkeys.ts'
 import { recoveryRoutes } from './recovery/routes.ts'
+import { recoveryStateRoutes } from './recovery/state.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
 import { apyRoutes } from './apy/routes.ts'
@@ -54,7 +60,7 @@ export type AppOptions = {
 export const LIVE_CAP_USDC = '100000000'
 
 /** otto/mamoru#521, #475, #516, #545, #493: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
-async function sessionFlags(db: Db, account: { account_key: string; address: string; env?: string | null }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery'>> {
+async function sessionFlags(db: Db, account: { account_key: string; address: string; env?: string | null }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery' | 'strategies'>> {
   const names = Object.keys(SESSION_FLAG_FIELDS) as OpsFlagName[]
   const f = await accountFlagsFor(db, names, { accountKey: account.account_key, address: account.address, env: account.env })
   return Object.fromEntries(names.filter((n) => f[n]).map((n) => [SESSION_FLAG_FIELDS[n], true]))
@@ -82,7 +88,7 @@ export function createApp(options: AppOptions = {}) {
     c.set('now', now)
     c.set('operatorFetch', operatorFetch)
     c.set('chainFetch', chainFetch)
-    c.set('auth', new DeviceSessionAuth(c.env.DB, settings.sessionSecret, now))
+    c.set('auth', new DeviceSessionAuth(c.env.DB, settings.sessionSecret, now, (userId, epoch) => renewalEpoch(c.env, chainFetch, settings.chainId, userId, epoch)))
     c.header('cache-control', 'no-store')
     // Single choke point: any route that resolves an account sets c.var.accountKey; this records it.
     try {
@@ -106,17 +112,19 @@ export function createApp(options: AppOptions = {}) {
       banner: { kind: 'simulation', text: PRODUCTION_BANNER },
       fundsGate: 'closed',
       dryRun: true,
+      chainReads: ownerRpcCounts(c.env),
     }
     // Live funds: the operator moves funds; the engine Worker stays read-only (CORE_DRY_RUN unchanged).
     const config: AppConfig = liveFunds(c.env) ? { ...base, banner: { kind: 'live', text: LIVE_BANNER }, fundsGate: 'live', dryRun: false, capUsdc: LIVE_CAP_USDC } : base
     // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
     if (env) {
-      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required'], env)
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required', 'guardian_recovery', 'second_passkey_live'], env)
       if (f.signin_env_hint) config.envHint = env
       if (f.visitor_example) config.visitorExample = true
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
       if (f.second_method_required) config.secondMethodRequired = true
+      if (f.guardian_recovery && f.second_passkey_live) config.recovery = true
     }
     const wc = walletConnectProjectId(c.env)
     if (wc) config.walletConnectProjectId = wc
@@ -128,7 +136,7 @@ export function createApp(options: AppOptions = {}) {
     if (!session) return apiError(c, 401, 'No session yet. It starts with onboarding.', 'AUTH_REQUIRED')
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
-    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, ...((await passkeyBackupTicked(c.env.DB, account.account_key, account.passkey_credential_id)) ? { passkeyBackup: true } : {}), address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
+    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, ...((await passkeyBackupTicked(c.env.DB, account.account_key, account.passkey_credential_id)) ? { passkeyBackup: true } : {}), passkeyRef: await passkeyRef(account.passkey_credential_id), address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
     // otto/mamoru#544: the component catalogue is beta only, whatever the flag scope says. Fail-closed: only the exact beta host.
     if (envOfHostname(new URL(c.req.url).hostname) !== 'beta') delete view.kitchenSink
     return c.json(view)
@@ -142,10 +150,12 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api/onboarding', onboarding)
   // otto/mamoru#238: the chain read the funding route answers with when the operator cannot (same fetch as other-chains).
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
-  app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
+  app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry, { strategyMove: strategyMoveGuards(operatorFetch) }))
   app.route('/api/accounts', backupOwnerRoutes(operatorFetch, chainFetch))
   app.route('/api/accounts', guardianRoutes(operatorFetch))
   app.route('/api/accounts', passkeyRoutes())
+  // otto/mamoru#617: the strategy an owner chooses, behind /ops strategies.
+  app.route('/api/accounts', strategyRoutes(operatorFetch))
   // otto/mamoru#497: a recovery with the recovery file; no session (the passkey is lost), behind /ops guardian_recovery.
   app.route('/api/recovery', recoveryRoutes(operatorFetch))
   app.route('/api/accounts', accounts)
@@ -157,6 +167,8 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api', feedbackRoutes(options.mattermostFetch ?? ((input, init) => fetch(input, init))))
   // Spec 006 (otto/mamoru#147): the operator's signed pull of the active engine settings.
   app.route('/', engineSettingsRoutes(now))
+  // otto/mamoru#613 (spec 018 RC-33): the operator's signed word that a recovery is home ready or bound.
+  app.route('/', recoveryStateRoutes())
 
   app.all('/api/*', (c) => apiError(c, 404, 'No such API route.'))
   // otto/mamoru#544: /kitchen is beta only (owner decision, 7 Dec 2026). wrangler.jsonc runs the Worker first for this path;
@@ -165,6 +177,8 @@ export function createApp(options: AppOptions = {}) {
   app.all('/kitchen', kitchenOnBeta)
   app.onError((err, c) => {
     console.error('api error', err instanceof Error ? err.message : String(err))
+    // otto/mamoru#613: asked before anything goes to an operator, so nothing was sent.
+    if (err instanceof ApproversUnread) return apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing was sent. Try again.', 'SIGNER_NOT_READ')
     return apiError(c, 500, 'Something failed on our side. Try again.')
   })
   return app

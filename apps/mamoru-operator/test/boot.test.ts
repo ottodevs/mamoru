@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test'
+import type { PublicClient } from 'viem'
 import { POLICIES } from '@mamoru/policy'
-import { assertV4Resolvable, gitShaOnce, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag } from '../src/boot.ts'
+import type { AccountContext } from '@mamoru/domain'
+import { monadRegistry } from '@mamoru/registry'
+import { assertBaseOnlyFeatures, assertV4Resolvable, gitShaOnce, recoveryLacks, recoveryReadersFor, recoveryTellerFor, recoveryUrls, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag, wireHomeAndEthereum } from '../src/boot.ts'
+import type { BridgeOut } from '../src/bridge-out.ts'
+import { makeScrubber, type Operator, type SiblingBackupPort } from '../src/operator.ts'
 
 function fakeLoop() {
   const calls: string[] = []
@@ -161,6 +166,83 @@ describe('v5 (MamoruActionPolicyV2): resolved only with the v4 opt-in and MAMORU
   })
 })
 
+
+describe('what BridgeOut and the operator ask each other about owners (otto/mamoru#613)', () => {
+  const parts = () => {
+    const port = {} as SiblingBackupPort
+    const operator: Pick<Operator, 'siblingBackup' | 'approverOf' | 'homeOwnersNow'> = { siblingBackup: null, approverOf: () => ({ creation: { x: 1n, y: 2n }, key: { x: 3n, y: 4n } }), homeOwnersNow: async () => ['0x5a7e000000000000000000000000000000000001'] }
+    const bo: Pick<BridgeOut, 'backupPort' | 'approverOf' | 'homeOwnersNow'> = { backupPort: () => port as ReturnType<BridgeOut['backupPort']>, approverOf: () => undefined, homeOwnersNow: async () => null }
+    return { port, operator, bo }
+  }
+  const ctx = {} as AccountContext
+
+  test('on Base: the port, the passkey a request names and the home as it is now', async () => {
+    const { port, operator, bo } = parts()
+    wireHomeAndEthereum(bo, operator, 8453)
+    expect([operator.siblingBackup, bo.approverOf(ctx), await bo.homeOwnersNow(ctx)]).toEqual([port, operator.approverOf(ctx), await operator.homeOwnersNow(ctx)])
+  })
+
+  test('elsewhere, nothing: the chain read there is not the home, which stays not read', async () => {
+    const { operator, bo } = parts()
+    wireHomeAndEthereum(bo, operator, 143)
+    expect([operator.siblingBackup, bo.approverOf(ctx), await bo.homeOwnersNow(ctx)]).toEqual([null, undefined, null])
+    // And BridgeOut itself is refused at boot off Base.
+    expect(() => assertBaseOnlyFeatures(monadRegistry, {}, { l1RpcUrl: 'https://eth.example.com' })).toThrow('Base only')
+  })
+})
+
+// otto/mamoru#613 (spec 018 RC-30): who says how a recovery stands on the network that the other operator sends on.
+test('the operator of Base asks Monad of its own provider and two independent ones; the one of Monad asks Base of the one it has', () => {
+  const client = {} as PublicClient
+  const operators = 'up.example=up,one.example=one,two.example=two'
+  const monad = { client, upstream: 'https://up.example/k', trusted: ['https://one.example', 'https://two.example', 'https://up.example/2'] }
+  const base = recoveryReadersFor({ chainId: 8453, monad, operators })
+  expect(Object.keys(base.readers)).toEqual(['143'])
+  expect(base.problem).toBeNull()
+  expect(base.readers[143]!.client).toBe(client)
+  expect((base.readers[143]!.witnesses as readonly { operator: string }[]).map((x) => x.operator)).toEqual(['one', 'two'])
+  // Too few of them is said, of the list of Monad and not of this chain's, and the reader says it again to whoever asks for a recovery.
+  const few = recoveryReadersFor({ chainId: 8453, monad: { ...monad, trusted: ['https://one.example'] }, operators })
+  expect([few.problem?.includes('1 of 2'), few.readers[143]!.witnesses.length]).toEqual([true, 1])
+  expect(few.problem).toMatch(/^on Monad, .*, see the trusted RPCs of Monad/)
+  for (const none of [undefined, { ...monad, client: null }, { ...monad, upstream: undefined }]) expect(recoveryReadersFor({ chainId: 8453, monad: none, operators })).toEqual({ readers: {}, problem: expect.stringMatching(/a Safe on Monad starts: .*MAMORU_MONAD_RPC_URL/) as never })
+  // On a fork the one node is all there is, there alone.
+  expect(recoveryReadersFor({ chainId: 8453, monad: { client, upstream: 'http://127.0.0.1:1', trusted: [] }, setting: 'none' }).readers[143]!.witnesses).toBe('none')
+  // Anywhere else that setting is refused: the operator starts all the same, and no recovery that needs Monad does.
+  const named = expect.stringMatching(/^MAMORU_RECOVERY_WITNESSES=none is for a fork/) as never
+  expect(recoveryReadersFor({ chainId: 8453, monad, setting: 'none' })).toEqual({ readers: { 143: { client, witnesses: [], problem: named } }, problem: expect.stringMatching(/^on Monad, recoveries cannot finish: MAMORU_RECOVERY_WITNESSES=none/) as never })
+  expect(recoveryReadersFor({ chainId: 143, monad, home: client, operators })).toEqual({ readers: { 8453: { client, witnesses: 'none' } }, problem: null })
+  expect(recoveryReadersFor({ chainId: 143, monad, operators })).toEqual({ readers: {}, problem: expect.stringContaining('MAMORU_HOME_RPC_URL') as never })
+})
+
+test('what a recovery of every Safe lacks is told at boot by the live operator, once it offers one', () => {
+  const live = { live: true, shadow: false, every: true }
+  expect([recoveryLacks('x', live), recoveryLacks(null, live), recoveryLacks('x', { ...live, every: false }), recoveryLacks('x', { ...live, live: false }), recoveryLacks('x', { ...live, shadow: true })]).toEqual(['x', null, null, null, null])
+})
+
+test('what a provider that confirms a recovery answers is told without its key, on every network', () => {
+  const key = (n: number) => `${n}`.repeat(4) + 'a1b2c3d4e5f6a7b8c9d0e1f2'
+  const env = { MAMORU_MONAD_RPC_URL: `https://five.example/${key(5)}`, MAMORU_L1_RPC_URL: `https://six.example/v3/${key(6)}`, MAMORU_MONAD_RPC_TRUSTED: `https://one.example/v2/${key(1)}, https://two.example/v2/${key(2)}`, MAMORU_L1_RPC_TRUSTED: `https://three.example/?k=${key(3)}`, MAMORU_HOME_RPC_URL: `https://four.example/${key(4)}` }
+  expect(recoveryUrls(env)).toHaveLength(6)
+  expect(recoveryUrls({})).toEqual([])
+  // One that is no URL stops nothing here: the proxy of its network is what refuses it.
+  expect(() => makeScrubber(recoveryUrls({ MAMORU_L1_RPC_TRUSTED: 'not a url,,x', MAMORU_HOME_RPC_URL: ' ' }))('x')).not.toThrow()
+  const scrub = makeScrubber(recoveryUrls(env))
+  for (const n of [1, 2, 3, 4, 5, 6]) expect(scrub(`refused for ${key(n)}`)).not.toContain(key(n))
+})
+
+describe('who tells the app that a recovery finished (otto/mamoru#613, spec 018 RC-33)', () => {
+  const live = { settingsUrl: 'https://app.example.com/api/internal/engine-settings', secret: 's', live: true, shadow: false, forked: false }
+  const tells = (o: Partial<typeof live>) => recoveryTellerFor({ ...live, ...o }).tellRecovery !== undefined
+
+  test('the live operator; not a shadow, not one that is not live, not one on a fork', () => {
+    expect([tells({}), tells({ shadow: true }), tells({ live: false }), tells({ forked: true }), tells({ settingsUrl: undefined })]).toEqual([true, false, false, false, false])
+  })
+
+  test('on a fork, a Worker that is local too is told: that is the lab', () => {
+    for (const settingsUrl of ['http://127.0.0.1:8787/', 'http://localhost:8787/']) expect([tells({ forked: true, settingsUrl }), tells({ forked: true, settingsUrl, live: false })]).toEqual([true, false])
+  })
+})
 
 describe('gitShaOnce (otto/mamoru#249): the standby VPS runs a code archive, not a git checkout', () => {
   const sha = 'dafdc83c27e7ff9aeb0fc4b668e547b1d8ecf07c'

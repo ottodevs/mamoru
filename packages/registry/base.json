@@ -294,6 +294,13 @@
       "codeHash": "0xd2c8d48075d832fb7d07f6db5545a1bee37fdf886325c441a8dd1cef4c9dae99"
     },
     {
+      "name": "MamoruGasPolicy",
+      "kind": "smart-sessions-policy",
+      "role": "MamoruGasPolicy (contracts/action-policy/src/MamoruGasPolicy.sol, spec 007): userOp policy de topes de gas de las sesiones v4 a v9 en Base, el MAMORU_GAS_POLICY_ADDRESS del operador; codeHash igual al de la compilación del repo, leído el 2026-12-27 (otto/mamoru#618)",
+      "address": "0x9EB9a72c5e7231374eD65f5a1fF3e38a39798866",
+      "codeHash": "0x7eed116e850b426081fbc043908325d7179a6e029ef678513c931580e9642385"
+    },
+    {
       "name": "MamoruPauseGate",
       "kind": "smart-sessions-policy",
       "role": "MamoruPauseGate (contracts/action-policy/src/MamoruPauseGate.sol, otto/mamoru#213, #251): action policy sin estado que rechaza toda acción de sesión mientras MamoruActionPolicyV3 (ACTION_POLICY inmutable 0xDD2E387B748420C6501EC96Ec48F87cDEdf16749) tiene la cuenta pausada; lo lleva el grant bridge-out de conservador-live-v6; desplegado el 2026-11-01 por el relayer 0x8F7D5E4F206a91c58132b8f88c629b45d8dcb5A0 con ModuleRegistry.deployModule (DeployPauseGate.s.sol, salt nonce 5, tx 0x12e7f983ac2eb4b33e5f3cb733ab57b96fed499f98852f2c92ece31beb97789a, bloque 53366810). Sustituye al gate ligado a V2 (0x4b48237E9eab8464b680800bB96a810e5D19099B, 2026-10-27), que ninguna cuenta usa",
@@ -399,5 +406,9 @@
       "codeHash": "0x1088f92d62597086ab68e5328f83cb0afcedc23ef4245fbabea9fc31fdbfb48d",
       "reason": "T7 (spec 010 before A1), creado por el MamoruActionPolicyV4 de T7 el 2026-11-02 y retirado sin uso (otto/mamoru#348). No volver a fijarlo: A1 se despliega como T8 en direcciones nuevas"
     }
+  ],
+  "recoveryModules": [
+    { "address": "0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2", "codeHash": "0xd1d497d06956a300c318dd3df28e7cbaf64dc509bf9e8674753c4f69fd50746a", "waitSeconds": 604800, "setUp": true },
+    { "address": "0x9BacD92F4687Db306D7ded5d4513a51EA05df25b", "codeHash": "0xf80b3e2f6c8149da85c8c40738b9d736f538bbf8f7d386c4318d13bd8f61b02e", "waitSeconds": 1209600 }
   ]
 }

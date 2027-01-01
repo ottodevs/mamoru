@@ -1,10 +1,11 @@
-import type { EthereumSiblingToSign, OpView, OwnerTxToSign } from '@mamoru/domain'
+import type { EthereumSiblingToSign, OpView, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { errorText } from './owner-flow.ts'
-import { signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
 
 /**
  * otto/mamoru#311 (#333): one approval screen for everything an account needs, one passkey prompt per chain. A passkey
@@ -28,10 +29,19 @@ export const oneApprovalCopy = {
   approveOn: (p: ApprovalPart) => (p === 'base' ? 'Approve on Base' : 'Approve on Ethereum'),
   approved: 'Approved',
   next: 'Next',
+  ethereumFile: 'Mamoru starts on Base. It does not start on Ethereum yet: a recovery file that you removed may still work on your Safe there.',
   ethereumLater: 'The Ethereum part could not be prepared just now. Mamoru starts on Base; the notice about Ethereum offers it again.',
+  ethereumStopped: 'The Ethereum part was not signed. Base is approved and Mamoru runs there.',
   expired: 'That approval expired. Tap again to refresh it.',
   done: 'Done. Mamoru starts on Base and brings what is on Ethereum to Base by itself.',
   doneBase: 'Done. Mamoru starts on Base.',
+}
+
+/** What the approval says when the Ethereum part could not be prepared. Null: it is not needed now. */
+export function ethereumNote(e: unknown): string | null {
+  const code = e instanceof ApiRequestError ? e.code : undefined
+  if (code && NOT_NEEDED.has(code)) return null
+  return code === 'SIBLING_FILE_THERE' ? oneApprovalCopy.ethereumFile : oneApprovalCopy.ethereumLater
 }
 
 export function nextPart(parts: PreparedPart[] | null): PreparedPart | null {
@@ -51,13 +61,19 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
   const [note, setNote] = useState<string | null>(null)
   const [result, setResult] = useState<OpView | null>(null)
   const [finished, setFinished] = useState(false)
+  // otto/mamoru#587: the passkey dialog goes with this approval: unmounted, or its parts moved on.
+  const { report, forget } = usePasskeyReporter()
+  const latest = useRef({ accountKey, parts })
+  latest.current = { accountKey, parts }
+  useEffect(() => forget, [accountKey, parts, forget])
 
   const prepareEthereum = useCallback(async (): Promise<EthereumSiblingToSign | null> => {
     if (!accountKey) return null
     try {
       return await api.ethereumSiblingPrepare(accountKey)
     } catch (e) {
-      if (!(e instanceof ApiRequestError && e.code && NOT_NEEDED.has(e.code))) setNote(oneApprovalCopy.ethereumLater)
+      const why = ethereumNote(e)
+      if (why) setNote(why)
       return null
     }
   }, [accountKey, api])
@@ -119,7 +135,21 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     }
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(cur.tx, storedCredential(accountKey))
+      // Only the prompt may open the passkey dialog; the submits below have their own error (never "nothing was signed").
+      let sig: OwnerSignature
+      try {
+        sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(accountKey)))
+      } catch (e) {
+        const problem = promptProblemOf(e)
+        if (!problem) throw e
+        // Base already went through when the Ethereum prompt is the one that stopped: say what is true.
+        const baseDone = cur.part === 'ethereum' && parts.some((p) => p.part === 'base' && p.signed)
+        report(
+          { problem, step: 'sign', retry: () => void approveRef.current?.(), ...(baseDone ? { lead: oneApprovalCopy.ethereumStopped } : {}) },
+          () => latest.current.accountKey === accountKey && latest.current.parts === parts,
+        )
+        return
+      }
       if (cur.part === 'base') setResult(await api.activate(accountKey, sig))
       else qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
       const next = parts.map((p) => (p === cur ? { ...p, signed: true } : p))
@@ -132,6 +162,9 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
       setBusy(null)
     }
   }, [accountKey, api, parts, prepareEthereum, qc, refresh])
+
+  const approveRef = useRef<typeof approve | null>(null)
+  approveRef.current = approve
 
   /** Leaves the Ethereum part for later (the notice offers it again): Base is signed, so Mamoru runs. */
   const skipRest = useCallback(() => {

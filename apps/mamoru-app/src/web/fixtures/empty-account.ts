@@ -5,7 +5,7 @@ import { PRODUCTION_BANNER, type DashboardPayload, type Figure, type Hex0x, type
 export const FIXTURE_BLOCK = 52_114_380
 export const FIXTURE_OBSERVED_AT = '2026-09-26T18:20:00.000Z'
 export const FIXTURE_ACCOUNT_KEY = 'acct_fixture_01'
-export const FIXTURE_ADDRESS: Hex0x = '0x7a3C5f0e8D21b94E6f0A1c2B3d4E5F60718293aB'
+export const FIXTURE_ADDRESS: Hex0x = '0x7a3C5F0e8d21b94e6F0a1C2B3d4e5f60718293Ab'
 
 const at = (source: Provenance['source'], extra: Partial<Provenance> = {}): Provenance => ({
   source,

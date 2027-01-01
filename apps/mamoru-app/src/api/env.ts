@@ -1,4 +1,5 @@
-import { BASE_CHAIN_ID, type ReasonCode } from '@mamoru/domain'
+import { BASE_CHAIN_ID, type Address, type ReasonCode } from '@mamoru/domain'
+import { teamSafesFromEnv, type TeamSafes } from '@mamoru/account/team-safe'
 
 // Subset of the D1 API the app uses. Cloudflare D1 and the test adapter both satisfy it.
 export type DbValue = string | number | null
@@ -10,8 +11,8 @@ export interface DbStatement {
 }
 export interface Db {
   prepare(sql: string): DbStatement
-  /** D1's batch: the statements run in one transaction, all or none. */
-  batch(statements: DbStatement[]): Promise<unknown>
+  /** D1's batch: the statements run in one transaction, all or none. One answer per statement, with the rows it returned. */
+  batch(statements: DbStatement[]): Promise<{ results: unknown[] }[]>
 }
 
 export type Env = {
@@ -25,6 +26,9 @@ export type Env = {
   LIVE_FUNDS?: string
   OPERATOR_URL?: string
   OPERATOR_SECRET?: string
+  // Var, optional (otto/mamoru#613): 'off' on beta, whose cron stores the recovery requests and sends no ops card of them:
+  // production, on the same D1, sends one for each. Unset: sent.
+  RECOVERY_ALERTS?: string
   // Secret, optional (otto/mamoru#67): the operator that runs Monad (143). The operator refuses an account of another
   // chain (CHAIN_MISMATCH), so a Monad sleeve is forwarded here, signed with the same OPERATOR_SECRET. Unset: every
   // operator route of a Monad sleeve answers OPERATOR_UNAVAILABLE and nothing is sent.
@@ -37,7 +41,7 @@ export type Env = {
   // separated by commas, tried in order (docs/process/rpc-providers.md). Unset: nothing is read.
   ETHEREUM_RPC_URLS?: string
   // Var (otto/mamoru#508): public Ethereum RPCs (comma separated) the Worker reads a Safe's owners from, besides
-  // ETHEREUM_RPC_URLS; at least two must agree (accounts/backup-owner.ts). Default ETH_RPC_DEFAULT there.
+  // ETHEREUM_RPC_URLS; at least two must agree (accounts/backup-owner.ts). Default ETH_RPC_DEFAULT (accounts/safe-owners.ts).
   ETH_RPC_URL?: string
   // Secrets, optional (otto/mamoru#238): read-only RPC pools of Base and Monad, same format as ETHEREUM_RPC_URLS (https
   // URLs separated by commas or spaces, at most three, tried in order). Used only for the balance read the funding route
@@ -69,6 +73,12 @@ export type Env = {
   MATTERMOST_OPS_CHANNEL_ID?: string
   TELEGRAM_BOT_TOKEN?: string
   TELEGRAM_ALERT_CHAT_ID?: string
+  // Vars, optional (otto/mamoru#615): the team's Safe (one address on every network) as a guardian of an account, the one for
+  // everybody, the one only for the accounts of beta that /ops names one by one (`team_safe_trial`), and the ones of before
+  // (@mamoru/account/team-safe). The same values the operators have. Unset: not offered, and nothing else changes.
+  MAMORU_TEAM_SAFE?: string
+  MAMORU_TEAM_SAFE_BETA?: string
+  MAMORU_TEAM_SAFE_FORMER?: string
   // Var or secret, optional (otto/mamoru#593): the WalletConnect (Reown) project id, public by design (it ships to every
   // browser in /api/config). Unset, or not 32 hex characters: the Security panel offers injected wallets only.
   WALLETCONNECT_PROJECT_ID?: string
@@ -78,6 +88,17 @@ export type Env = {
 export function walletConnectProjectId(env: Pick<Env, 'WALLETCONNECT_PROJECT_ID'>): string | undefined {
   const id = env.WALLETCONNECT_PROJECT_ID?.trim()
   return id && /^[0-9a-f]{32}$/i.test(id) ? id : undefined
+}
+
+/** otto/mamoru#615: the team's Safes of this environment. Null: none is set. 'unread': one of the values cannot be read, which is logged and never taken for none. */
+export type TeamsKnown = TeamSafes | null | 'unread'
+export function teamSafes(env: Pick<Env, 'MAMORU_TEAM_SAFE' | 'MAMORU_TEAM_SAFE_BETA' | 'MAMORU_TEAM_SAFE_FORMER'>): TeamsKnown {
+  try {
+    return teamSafesFromEnv(env)
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e))
+    return 'unread'
+  }
 }
 
 /** The part of the Workers Rate Limiting binding the app uses. */

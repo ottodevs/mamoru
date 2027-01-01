@@ -16,6 +16,7 @@ import { appendFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { metricsSignature } from '../../packages/operator-auth/src/index.ts'
 import { fetchRefs, isAncestor } from './lib/git.ts'
 import { OP_LOCK, refuseLeftoverWork, requireLease, sessionName, underFlock, WORK_LOCK } from './lib/lease.ts'
+import { operatorsHere, operatorsRefused } from './lib/team-safe.ts'
 import { autoRollbackAllowed, betterPayload, engineBaseline, envReads, fatalLines, healthy, loopsStarted, newEnv, observeTimeout, observeVerdict, refuseDeploy, signedOk, trackEngines, unitTarget, watchedEngines, type EngineTrack, type MetricsView, type ObserveVerdict } from './lib/operator.ts'
 
 const HOME = process.env.HOME!
@@ -248,6 +249,10 @@ const added = newEnv(await reads(running), await reads(full), (() => {
   }
 })())
 if (added.length) console.log(`environment read by ${full.slice(0, 7)} and not by ${running.slice(0, 7)}: ${added.map((v) => `${v.name} (${v.set ? 'set' : 'NOT set'})`).join(', ')}`)
+
+// otto/mamoru#615: an operator does not start with a team Safe it cannot read. Both operators' values, while the running one still runs.
+const team = operatorsRefused(operatorsHere())
+if (team) refuse(team)
 
 // --check: every check above, then the plan, and nothing moves.
 if (argv.includes('--check')) {

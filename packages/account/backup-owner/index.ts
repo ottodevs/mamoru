@@ -428,12 +428,14 @@ export type RemoveStep =
   | { kind: 'blocked'; target: SafeTarget; reason: 'NOT_READ' | 'NOT_DEPLOYED' | 'GUARD_SET' | 'THRESHOLD_NOT_ONE' | 'NO_PASSKEY_OWNER' | 'PASSKEY_SIGNER' | 'LAST_OWNER' }
 
 /**
- * otto/mamoru#594: the removal of `owner` on one Safe, from a fresh read. Never the passkey signer (the passkey that signs
- * cannot remove itself), never the last owner, only at threshold 1 and with the passkey still an owner after it. Whether
- * the account keeps two methods is the caller's question (it knows the guardian and the other Safes); this is the Safe.
+ * otto/mamoru#594: the removal of `owner` on one Safe, from a fresh read. Never the owner that signs it (a passkey cannot
+ * remove itself), never the last owner, only at threshold 1 and with the signer still an owner after it. Whether the
+ * account keeps two methods is the caller's question (it knows the guardian and the other Safes); this is the Safe.
+ * otto/mamoru#613: `approver` is the owner that signs when it is not the passkey the account was created with; that
+ * passkey's shared signer can then be removed like any other owner (a stolen first passkey, removed by the second).
  */
-export function planRemoveOwner(target: SafeTarget, read: SafeRead, owner: Address, registry: Registry = baseRegistry): RemoveStep {
-  const signer = address('SafeWebAuthnSharedSigner', registry)
+export function planRemoveOwner(target: SafeTarget, read: SafeRead, owner: Address, registry: Registry = baseRegistry, approver?: Address): RemoveStep {
+  const signer = approver ?? address('SafeWebAuthnSharedSigner', registry)
   if (isAddressEqual(owner, signer)) return { kind: 'blocked', target, reason: 'PASSKEY_SIGNER' }
   if (read.kind === 'unread') return { kind: 'blocked', target, reason: 'NOT_READ' }
   if (read.kind === 'none') return { kind: 'blocked', target, reason: 'NOT_DEPLOYED' }
@@ -471,12 +473,17 @@ export function safeTxHashOf(safe: Address, chainId: number, tx: SafeTx): Hex {
 /**
  * One step per target. A chain the reads could not answer is `blocked` (planned again later), never guessed. Refuses the
  * whole plan only for a backup that is one of the account's own Safes or the passkey signer itself.
+ * otto/mamoru#613: `approver` is an owner of one Safe (the same passkey may be another owner on the next one, its shared
+ * signer here and its proxy there), so with it the plan takes one target.
  */
-export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup | FollowerBackup, registry: Registry = baseRegistry): BackupPlan {
+export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup | FollowerBackup, registry: Registry = baseRegistry, approver?: Address): BackupPlan {
   if (!backup.verified) throw new BackupOwnerError('PLAN_REFUSED', 'the backup has no checked proof')
   if (targets.length !== reads.length) throw new Error('planBackupOwner: one read per target')
-  const signer = address('SafeWebAuthnSharedSigner', registry)
-  if (isAddressEqual(backup.address, signer) || isReserved(backup.address)) throw new BackupOwnerError('PLAN_REFUSED', 'the backup cannot be the passkey signer')
+  if (approver && targets.length > 1) throw new Error('planBackupOwner: one target when the owner that signs is given')
+  const shared = address('SafeWebAuthnSharedSigner', registry)
+  // otto/mamoru#613: the owner that signs the add (the passkey the account was created with, unless another one approves).
+  const signer = approver ?? shared
+  if (isAddressEqual(backup.address, shared) || isReserved(backup.address)) throw new BackupOwnerError('PLAN_REFUSED', 'the backup cannot be the passkey signer')
   const steps = targets.map((target, i): BackupStep => {
     const read = reads[i]!
     if (isAddressEqual(target.safe, backup.address)) return { kind: 'blocked', target, reason: 'BACKUP_IS_THIS_SAFE' }

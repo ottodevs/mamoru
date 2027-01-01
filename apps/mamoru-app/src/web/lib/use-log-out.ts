@@ -1,9 +1,10 @@
 import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { queryKeys } from '../api/queries.ts'
+import { cancelAccountReads, dropAccountReads, queryKeys } from '../api/queries.ts'
 import { showToast } from '../components/toast.tsx'
 import { clearLock } from './lock.ts'
+import { forgetRuns } from './signer-run.ts'
 
 export const logOutCopy = {
   logOut: 'Log out',
@@ -45,9 +46,16 @@ export function noSessionToEnd(e: unknown, session: unknown): boolean {
  * removed; a session read in flight is cancelled so it cannot put the old session back. The lock ends with the session.
  */
 export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unknown>, unlock: () => unknown = () => clearLock()): Promise<void> {
+  // A signer change under way stops here too, with what this browser kept of it.
+  forgetRuns()
   await qc.cancelQueries({ queryKey: queryKeys.session })
   qc.setQueryData(queryKeys.session, null)
+  // Every read in flight is cancelled and the account's reads dropped before the unlock and the navigation: a rejection or a slow step
+  // there leaves nothing of the account behind (and none ends later and writes back).
+  await cancelAccountReads(qc, [queryKeys.session[0]])
+  dropAccountReads(qc, [queryKeys.session[0]])
   await unlock()
   await toSignIn()
-  qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] })
+  // What the navigation itself started.
+  dropAccountReads(qc, [queryKeys.session[0]])
 }

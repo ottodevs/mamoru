@@ -23,7 +23,9 @@ export function aged<T>(value: T, now: Date): T {
     if (typeof v !== 'object' || v === null) return v
     const o = v as Record<string, unknown>
     if (isProvenance(o)) {
-      const old = now.getTime() - Date.parse(o.observedAt) > STALE_AFTER_MS
+      // A reading that is refreshed slower than the cron (pool history) names its own limit.
+      const limit = typeof o.staleAfterS === 'number' && o.staleAfterS > 0 ? o.staleAfterS * 1000 : STALE_AFTER_MS
+      const old = now.getTime() - Date.parse(o.observedAt) > limit
       return o.status === 'fresh' && AGEING.has(o.source) && old ? { ...o, status: 'stale' } : { ...o }
     }
     return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, walk(x)]))

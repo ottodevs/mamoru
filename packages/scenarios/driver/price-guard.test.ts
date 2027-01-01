@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, setSystemTime, test } from 'bun:test'
 import { decodeFunctionData, toEventSelector, type Hex, type PublicClient } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
@@ -6,10 +6,10 @@ import type { Decision, Proposal } from '@mamoru/decide'
 import { POLICIES, grantKey, instantiateGrant, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import { baseRegistry, address, swapRouter02Abi } from '@mamoru/registry'
 import { precheck, SessionLedger } from '@mamoru/account/precheck'
-import { executeCallData, permissionIdOf, toSmartSession, useModeSignature } from '@mamoru/account/sessions'
+import { executeCallData, permissionIdOf, sessionNonceKey, toSmartSession, useModeSignature } from '@mamoru/account/sessions'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { Engine, grantHasSwapDeadline, settleUnincluded, unincludableBackoff, type EngineSession } from './engine.ts'
-import type { OpRecord } from './journal.ts'
+import { PROPOSAL_STALE_MS, SIGN_WITHIN_MS, type OpRecord } from './journal.ts'
 
 const ACCOUNT = '0x00000000000000000000000000000000000000aa' as Address
 const policy = POLICIES['conservador-live-v2']!
@@ -537,5 +537,70 @@ describe('a rejected or unseen userOp is settled from the chain only (otto/mamor
     const op = rejectedOp(w.engine, 1_120n)
     await w.priv.resumePending()
     expect(w.engine.journal.op(op.opId)).toMatchObject({ state: 'failed', stateCode: 'RECON_NONCE_CONSUMED_BY_OTHER' })
+  })
+})
+
+// The operator takes a stored op still `proposed` after PROPOSAL_STALE_MS for one that was never signed, and lets the owner move the money.
+describe('an op is not signed long after the engine started on it (otto/mamoru#624)', () => {
+  afterEach(() => void setSystemTime())
+  type Run = { run(op: OpRecord, obs: unknown, d: Decision): Promise<void>; signUserOp(...a: unknown[]): Promise<unknown> }
+  const key = grantKey(policy.session.grants.find((g) => g.name === 'enter-swap' && g.pool === POOL)!)
+  let decisions = 0
+  /** One engine with a chain that answers all of `run`; `pause` is how long the process stops while it signs. */
+  const signing = (extra: Partial<ConstructorParameters<typeof Engine>[0]> = {}) => {
+    // A lab chain: nothing signs for Base in a test.
+    const s = session(key)
+    const w = engineAt({ nonce: (sessionNonceKey(0, address('SmartSession', baseRegistry)) << 64n) | 5n }, policy, { mode: 'lab', chainId: 31337, signingChainIds: [31337], sessions: [{ ...s, grant: { ...s.grant, chainId: 31337 } }], maxWaitBlocks: 0, ...extra })
+    const e = w.engine as unknown as Run & Record<string, unknown>
+    const sent: unknown[] = []
+    const rows: { opId: string; state: string; at: number }[] = []
+    const word = `0x${'0'.repeat(64)}`
+    Object.assign(e.client as object, { request: async ({ params }: { params: [{ blockStateCalls: [{ calls: unknown[] }] }] }) => [{ calls: params[0].blockStateCalls[0].calls.map(() => ({ status: '0x1', returnData: word, gasUsed: '0x1', logs: [] })) }] })
+    Object.assign(e, { deltaMismatch: () => null, bundler: { sendUserOperation: async (o: unknown) => (sent.push(o), w.engine.journal.signedHashes.at(-1)) } })
+    w.engine.journal.onMove = (o) => void rows.push({ opId: o.opId, state: o.state, at: Date.now() })
+    const run = async (pause: number) => {
+      const d = { decisionId: `0x${(++decisions).toString(16).padStart(64, '0')}`, premiseHash: `0x${'bb'.repeat(32)}`, reason: 'DECIDE_ENTER_SWAP', proposal: { ...enterSwap, grant: key }, observationRef: { block: 190n, hash: `0x${'11'.repeat(32)}` }, policyRef: { version: 'v' } } as unknown as Decision
+      const op = w.engine.journal.propose(w.engine.journal.recordDecision(d), key)
+      const sign = Engine.prototype['signUserOp' as never] as unknown as Run['signUserOp']
+      e.signUserOp = async (...a) => {
+        const signed = await sign.apply(e, a)
+        if (pause) setSystemTime(new Date(Date.now() + pause))
+        return signed
+      }
+      await e.run(op, { block: { number: 190n, hash: `0x${'11'.repeat(32)}`, timestamp: 1_050n }, positions: [] }, d)
+      return op
+    }
+    return { ...w, sent, rows, run }
+  }
+
+  test('a process that stops while it signs: discarded, stored as never signed, and no byte leaves', async () => {
+    const w = signing()
+    const op = await w.run(SIGN_WITHIN_MS)
+    expect([op.state, op.stateCode, op.userOpHash]).toEqual(['discarded', 'OP_DECISION_STALE', undefined])
+    expect(w.sent).toEqual([])
+    expect(w.rows.map((r) => r.state)).toEqual(['prepared', 'simulated', 'discarded'])
+    expect(w.engine.journal.live).toBeNull()
+  })
+  test('just under it: signed, while its stored row still counts', async () => {
+    const w = signing()
+    const op = await w.run(SIGN_WITHIN_MS - 2_000)
+    expect(op.userOpHash).toBeDefined()
+    expect(w.sent).toHaveLength(1)
+    const at = (state: string) => w.rows.find((r) => r.state === state)!.at
+    expect(at('signed') - at('prepared')).toBeLessThan(PROPOSAL_STALE_MS)
+  })
+  test('a retry is a new op with its own row, and a restart takes no unsigned one along', async () => {
+    const w = signing()
+    const first = await w.run(SIGN_WITHIN_MS)
+    const second = await w.run(0)
+    expect(second.opId).not.toBe(first.opId)
+    expect(first.state).toBe('discarded')
+    expect(w.sent).toHaveLength(1)
+    const stopped = signing()
+    const d = { decisionId: `0x${'ab'.repeat(32)}`, premiseHash: `0x${'bb'.repeat(32)}`, reason: 'DECIDE_ENTER_SWAP', proposal: enterSwap, observationRef: { block: 190n, hash: `0x${'11'.repeat(32)}` }, policyRef: { version: 'v' } } as unknown as Decision
+    const op = stopped.engine.journal.propose(stopped.engine.journal.recordDecision(d), key)
+    stopped.engine.journal.move(op.opId, 'prepared', 'EHG_OK', { prepareBlock: 95n, nonce: 5n })
+    expect(stopped.engine.carried()).toEqual([])
+    expect(signing({ carried: stopped.engine.carried() }).engine.journal.ops).toEqual([])
   })
 })

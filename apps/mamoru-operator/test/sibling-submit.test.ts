@@ -13,6 +13,7 @@ import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { P256_N } from '@mamoru/account/live'
+import { RECOVERY_MODULE, type GuardianFollow } from '@mamoru/account/guardian'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BridgeOut, type StoredSibling } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
@@ -71,8 +72,9 @@ function world(prior?: Partial<StoredSibling>) {
   const relayer = {
     address: '0x0000000000000000000000000000000000000001' as const,
     send: async (tx: { to: Hex; data?: Hex }, onSent?: (h: Hex) => void, _s?: unknown, onSigned?: (h: Hex, n: number) => void) => {
+      // Signed first, and what throws there stops it.
+      onSigned?.(TX, sent.length + 1)
       sent.push(tx.to)
-      onSigned?.(TX, sent.length)
       onSent?.(TX)
       const exec = tx.to.toLowerCase() === ctx.address.toLowerCase()
       if (exec) enabled = true
@@ -81,10 +83,13 @@ function world(prior?: Partial<StoredSibling>) {
   }
   let sentHash: Hex = '0x'
   const bo = new BridgeOut({ ...l1, getBalanceOf: undefined } as never, relayer, dir, fetch, Date.now, undefined, () => true)
+  bo.homeOwnersNow = async (c) => c.owners as Address[]
   ;(bo as unknown as { l1: { getBalance: () => Promise<bigint> } }).l1.getBalance = async () => 55_000_000_000_000_000n
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true
-  return { bo, sent, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling, setHash: (h: Hex) => { sentHash = h } }
+  const unset = bo.siblingGuardians
+  bo.siblingGuardians = async () => null
+  return { bo, sent, unset, /** The approval was asked for: from here on, what the test changes. */ asked: false, journal: () => JSON.parse(readFileSync(join(dir, 'bridge-out.json'), 'utf8')).siblings.k as StoredSibling, setHash: (h: Hex) => { sentHash = h } }
 }
 
 describe('#243 / #348: the ethereum sibling with and without V4 pinned on Ethereum', () => {
@@ -177,6 +182,202 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     home = null
     expect(((await w.bo.prepareSibling(ctx).then(() => null, (e) => e)) as HttpError).code).toBe('SIBLING_UNAVAILABLE')
     expect(w.sent).toEqual([])
+  }))
+
+  // Spec 018 RC-13.
+  test('otto/mamoru#613: the guardians of the home go in the same transaction, and are asked for again before each send', pinned(async () => {
+    const [FILE, OLD] = [getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address, getAddress(`0x5a7e${'01'.repeat(18)}`) as Address]
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: false, drop: [{ prev: '0x0000000000000000000000000000000000000001', guardian: OLD, threshold: 1 }], add: [FILE] }
+    const failed = async (p: Promise<unknown>) => ((await p.then(() => null, (e) => e)) as HttpError | null)?.code
+    const w = world({})
+    w.bo.siblingGuardians = async () => follow
+    const p = await w.bo.prepareSibling(ctx)
+    expect(p.built.input.guardians).toEqual(follow)
+    expect(p.summary.slice(0, 2)).toEqual([expect.stringContaining(`Sets ${FILE} to recover`), expect.stringContaining(`Takes ${OLD} away`)])
+    expect(buildMigrateV4(p.built.input, ethereumRegistry).safeTxHash).toBe(p.safeTxHash)
+    // Not read now is not a reason to prepare one without them.
+    w.bo.siblingGuardians = async () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'later'))
+    expect(await failed(w.bo.prepareSibling(ctx))).toBe('SIBLING_UNAVAILABLE')
+    // None is needed: the same transaction as always, and nothing said of it.
+    w.bo.siblingGuardians = async () => null
+    const plain = await w.bo.prepareSibling(ctx)
+    expect([plain.built.input.guardians, plain.summary.some((l) => /recover/.test(l))]).toEqual([undefined, false])
+    // An operator that was not told where to read them does not take it for none.
+    w.bo.siblingGuardians = w.unset
+    expect(await failed(w.bo.prepareSibling(ctx))).toBe('SIBLING_UNAVAILABLE')
+    // What they are is asked before the first transaction, and again once the Safe is there: only the same ones let it go on.
+    const unread = () => Promise.reject(new HttpError(503, 'SIBLING_UNAVAILABLE', 'later'))
+    const waits = () => Promise.reject(new HttpError(404, 'SIBLING_NOT_OFFERED', 'a recovery waits'))
+    const cases: [string, GuardianFollow | null, () => Promise<GuardianFollow | null>, string][] = [
+      ['one was added', null, async () => follow, 'BRIDGE_STALE'],
+      ['it was taken off', follow, async () => null, 'BRIDGE_STALE'],
+      ['it is another one', follow, async () => ({ ...follow, add: [OLD], drop: [] }), 'BRIDGE_STALE'],
+      ['not read, with some', follow, unread, 'SIBLING_UNAVAILABLE'],
+      ['not read, with none', null, unread, 'SIBLING_UNAVAILABLE'],
+      ['the old one asked for something', follow, waits, 'SIBLING_NOT_OFFERED'],
+      ['none on both sides', null, async () => null, 'OK'],
+      ['the same ones', follow, async () => ({ ...follow }), 'OK'],
+    ]
+    for (const [name, first, then, want] of cases) {
+      for (const sent of [0, 1]) {
+        const x = world({})
+        x.bo.siblingGuardians = async () => (x.asked && x.sent.length >= sent ? then() : first)
+        const q = await x.bo.prepareSibling(ctx)
+        x.setHash(q.safeTxHash)
+        x.asked = true
+        const got = (await failed(x.bo.submitSibling(ctx, sign(q)))) ?? 'OK'
+        // Once it is deployed the approval is dropped: the row says so, and the second transaction never leaves.
+        expect([name, sent, got, x.sent.length]).toEqual([name, sent, want === 'OK' ? 'OK' : sent ? 'SIBLING_FAILED' : want, want === 'OK' ? 2 : sent])
+        // What the row keeps of them is what the same signature is sent again for.
+        if (want === 'OK') expect([name, x.journal().guardians]).toEqual([name, first ?? undefined])
+        if (sent && want !== 'OK') expect([name, x.journal().state, x.journal().l1Tx]).toEqual([name, 'failed', undefined])
+      }
+    }
+  }))
+
+  // Spec 018 RC-14.
+  test('otto/mamoru#613: made only while the home has what its set-up creates: asked at the prepare, and again under the lock as the last thing before', pinned(async () => {
+    const failed = async (p: Promise<unknown>) => ((await p.then(() => null, (e) => e)) as HttpError | null)?.code ?? 'OK'
+    const refuses = (status: number, code: string) => async () => Promise.reject(new HttpError(status, code, 'no'))
+    for (const [say, want] of [[refuses(404, 'SIBLING_NOT_OFFERED'), 'SIBLING_NOT_OFFERED'], [refuses(503, 'SIBLING_UNAVAILABLE'), 'SIBLING_UNAVAILABLE'], [null, 'SIBLING_UNAVAILABLE']] as const) {
+      const w = world({})
+      const before = w.journal()
+      const p = await w.bo.prepareSibling(ctx)
+      const held: string[] = []
+      w.bo.ownerSetLock = (k) => (held.push(`${k} taken`), () => void held.push(`${k} let go`))
+      w.bo.siblingGuardians = async (c, at) => (held.push(`${c.accountKey} asked`), (say ?? w.unset)(c, at))
+      expect(await failed(w.bo.prepareSibling(ctx))).toBe(want)
+      expect([await failed(w.bo.submitSibling(ctx, sign(p))), w.sent, w.journal()]).toEqual([want, [], before])
+      expect(held).toEqual(['k asked', 'k taken', 'k asked', 'k let go'])
+    }
+  }))
+
+  test('otto/mamoru#613: of one that is there it is asked whether Mamoru may start on it, at the prepare and right before its enable', pinned(async () => {
+    const there = () => {
+      const w = world({})
+      const l1 = (w.bo as unknown as { l1: { getCode: () => Promise<Hex>; readContract: (a: { functionName: string }) => Promise<unknown> } }).l1
+      const read = l1.readContract
+      l1.getCode = async () => '0x60'
+      l1.readContract = async (a) => (a.functionName === 'getOwners' ? [...owners] : a.functionName === 'getThreshold' ? 1n : a.functionName === 'nonce' ? 4n : read(a))
+      const asked: [string, boolean, bigint][] = []
+      const says = (ok: boolean) =>
+        void (w.bo.siblingGuardians = async (c, { made, nonce }) => {
+          asked.push([c.accountKey, made, nonce])
+          if (!ok) throw new HttpError(409, 'SIBLING_FILE_THERE', 'no')
+          return null
+        })
+      says(true)
+      return { ...w, asked, says }
+    }
+    const w = there()
+    const p = await w.bo.prepareSibling(ctx)
+    w.setHash(p.safeTxHash)
+    expect([(await w.bo.submitSibling(ctx, sign(p))).state, w.sent, w.asked]).toEqual(['done', [ctx.address], [['k', true, 4n], ['k', true, 4n]]])
+    const no = there()
+    const q = await no.bo.prepareSibling(ctx)
+    const before = no.journal()
+    no.says(false)
+    for (const p of [no.bo.prepareSibling(ctx), no.bo.submitSibling(ctx, sign(q))]) expect(await p.then(() => 'OK', (e) => (e as HttpError).code)).toBe('SIBLING_FILE_THERE')
+    expect([no.sent, no.journal()]).toEqual([[], before])
+  }))
+
+  test("otto/mamoru#613: it is asked before the relayer pays for the passkey's signer there, once more after it, and of that Safe once it is there", pinned(async () => {
+    for (const [answers, want, order] of [
+      [[true, true, true], 'OK', ['asked', 'signer', 'asked', 'made', 'asked there', 'enabled']],
+      [[false], 'SIBLING_NOT_OFFERED', ['asked']],
+      [[true, false], 'SIBLING_NOT_OFFERED', ['asked', 'signer', 'asked']],
+      [[true, true, false], 'SIBLING_FAILED', ['asked', 'signer', 'asked', 'made', 'asked there']],
+    ] as const) {
+      const w = world({})
+      const p = await w.bo.prepareSibling(ctx)
+      w.setHash(p.safeTxHash)
+      const seen: string[] = []
+      const left: boolean[] = [...answers]
+      const inside = w.bo as unknown as { approval: (...a: unknown[]) => Promise<{ signature: Hex; create: unknown }>; createFor: () => Promise<void>; relayer: { send: (tx: { to: Hex }, ...a: unknown[]) => Promise<unknown> } }
+      const [approval, send] = [inside.approval.bind(w.bo), inside.relayer.send]
+      inside.approval = async (...a) => ({ ...(await approval(...a)), create: {} })
+      inside.createFor = async () => void seen.push('signer')
+      inside.relayer.send = async (tx, ...a) => (seen.push(tx.to.toLowerCase() === ctx.address.toLowerCase() ? 'enabled' : 'made'), send(tx, ...a))
+      w.bo.siblingGuardians = async (_, { made }) => {
+        seen.push(made ? 'asked there' : 'asked')
+        if (!left.shift()) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'no')
+        return null
+      }
+      const got = await w.bo.submitSibling(ctx, sign(p)).then(() => 'OK', (e) => (e as HttpError).code)
+      expect([got, seen]).toEqual([want, [...order]])
+      // Made and not enabled: it can be asked for again, and then it is one that is there.
+      expect([want, w.journal().state]).toEqual([want, want === 'OK' ? 'done' : 'failed'])
+    }
+  }))
+
+  // Spec 018 RC-14.
+  test('otto/mamoru#613: the guardians it adds are kept with its nonce before its enable is sent, or it is not sent', pinned(async () => {
+    const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] }
+    for (const [name, change, full, want] of [
+      ['kept', follow, false, [2, 'done', [['k', follow, 0n, 1]]]],
+      ['not kept', follow, true, [1, 'failed', [['k', follow, 0n, 1]]]],
+      ['none', null, false, [2, 'done', []]],
+    ] as const) {
+      const w = world({})
+      const kept: unknown[] = []
+      w.bo.siblingGuardians = async () => change
+      w.bo.siblingGuardiansSent = (...a) => {
+        kept.push([...a, w.sent.length])
+        if (full) throw new Error('ENOSPC')
+      }
+      const p = await w.bo.prepareSibling(ctx)
+      w.setHash(p.safeTxHash)
+      await w.bo.submitSibling(ctx, sign(p)).catch(() => {})
+      expect([name, w.sent.length, w.journal().state, kept]).toEqual([name, want[0], want[1], [...want[2]] as unknown[]])
+    }
+  }))
+
+  test('otto/mamoru#613: an enable that is refused before it is signed leaves nothing of its guardians; one whose row cannot be written then is sent later, and is kept', pinned(async () => {
+    const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [FILE] }
+    for (const refused of ['gas is too high', 'no room for the row', 'sent'] as const) {
+      const w = world({})
+      const kept: string[] = []
+      const inside = w.bo as unknown as { l1: { getGasPrice: () => Promise<bigint> }; writeSibling: (k: string, c: StoredSibling) => void }
+      const write = inside.writeSibling.bind(w.bo)
+      w.bo.siblingGuardians = async () => follow
+      w.bo.siblingGuardiansSent = () => {
+        kept.push('kept')
+        if (refused !== 'no room for the row') return
+        inside.writeSibling = (...a) => {
+          inside.writeSibling = write
+          write(...a)
+          throw new Error('ENOSPC')
+        }
+      }
+      const p = await w.bo.prepareSibling(ctx)
+      w.setHash(p.safeTxHash)
+      const { getGasPrice } = inside.l1
+      if (refused === 'gas is too high') inside.l1.getGasPrice = async () => (w.sent.length ? 10n ** 12n : getGasPrice())
+      await w.bo.submitSibling(ctx, sign(p)).catch(() => {})
+      // The Safe was made, and its enable went only where nothing refused it.
+      expect([refused, w.sent.length, w.journal().state, kept] as unknown[]).toEqual([refused, ...{ 'gas is too high': [1, 'failed', []], 'no room for the row': [1, 'unconfirmed', ['kept']], sent: [2, 'done', ['kept']] }[refused]] as unknown[])
+    }
+  }))
+
+  test('otto/mamoru#613: an earlier enable that is seen to have run is done only once its files are kept', pinned(async () => {
+    const follow: GuardianFollow = { module: RECOVERY_MODULE, enable: true, drop: [], add: [getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address] }
+    const id = `0x${'aa'.repeat(32)}` as Hex
+    for (const full of [true, false]) {
+      const w = world({ state: 'failed', permissionId: id, guardians: follow })
+      const l1 = (w.bo as unknown as { l1: { getCode: () => Promise<Hex>; readContract: (a: { functionName: string }) => Promise<unknown> } }).l1
+      const real = l1.readContract
+      l1.getCode = async () => '0x6080'
+      l1.readContract = async (a) => (a.functionName === 'getPermissionIDs' ? [id] : real(a))
+      const kept: unknown[] = []
+      w.bo.siblingGuardiansSet = (...a) => {
+        kept.push([...a, w.journal().state])
+        if (full) throw new Error('ENOSPC')
+      }
+      const said = await w.bo.prepareSibling(ctx).then(() => 'OK', (e) => (e instanceof HttpError ? e.code : (e as Error).message))
+      expect([full, said, w.journal().state, kept]).toEqual([full, full ? 'ENOSPC' : 'SIBLING_IN_PROGRESS', full ? 'failed' : 'done', [['k', follow, 'failed']]])
+    }
   }))
 
   test('a live row blocks the send path itself, not only the prepare', pinned(async () => {

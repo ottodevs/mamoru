@@ -12,8 +12,16 @@ export interface ProductAuthPort {
   current(c: Context): Promise<ProductSession | null>
   /** The current session, or a new one bound to the response. */
   ensure(c: Context): Promise<ProductSession>
-  /** Binds this device to an existing user: a fresh session cookie on the response. The caller has proven who it is. */
-  bind(c: Context, userId: string): Promise<ProductSession>
+  /**
+   * Binds this device to an existing user: a fresh session cookie on the response. The caller has proven who it is.
+   * `epoch`: the user's session epoch as read before that proof (otto/mamoru#613); one raised since ends this session too.
+   */
+  bind(c: Context, userId: string, epoch: number): Promise<ProductSession>
+  /**
+   * otto/mamoru#613 (spec 018 RC-09): this device stays signed in after the removal it just approved ended the user's
+   * sessions: its cookie is reissued at `epoch` with the response.
+   */
+  keep(userId: string, epoch: number): void
   /** After the route answered: puts any pending session renewal on the final response. */
   commit(c: Context): Promise<void>
 }

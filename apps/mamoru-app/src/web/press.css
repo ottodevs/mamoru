@@ -1,0 +1,251 @@
+/*
+ * otto/mamoru#634: how everything that can be pressed answers. It goes down in 90 ms and comes back
+ * with a little of its own weight. Transitions, not keyframes, wherever somebody can change their mind half way.
+ */
+:root {
+  --t-press: 90ms;
+  --t-hover: 180ms;
+  --t-back: 420ms;
+  --e-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --e-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  /* A spring, damping .62 and response .26 s: 8 % over, once. */
+  --e-back: linear(0, 0.064, 0.216, 0.403, 0.589, 0.753, 0.883, 0.978, 1.038, 1.071, 1.083, 1.08, 1.069, 1.054, 1.038, 1.024, 1.012, 1.004, 0.998, 0.995, 0.993, 0.993, 0.994, 0.995, 0.996, 0.998, 1);
+}
+
+/*
+ * The buttons that are not the key. Pressed, each moves and changes colour, so a tap is seen on the finger's side before what it
+ * starts has painted. `translate`, not `transform`: a button that has one of its own keeps it.
+ */
+html {
+  /* Inherited, so a button that starts with `all: unset` has it too. */
+  -webkit-tap-highlight-color: transparent;
+}
+/* Two quick taps are two taps, not a zoom. `:root` as well: many start with `all: unset`. The seal is dragged, and says so itself. */
+html:root :is(button, summary):where(:not(.ink-seal)) {
+  touch-action: manipulation;
+}
+html :is(.act, .cta, .chipbtn, .ob-btn, .xfer-close, .log-out, .tr-btn, .tr-rep, .tr-pill, .tr-x, .tr-eye, .tr-tabs button, .hist-chips button, .wc-sw > button, .hist-dl, .approve-later) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later) {
+  transition: translate var(--t-back) var(--e-back), background-color var(--t-hover) ease, color var(--t-hover) ease, border-color var(--t-hover) ease;
+}
+html :is(.xfer-close, .tr-x, .log-out, .tr-rep, .tr-pill) {
+  transition: translate var(--t-back) var(--e-back), background-color var(--t-hover) ease, color var(--t-hover) ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  :is(.act:not(.quiet), .cta):not(:disabled):hover {
+    background: var(--color-emerald);
+    border-color: var(--color-emerald);
+  }
+  :is(.act.quiet, .chipbtn):not(:disabled, .sec-review):hover {
+    background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+  }
+}
+html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill):not(:disabled):active {
+  translate: 0 2px;
+  transition-duration: var(--t-press);
+  transition-timing-function: var(--e-out);
+}
+/*
+ * What moves goes on taking the finger where it was: a mouse that did not move has to be let go over the same button, or the
+ * browser makes no click of it.
+ */
+html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .tr-btn) {
+  position: relative;
+}
+:is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill, .tr-btn):active::after {
+  content: '';
+  position: absolute;
+  inset: -5px -2px 0;
+}
+:is(.act:not(.quiet), .cta, .ob-btn.solid):not(:disabled):active {
+  background: var(--color-emerald);
+  border-color: var(--color-emerald);
+}
+:is(.act.quiet, .chipbtn, .ob-btn.ghost):not(:disabled):active {
+  color: var(--color-ink);
+  background: color-mix(in srgb, var(--color-ink) 15%, transparent);
+}
+html :is(.xfer-close, .tr-x):active {
+  color: var(--color-ink);
+  background-color: color-mix(in srgb, var(--color-wash) 80%, transparent);
+  transition-duration: var(--t-press);
+  transition-timing-function: var(--e-out);
+}
+/*
+ * A word in a line, a filter, an icon: it takes a body for as long as it is pressed, and stays where it is. The body is a shadow,
+ * so nothing around it moves. `html`: most of them start with `all: unset`.
+ */
+html :is(.tr-eye, .tr-tabs button, .tr-bmenu button, .hist-chips button, .wc-sw > button, .hist-dl, .hist-more, .infotip-btn, .sec-help, .sg-link, .ex-exit, .ink-x):not(.on, :disabled, [aria-disabled='true']):active {
+  color: var(--color-ink);
+  background-color: color-mix(in srgb, var(--color-ink) 11%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-ink) 11%, transparent);
+}
+/* These have a body already. */
+html :is(.tr-eye, .hist-chips button, .tr-bmenu button, .ink-x):not(.on):active {
+  box-shadow: none;
+}
+/* Any other button, and any link, whatever its colours and its place are: it fades a little. What has a pressed state of its own keeps that. */
+html :is(button, summary, a):where(:not(.main-tabs a, .tab-bar a, .k, .act, .cta, .chipbtn, .ob-btn, .tr-btn, .tr-pill, .tr-rep, .tr-x, .xfer-close, .approve-later, .log-out, .tr-eye, .tr-tabs :not(.on), .tr-bmenu :not(.on), .hist-chips :not(.on), .wc-sw > :not(.on), .hist-dl, .hist-more, .row-open, .infotip-btn, .sec-help, .sg-link, .sg-round, .ex-exit, .ink-x, .ink-act, .ink-alt, .ink-lk, .ink-tick, .ink-steps *, .panel-head, .live, .wc-open, :disabled, [aria-disabled='true'])):active {
+  opacity: 0.7;
+}
+/* The figure under it is as tall as its line and lay over the lower edge. */
+html .tr-eye {
+  position: relative;
+  z-index: 1;
+}
+/* A row that opens a sheet: the whole row, not the button that lies over it. */
+.wc-row-open:has(> .wc-open:active),
+.wc-row-open:active {
+  background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+}
+.hist-row {
+  position: relative;
+  isolation: isolate;
+}
+.row-hit {
+  position: absolute;
+  inset: 0;
+}
+/* What else can be pressed in the row lies over that. */
+.hist-whatc > :not(.row-open) {
+  position: relative;
+  z-index: 1;
+}
+.hist-row:has(.row-open:active) {
+  --row-down: color-mix(in srgb, var(--color-ink) 8%, var(--color-paper));
+  background: var(--row-down);
+  box-shadow: -8px 0 var(--row-down), 8px 0 var(--row-down);
+}
+/* The tabs: the icon goes down on a phone, the word on a wide screen. */
+:is(.tab-bar, .main-tabs) a {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tab-bar a svg {
+  transition: translate var(--t-back) var(--e-back);
+}
+.tab-bar a:active {
+  color: var(--color-ink);
+}
+.tab-bar a:active svg {
+  translate: 0 2px;
+  transition: translate var(--t-press) var(--e-out);
+}
+.main-tabs a:active {
+  color: var(--color-ink);
+  background-color: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-ink) 8%, transparent);
+}
+/* Small to the eye, 44 px to the finger wherever its neighbours leave room. */
+@media (pointer: coarse) {
+  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button, .hist-more, .top-nav .brand, .pf-pulse-go, .foot-link, .xfer-close, .chipbtn, .sx-seg button, .sx-tg button) {
+    position: relative;
+  }
+  html :is(.tr-eye, .hist-dl, .hist-chips button, .tr-tabs button, .wc-sw > button, .hist-more, .top-nav .brand, .pf-pulse-go, .foot-link, .xfer-close, .chipbtn, .sx-seg button, .sx-tg button)::before {
+    content: '';
+    position: absolute;
+    inset: var(--hit);
+  }
+  .tr-eye {
+    --hit: -9px 0;
+  }
+  .pf-pulse-go,
+  .hist-more {
+    --hit: -12px -6px;
+  }
+  /* The filters wrap on a phone: room between their lines, and around the download under them, for a finger each. */
+  .hist-tools {
+    row-gap: 16px;
+    margin-bottom: 8px;
+  }
+  .hist-chips {
+    row-gap: 14px;
+  }
+  .hist-dl {
+    --hit: -9px -6px -8px;
+  }
+  .hist-chips button {
+    --hit: -7px -3px;
+  }
+  .foot-link {
+    --hit: -10px -11px;
+  }
+  .top-nav .brand {
+    --hit: -2px;
+  }
+  .xfer-close {
+    --hit: -4px;
+  }
+  .chipbtn {
+    --hit: -10px -4px;
+  }
+  .chipbtn.sec-review {
+    --hit: 0;
+  }
+  .sx-seg button {
+    --hit: 0 -12px;
+  }
+  .sx-tg button {
+    --hit: -4px 0;
+  }
+  /* Half of the gap on each side, so none lies over its neighbour (20 px here, 10 between the filters, 6 between the rates). */
+  .tr-tabs button {
+    --hit: -11px -10px;
+  }
+  .wc-sw > button {
+    --hit: -14px -3px -14px -10px;
+  }
+  .wc-sw > button:last-child {
+    --hit: -14px -10px -14px -3px;
+  }
+}
+
+/* Under 16 px, an iPhone zooms the whole page in when the field is touched, and leaves it so. These were under it. */
+@media (any-pointer: coarse) {
+  html :is(.field.mono, .rep-custom input, .sgn-type input) {
+    font-size: max(16px, 1rem);
+  }
+}
+
+/*
+ * A menu or a card that opens from its button comes out of it: from 6 px nearer (`--pop-from`) and a little smaller, about the
+ * corner it hangs from (its own `transform-origin`). lib/pop.ts takes it back the same way.
+ */
+.tr-card, .tr-bmenu, .tok-list {
+  --pop-scale: 0.97;
+  transition: opacity 160ms var(--e-out), translate 160ms var(--e-out), scale 160ms var(--e-out);
+}
+.tr-bmenu, .tok-list {
+  --pop-from: 0 -6px;
+}
+.tok-list {
+  transform-origin: 0 0;
+}
+@starting-style {
+  .tr-card, .tr-bmenu, .tok-list {
+    opacity: 0;
+    translate: var(--pop-from);
+    scale: var(--pop-scale);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html :is(.tr-card, .tr-bmenu, .tok-list, .tr-card.set-card, .tr-card.rep-card) {
+    --pop-from: none;
+    --pop-scale: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html :is(.act, .cta, .chipbtn, .ob-btn, .approve-later, .log-out, .tr-rep, .tr-pill):not(:disabled):active,
+  .tab-bar a:active svg {
+    translate: none;
+  }
+  html .tr-btn:not(:disabled):active,
+  html .tr-btn:not(:disabled):hover .ic {
+    transform: none;
+  }
+}

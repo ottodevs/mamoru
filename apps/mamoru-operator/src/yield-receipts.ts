@@ -26,6 +26,7 @@
 import { isAddressEqual, parseAbi, parseEventLogs, type Address, type Hex, type Log } from 'viem'
 import { isChainId, chainOf } from '@mamoru/domain'
 import { address, baseRegistry, entryPointV07Abi, nameOf, type Registry } from '@mamoru/registry'
+import { PROPOSAL_STALE_MS } from '@mamoru/scenarios/driver/journal.ts'
 import { inUsdc, nativePricePool } from './chain.ts'
 import type { StoredOp } from './state.ts'
 import { accountFlows, type FlowWire } from './flows.ts'
@@ -275,7 +276,7 @@ export function lostSubmit(op: StoredOp, ops: readonly StoredOp[]): boolean {
  * past this was dropped: an account whose harvest failed its simulation every 15 min kept a fresh proposal at all
  * times, and its vault yield unpriced from 5 Dec, which withheld every Stats series.
  */
-export const PROPOSAL_STALE_MS = 5 * 60_000
+export { PROPOSAL_STALE_MS }
 
 /**
  * An engine or owner op on its way (no receipt read can exist yet): what it moves is not in any flow until it lands.

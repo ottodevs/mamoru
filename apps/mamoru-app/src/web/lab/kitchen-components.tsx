@@ -1,7 +1,7 @@
 import type { FundingView, OtherChainsView, WhatsNew } from '@mamoru/domain'
 import { useState } from 'react'
 import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
-import { MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
+import { detailHead, EntryDetail, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { InfoTip } from '../components/info-tip.tsx'
@@ -28,7 +28,7 @@ import { TransferRow, TransferSteps } from '../components/transfer-row.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { fixtureDivergence, fixtureFunding, vsIdleFixture } from '../fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../fixtures/empty-account.ts'
-import { dashboardV23, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withStuckTransfer } from '../fixtures/money.ts'
+import { dashboardV23, strategyOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withStuckTransfer } from '../fixtures/money.ts'
 import { fixtureStats } from '../fixtures/stats.ts'
 import { rowanFlight } from '../fixtures/transfer.ts'
 import { wholeMoney } from '../lib/money.ts'
@@ -36,7 +36,9 @@ import { historyEntries, type Move } from '../lib/moves.ts'
 import { activePlan } from '../lib/plan.ts'
 import { History, IdleNote, Working } from '../routes/home.tsx'
 import { StatsBody } from '../routes/stats.tsx'
+import { Key } from '../components/key.tsx'
 import { Section, Spec, States } from './kitchen-kit.tsx'
+import { StrategiesBench } from './strategies-dev.tsx'
 
 // otto/mamoru#544: the component sections of the kitchen sink. Real components, fixture props (the same fixtures the e2e
 // tests and `VITE_FIXTURES=1` use). No copy of any markup or style lives here.
@@ -91,11 +93,12 @@ function Buttons() {
           ]}
         />
       </Spec>
-      <Spec name=".sign-btn" file="sign-banner.css · SignBanner" note="48px, 14px mono caps. Focus ring is ink, not emerald.">
+      <Spec name=".k" file="key.css · Key (otto/mamoru#634)" note="The ink key: 52px over a 4px edge, down in 90 ms, back in 420 ms with 8% of its own weight. At work it stays down.">
         <States
           rows={[
-            ['default', <button key="a" type="button" className="sign-btn" style={{ marginLeft: 0 }}>Sign</button>],
-            ['disabled', <button key="b" type="button" className="sign-btn" style={{ marginLeft: 0 }} disabled>Preparing</button>],
+            ['default', <Key key="a">Sign</Key>],
+            ['at work', <Key key="b" run disabled>Preparing</Key>],
+            ['disabled', <Key key="c" disabled>Sign</Key>],
           ]}
         />
       </Spec>
@@ -238,6 +241,8 @@ function Dialogs() {
   const p = f.positions.find((x) => x.vault) ?? f.positions[0]!
   const info = { p, bucket: 'Stable', desc: 'USDC vault', chain: { chainId: 8453 } as never, chainName: 'Base', known: true, address: null, sharePct: 48, earn: { pool: 'x', earnedUsd: 4.12, aprPct: 5.6 }, savingsUsd: 6.38 }
   const move = (historyEntries(v23PlanOps('done', NOW))[0] as { type: 'move'; move: Move } | undefined)?.move
+  const [change, setChange] = useState<'running' | 'done' | 'left' | null>(null)
+  const changed = change ? historyEntries(strategyOps(change, NOW)).find((e) => e.type === 'strategy') : undefined
   const ops = v23Ops(NOW)
   return (
     <Section id="dialogs" title="Dialogs, drawers, sheets" note="Native <dialog> modals and side sheets. Opened by the buttons; each also shows its content inline where it is a card.">
@@ -247,6 +252,16 @@ function Dialogs() {
         </div>
         <Sheet open={sheet} onClose={() => setSheet(false)} kicker="Move" title="Moved WETH / USDC">
           {move ? <MoveDetail move={move} /> : <p>No move in the fixture.</p>}
+        </Sheet>
+      </Spec>
+      <Spec name="StrategyDetail (inside Sheet)" file="components/activity-detail.tsx" note="A change of strategy: while it runs, done, and left before the end.">
+        <div className="flex gap-2">
+          {(['running', 'done', 'left'] as const).map((s) => (
+            <button key={s} type="button" className="act" data-testid={`change-${s}`} onClick={() => setChange(s)}>{s}</button>
+          ))}
+        </div>
+        <Sheet open={!!changed} onClose={() => setChange(null)} {...(changed ? detailHead(changed) : { kicker: '', title: '' })}>
+          {changed ? <EntryDetail entry={changed} /> : null}
         </Sheet>
       </Spec>
       <Spec name="OpDetail (inside Sheet)" file="components/activity-detail.tsx" note="An op's detail, inline.">
@@ -455,6 +470,16 @@ function Nav() {
   )
 }
 
+function Strategies() {
+  return (
+    <Section id="strategies" title="Mamoru Strategies" note="The notice and the full-screen stage: introduction, choice, review and close (spec 019). Nothing is signed or sent from here.">
+      <Spec name="Strategies" file="components/strategies.tsx" wide>
+        <StrategiesBench />
+      </Spec>
+    </Section>
+  )
+}
+
 export function KitchenComponents() {
   return (
     <>
@@ -463,6 +488,7 @@ export function KitchenComponents() {
       <Pills />
       <Dialogs />
       <Bands />
+      <Strategies />
       <Rows />
       <Nav />
     </>

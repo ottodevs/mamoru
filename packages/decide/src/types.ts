@@ -95,6 +95,15 @@ export type Observation = {
    */
   savings?: { pending: bigint; shares: Partial<Record<RegistryName, bigint>> }
   /**
+   * otto/mamoru#618 (spec 020): the held layer of a policy with `hold`. `left`: what the signed limits of its pool still
+   * let through, in raw savings units, as the contract counts them and less the operator's margin. `due`: USDC left to
+   * buy (HB-07); null while the amount of a change of strategy is not fixed yet (`holdOpeningOf`), absent when there is
+   * no choice to buy for. `coming`: what deposits not counted yet will add to it (HB-13): kept on the Safe with it, never
+   * spent. `reserve`: that USDC waits on the Safe; false once it waited too long and goes to the vault (HB-11). `wait`: why
+   * the operator lets nothing be bought now (its book is not believed, HB-17; an operation of the owner is on its way).
+   */
+  hold?: { left: { window: bigint; total: bigint }; due?: bigint | null; coming?: bigint; reserve?: boolean; wait?: ReasonCode }
+  /**
    * otto/mamoru#107 (spec 012 HRV-R7): MamoruActionPolicyV4's spending room on this chain (min of `budgetLeft`'s windows,
    * less a margin), raw savings units; 0 when the read failed. `vaultRoom`: what the vault buckets may still take under
    * the policy's vault ratio of C. Absent: not V4 (no read; the chain's own checks apply).
@@ -349,6 +358,8 @@ export type EnterSwapProposal = {
   amountIn: bigint
   /** otto/mamoru#107: the sale of harvested volatile (spec 012 HRV-R1); the operator takes it off `harvested` when confirmed. */
   harvestSale?: true
+  /** otto/mamoru#618: a buy or a sale of the policy's held token (spec 020); the operator's book reads it once confirmed. */
+  hold?: true
 }
 
 export type EnterMintProposal = {
@@ -467,6 +478,8 @@ export type VaultRedeemProposal = {
   shares: bigint
   /** What the shares are worth at the observation (raw savings units), for the journal and the app. */
   assets: bigint
+  /** otto/mamoru#618: it pays for a buy of the held token (spec 020 HB-11); its USDC stays reserved. */
+  hold?: true
 }
 
 export type Proposal = EnterSwapProposal | EnterMintProposal | IncreaseLiquidityProposal | HarvestProposal | RerangeProposal | ReduceProposal | BridgeOutProposal | VaultDepositProposal | VaultRedeemProposal
@@ -514,4 +527,9 @@ export type Decision = {
    * send it back. Outside the premise hash and the id, as `waiting`. Absent: nothing due (or the review was paused).
    */
   returnDue?: { bucket: string; chainId: ChainId; amount: bigint }
+  /**
+   * otto/mamoru#618: why the held token is not bought, or not sold under `vault`, in this review, and the USDC it is about
+   * (spec 020 HB-19). Outside the premise hash and the id, as `waiting`. Absent: nothing waits, or no `hold`.
+   */
+  holdWait?: { bucket: string; code: ReasonCode; amount: bigint }
 }

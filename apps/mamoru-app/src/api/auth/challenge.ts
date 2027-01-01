@@ -13,11 +13,13 @@ const LABEL = 'mamoru:signin:challenge:v1'
  * the challenge is good for that one link only.
  * 'backup' (otto/mamoru#495): the nonce a new account's second method (recovery file or own wallet) signs before the
  * account exists.
+ * 'strategy' (otto/mamoru#617): the choice of a strategy. The passkey does not sign these bytes but a hash of them with
+ * the choice (accounts/strategy.ts).
  */
-export type ChallengePurpose = 'signin' | 'register' | 'possess' | 'support' | 'backup'
+export type ChallengePurpose = 'signin' | 'register' | 'possess' | 'support' | 'backup' | 'strategy'
 const enc = new TextEncoder()
 
-function b64url(bytes: Uint8Array): string {
+export function b64url(bytes: Uint8Array): string {
   let s = ''
   for (const b of bytes) s += String.fromCharCode(b)
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')

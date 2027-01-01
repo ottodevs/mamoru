@@ -1,0 +1,190 @@
+[
+ {
+  "sql": "SELECT account_key, env, is_test FROM accounts WHERE chain_id = ? AND LOWER(address) = LOWER(?)",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1"
+  ]
+ },
+ {
+  "sql": "INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at, tokens_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chain_id, address) DO UPDATE SET account_key = excluded.account_key, env = excluded.env, block = excluded.block, read_at = excluded.read_at, deployed = excluded.deployed, idle_usdc = excluded.idle_usdc, lp_usdc = excluded.lp_usdc, fees_usdc = excluded.fees_usdc, owed_usdc = excluded.owed_usdc, total_usdc = excluded.total_usdc, positions_json = excluded.positions_json, updated_at = excluded.updated_at, tokens_json = excluded.tokens_json",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1",
+   "acct-writer",
+   "prod",
+   1000,
+   "<DAY>T09:00:00.000Z",
+   1,
+   100000000,
+   0,
+   0,
+   0,
+   100000000,
+   "[]",
+   "<DAY>T09:00:05.000Z",
+   null
+  ]
+ },
+ {
+  "sql": "INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc, gas_paid_wei) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT r.collected_usdc FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?)), COALESCE(?, (SELECT r.gas_paid_wei FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?)) -- otto/mamoru#589: a settled day (closed DAILY_SETTLE_MS ago, by the clock when the statement runs) gets no row. WHERE ? + 3600000 > CAST(strftime('%s', 'now') AS INTEGER) * 1000 ON CONFLICT(day, chain_id, address) DO UPDATE SET env = excluded.env, block_close = excluded.block_close, total_close_usdc = excluded.total_close_usdc, idle_close_usdc = excluded.idle_close_usdc, lp_close_usdc = excluded.lp_close_usdc, fees_close_usdc = excluded.fees_close_usdc, collected_usdc = COALESCE(excluded.collected_usdc, account_daily.collected_usdc), gas_paid_wei = COALESCE(excluded.gas_paid_wei, account_daily.gas_paid_wei)",
+  "values": [
+   "<DAY>",
+   8453,
+   "0x00000000000000000000000000000000000000b1",
+   "acct-writer",
+   "prod",
+   1000,
+   1000,
+   100000000,
+   100000000,
+   100000000,
+   0,
+   0,
+   0,
+   null,
+   "<DAY>",
+   8453,
+   "0x00000000000000000000000000000000000000b1",
+   null,
+   "<DAY>",
+   8453,
+   "0x00000000000000000000000000000000000000b1",
+   "<DAY_END_MS>"
+  ]
+ },
+ {
+  "sql": "SELECT account_key, env, is_test FROM accounts WHERE chain_id = ? AND LOWER(address) = LOWER(?)",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1"
+  ]
+ },
+ {
+  "sql": "SELECT account_key, env, is_test FROM accounts WHERE chain_id = ? AND LOWER(address) = LOWER(?)",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1"
+  ]
+ },
+ {
+  "batch": [
+   {
+    "sql": "INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range, fees_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    "values": [
+     8453,
+     "acct-writer",
+     "<DAY>T09:00:00.000Z",
+     "<DAY_S 09:00>",
+     "idle",
+     100000000,
+     0,
+     null
+    ]
+   }
+  ]
+ },
+ {
+  "sql": "DELETE FROM account_worked_samples WHERE read_at < ?",
+  "values": [
+   "<DAY-31>T09:00:05.000Z"
+  ]
+ },
+ {
+  "sql": "SELECT address, day, digest FROM yield_ledger_account_receipts WHERE chain_id = ?",
+  "values": [
+   8453
+  ]
+ },
+ {
+  "sql": "SELECT event_id FROM yield_ledger_income WHERE chain_id = ? AND usd IS NOT NULL AND source IN ('harvest', 're-range')",
+  "values": [
+   8453
+  ]
+ },
+ {
+  "sql": "SELECT account_key, env, is_test FROM accounts WHERE chain_id = ? AND LOWER(address) = LOWER(?)",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1"
+  ]
+ },
+ {
+  "sql": "SELECT s.vault, s.t_s, s.block, s.shares, s.value_usdc, s.explained_shares FROM yield_ledger_vault_samples s WHERE s.chain_id = ? AND s.account_key = ? AND s.t_s = (SELECT MAX(x.t_s) FROM yield_ledger_vault_samples x WHERE x.chain_id = s.chain_id AND x.account_key = s.account_key AND x.vault = s.vault)",
+  "values": [
+   8453,
+   "acct-writer"
+  ]
+ },
+ {
+  "batch": [
+   {
+    "sql": "UPDATE yield_ledger_income SET usd = 0, updated_at = ? WHERE event_id = ? AND usd IS NULL",
+    "values": [
+     "<DAY>T09:00:05.000Z",
+     "vault-pending:8453:acct-writer"
+    ]
+   }
+  ]
+ },
+ {
+  "sql": "INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) SELECT 'backfill:' || r.chain_id || ':' || r.account_key || ':' || r.day, r.chain_id, r.account_key, r.env, 'backfill', CAST(strftime('%s', r.day) AS INTEGER), NULL, MAX(0, r.collected_usdc - COALESCE((SELECT SUM(i.usd) FROM yield_ledger_income i WHERE i.chain_id = r.chain_id AND i.account_key = r.account_key AND i.source IN ('harvest', 're-range') AND i.t_s >= CAST(strftime('%s', r.day) AS INTEGER) AND i.t_s < CAST(strftime('%s', r.day) AS INTEGER) + 86400), 0)), ? FROM yield_ledger_account_receipts r WHERE r.chain_id = ? AND r.collected_usdc IS NOT NULL AND NOT EXISTS (SELECT 1 FROM yield_ledger_income u WHERE u.chain_id = r.chain_id AND u.account_key = r.account_key AND u.source IN ('harvest', 're-range') AND u.usd IS NULL AND u.t_s >= CAST(strftime('%s', r.day) AS INTEGER) AND u.t_s < CAST(strftime('%s', r.day) AS INTEGER) + 86400) ON CONFLICT(event_id) DO UPDATE SET usd = excluded.usd, env = excluded.env, updated_at = excluded.updated_at",
+  "values": [
+   "<DAY>T09:00:05.000Z",
+   8453
+  ]
+ },
+ {
+  "sql": "SELECT account_key, env, is_test FROM accounts WHERE chain_id = ? AND LOWER(address) = LOWER(?)",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1"
+  ]
+ },
+ {
+  "sql": "SELECT flow_id FROM account_flows WHERE chain_id = ? AND account_key = ?",
+  "values": [
+   8453,
+   "acct-writer"
+  ]
+ },
+ {
+  "batch": [
+   {
+    "sql": "INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    "values": [
+     8453,
+     "acct-writer",
+     "in:0xa:0",
+     "in",
+     "<DAY_S 08:00>",
+     100000000,
+     "<DAY>T09:00:05.000Z"
+    ]
+   }
+  ]
+ },
+ {
+  "sql": "SELECT account_key, env, is_test FROM accounts WHERE chain_id = ? AND LOWER(address) = LOWER(?)",
+  "values": [
+   8453,
+   "0x00000000000000000000000000000000000000b1"
+  ]
+ },
+ {
+  "batch": [
+   {
+    "sql": "INSERT INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chain_id, account_key) DO UPDATE SET from_block = excluded.from_block, through_block = excluded.through_block, open_json = excluded.open_json, mints_json = excluded.mints_json, updated_at = excluded.updated_at",
+    "values": [
+     8453,
+     "acct-writer",
+     900,
+     1000,
+     "[]",
+     "[]",
+     "<DAY>T09:00:05.000Z"
+    ]
+   }
+  ]
+ }
+]

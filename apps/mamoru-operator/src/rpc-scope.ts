@@ -3,7 +3,7 @@
 // The operator's one client is shared by every loop. A request is sent to the proxy path of the component its caller
 // runs under (`scoped`), read when the request is made, in the caller's own async context: each component has its own
 // HTTP transport, so a JSON-RPC batch never mixes two of them. Outside any scope a request goes to the fallback path.
-// Counting only: the proxy serves every path the same way.
+// The proxy serves every path the same way, but for the purposes whose history it caps (history-cap.ts).
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createTransport, http, type EIP1193RequestFn, type HttpTransportConfig, type Transport } from 'viem'
 import type { Component } from './metrics.ts'

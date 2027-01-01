@@ -138,6 +138,9 @@ export function logErr(tag: string, e: unknown): void {
   console.error(line ? `${tag} ${line}` : tag)
 }
 
+/** An address as a log line can show it: a whole one is taken for a secret and left out (LONG_OPAQUE_RE). */
+export const shortAddress = (a: string): string => `${a.slice(0, 8)}…${a.slice(-6)}`
+
 /** Runs `fn`; any throw is logged and swallowed. Metrics must never break the request/review they are measuring. */
 export function safeMetrics(fn: () => void): void {
   try {
@@ -312,11 +315,11 @@ function componentView(b: Buckets): ComponentSnapshot {
  * Who made a request: the loops of the operator, as the loopback proxy is told by the path it was called on. A closed set.
  * `operator` is the operator's client outside any named loop (rpc-scope.ts); `watcher` is the armed watcher's balance batch.
  */
-export const COMPONENTS = ['engine', 'watcher', 'operator', 'relayer', 'snapshot', 'armed', 'returns', 'oneauth', 'releases', 'usage', 'deposits', 'bridge', 'http', 'review', 'reconcile', 'relayers', 'remotes', 'held', 'tail', 'fleet', 'recovery'] as const
+export const COMPONENTS = ['engine', 'watcher', 'operator', 'relayer', 'snapshot', 'armed', 'returns', 'oneauth', 'releases', 'usage', 'deposits', 'bridge', 'http', 'review', 'reconcile', 'relayers', 'remotes', 'held', 'tail', 'fleet', 'recovery', 'ethwatch', 'principal', 'stranded', 'stranded_near', 'stranded_tip'] as const
 export type Component = (typeof COMPONENTS)[number] | 'unlabelled'
 
 export function componentOf(pathname: string): Component {
-  const m = /^\/c\/([a-z]+)\/?$/.exec(pathname)
+  const m = /^\/c\/([a-z_]+)\/?$/.exec(pathname)
   return m && (COMPONENTS as readonly string[]).includes(m[1]!) ? (m[1] as Component) : 'unlabelled'
 }
 
@@ -348,6 +351,8 @@ export class RpcMetrics {
   private readonly file: string
   /** Log ranges per provider since this process started (in memory only, like the engine health). */
   private logRanges = new Map<string, LogRangeCounters>()
+  /** otto/mamoru#608: history ranges a provider with a quota was not asked for (its history cap spent), by component then provider, since boot. */
+  private historyCapped = new Map<string, Map<string, number>>()
 
   /** otto/mamoru#418: each provider's use in its quota cycle against its monthly budget, persisted with the counters. */
   private readonly budget: BudgetBook
@@ -470,6 +475,14 @@ export class RpcMetrics {
     c[outcome]++
   }
 
+  /** otto/mamoru#608: one history range `component` did not ask of `provider` because its history cap there was spent. */
+  recordHistoryCapped(component: Component, provider: string): void {
+    let byProvider = this.historyCapped.get(component)
+    if (!byProvider) this.historyCapped.set(component, (byProvider = new Map()))
+    const key = byProvider.has(provider) || byProvider.size < MAX_PROVIDERS ? provider : OTHER_PROVIDER
+    byProvider.set(key, (byProvider.get(key) ?? 0) + 1)
+  }
+
   private maybePersist(now: number): void {
     if (now - this.lastPersistAt >= 60_000) this.persist(now)
   }
@@ -530,13 +543,14 @@ export class RpcMetrics {
   }
 
   /** `last48h` oldest first, ISO hour-start timestamps; only hours with recorded activity are present (sparse, not zero-filled). */
-  snapshot(now: number = Date.now()): { cumulative: RpcSnapshot; cuEstimateTotal: number; last48h: { hourStart: string; data: RpcSnapshot }[]; logRanges: Record<string, LogRangeCounters>; byComponent: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] }; saved: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] } } {
+  snapshot(now: number = Date.now()): { cumulative: RpcSnapshot; cuEstimateTotal: number; last48h: { hourStart: string; data: RpcSnapshot }[]; logRanges: Record<string, LogRangeCounters>; historyCapped: Record<string, Record<string, number>>; byComponent: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] }; saved: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] } } {
     this.pruneRing(now)
     return {
       cumulative: this.cumulative.toJSON(),
       cuEstimateTotal: this.cuEstimateTotal(),
       last48h: [...this.ring.entries()].sort(([a], [b]) => a - b).map(([hourStart, b]) => ({ hourStart: new Date(hourStart).toISOString(), data: b.toJSON() })),
       logRanges: Object.fromEntries([...this.logRanges].map(([provider, c]) => [provider, { ...c }])),
+      historyCapped: Object.fromEntries([...this.historyCapped].map(([component, byProvider]) => [component, Object.fromEntries(byProvider)])),
       byComponent: {
         cumulative: componentView(this.byComponent),
         last48h: [...this.byComponentRing.entries()].sort(([a], [b]) => a - b).map(([hourStart, b]) => ({ hourStart: new Date(hourStart).toISOString(), data: componentView(b) })),

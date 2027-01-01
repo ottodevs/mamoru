@@ -168,13 +168,16 @@ describe('the builders read the chain registry; Base output is unchanged', () =>
 
 // --- boot on chain 143 ------------------------------------------------------------------------------------------
 const methods: string[] = []
+const codeAsked: string[] = []
 const rpc = Bun.serve({
   hostname: '127.0.0.1',
   port: 0,
   async fetch(req) {
-    const body = (await req.json()) as { id: number; method: string } | { id: number; method: string }[]
-    const one = (r: { id: number; method: string }) => {
+    type Call = { id: number; method: string; params?: unknown[] }
+    const body = (await req.json()) as Call | Call[]
+    const one = (r: Call) => {
       methods.push(r.method)
+      if (r.method === 'eth_getCode') codeAsked.push(String(r.params?.[0]).toLowerCase())
       if (r.method === 'eth_chainId') return { jsonrpc: '2.0', id: r.id, result: '0x8f' }
       if (r.method === 'eth_getBalance') return { jsonrpc: '2.0', id: r.id, result: '0x0' }
       if (r.method === 'eth_blockNumber') return { jsonrpc: '2.0', id: r.id, result: '0x1' }
@@ -231,7 +234,7 @@ describe('boot on chain 143', () => {
     const saved = { ...process.env }
     delete process.env.MAMORU_LIVE
     process.env.MAMORU_CHAIN_WRITES = '143'
-    const before = methods.length
+    const [before, codeBefore] = [methods.length, codeAsked.length]
     let op: Awaited<ReturnType<typeof bootOperator>> | null = null
     try {
       // The Monad mainnet policy does not resolve: writes are not on.
@@ -255,7 +258,10 @@ describe('boot on chain 143', () => {
       const res = await fetch(op.url + p, { method: 'POST', headers: { 'x-mamoru-account': header, 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(secret, 'POST', p, header, '{}', ts), 'content-type': 'application/json' }, body: '{}' })
       expect({ status: res.status, code: ((await res.json()) as { code?: string }).code }).toEqual({ status: 503, code: 'CHAIN_READ_ONLY' })
       expect(op.operator.engineHealthSnapshot()).toEqual([])
-      expect(methods.slice(before).filter((m) => m === 'eth_sendRawTransaction' || m === 'eth_estimateGas' || m === 'eth_getCode')).toEqual([])
+      expect(methods.slice(before).filter((m) => m === 'eth_sendRawTransaction' || m === 'eth_estimateGas')).toEqual([])
+      // The code of the recovery modules is read at every start (otto/mamoru#615), and no other.
+      const modules = monadRegistry.recoveryModules.map((m) => m.address.toLowerCase())
+      expect([...new Set(codeAsked.slice(codeBefore))].sort()).toEqual([...modules].sort())
     } finally {
       op.stop()
     }
