@@ -268,8 +268,8 @@ export const VS_IDLE_BEHIND_MS = 20_000
 export const VS_IDLE_WAIT_LIMIT_MS = 3 * 60_000
 
 /**
- * otto/mamoru#633: what the page keeps of vs-idle beside the answer, in the query's own data (nothing of the owner's goes to storage, and
- * nothing lives apart from the QueryClient: every purge of the cache, a lock, a sign-out, another tab's, takes it with the query):
+ * otto/mamoru#633: what the page keeps of vs-idle beside the answer, in the query's own data (nothing lives apart from
+ * the QueryClient but the copy for the next visit, lib/kept.ts: every purge of the cache, a lock, a sign-out, another tab's, takes both):
  * the last WHOLE answer and when it was read, and the run of `wait` answers (when it began, when it was last seen).
  */
 /** What every lock and sign-out removes: every cached read but the named first keys (the session; the config where the page stays). The held vs-idle answer is the query's own data, so it goes with them. */
@@ -324,7 +324,7 @@ export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string |
 export const VS_IDLE_MAX_OLD_MS = 30 * 60_000
 /** Past two polls with no newer answer (a phone offline: its polls pause, they do not fail) the page says how old it is. */
 export const VS_IDLE_SAY_AGE_MS = 10 * 60_000
-type VsIdleRead<T> = { data: T | undefined; isError?: boolean; isPending?: boolean; dataUpdatedAt?: number; fetchStatus?: string; failureCount?: number; netComing?: boolean; waitLeftMs?: number }
+type VsIdleRead<T> = { data: T | undefined; isError?: boolean; isPending?: boolean; dataUpdatedAt?: number; fetchStatus?: string; failureCount?: number; netComing?: boolean; waitLeftMs?: number; /** otto/mamoru#682: of an earlier visit (lib/kept.ts), while this one's first read is on its way. */ kept?: boolean }
 /** The age of the answer in hand; null for one that stands in for a read on its way (the benchmarks flag changed), which has none. */
 const vsIdleAge = <T,>(q: VsIdleRead<T>, now: number) => (q.data !== undefined && q.dataUpdatedAt ? now - q.dataUpdatedAt : null)
 /** A read under way that has not failed yet: its answer is a moment off. */
@@ -337,6 +337,8 @@ const vsIdleOnItsWay = <T,>(q: VsIdleRead<T>) => q.fetchStatus === 'fetching' &&
  */
 export function vsIdleShown<T>(q: VsIdleRead<T>, now: number = Date.now()): T | null {
   if (q.data === undefined) return null
+  // Of an earlier visit: the page's header says how old all of it is, until this visit's read is in or has failed.
+  if (q.kept && !q.isError) return q.data
   return (vsIdleAge(q, now) ?? 0) >= VS_IDLE_MAX_OLD_MS ? null : q.data
 }
 
@@ -346,7 +348,7 @@ export function vsIdleShown<T>(q: VsIdleRead<T>, now: number = Date.now()): T | 
  */
 export function vsIdleOldSince<T>(q: VsIdleRead<T>, now: number = Date.now()): string | null {
   const age = vsIdleAge(q, now)
-  if (age === null || !q.dataUpdatedAt || vsIdleShown(q, now) === null) return null
+  if ((q.kept && !q.isError) || age === null || !q.dataUpdatedAt || vsIdleShown(q, now) === null) return null
   return q.isError || (age >= VS_IDLE_SAY_AGE_MS && !vsIdleOnItsWay(q)) ? new Date(q.dataUpdatedAt).toISOString() : null
 }
 
@@ -358,7 +360,7 @@ export function vsIdleNextChange<T>(q: VsIdleRead<T>, now: number = Date.now()):
   // The skeleton for a net that is on its way ends by the clock alone, offline too.
   if (q.netComing && q.waitLeftMs !== undefined) return Math.max(q.waitLeftMs, 0) + 50
   const age = vsIdleAge(q, now)
-  if (age === null || age >= VS_IDLE_MAX_OLD_MS) return null
+  if ((q.kept && !q.isError) || age === null || age >= VS_IDLE_MAX_OLD_MS) return null
   if (!q.isError && age < VS_IDLE_SAY_AGE_MS) return VS_IDLE_SAY_AGE_MS - age
   return Math.min(60_000 - (age % 60_000), VS_IDLE_MAX_OLD_MS - age)
 }

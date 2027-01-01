@@ -1,9 +1,11 @@
 import { Link, Outlet } from '@tanstack/react-router'
 import { Suspense, useEffect, useRef, useState } from 'react'
+import type { SessionView } from '@mamoru/domain'
 import { useApi } from '../api/client.ts'
 import { cancelAccountReads, dropAccountReads, queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
+import { forgetKept, onKeptGone } from '../lib/kept.ts'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
 import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
@@ -55,6 +57,18 @@ function LockGate() {
       }),
     [qc],
   )
+  // otto/mamoru#682: signed out in another tab, or another account there: this one reads its session again too.
+  useEffect(
+    () =>
+      onKeptGone(
+        () => qc.getQueryData<SessionView | null>(queryKeys.session)?.accountKey,
+        () => {
+          setResync(true)
+          void afterForeignLockChange(qc, 'unlocked').finally(() => setResync(false))
+        },
+      ),
+    [qc],
+  )
   // A session read in error keeps the gate closed even with an earlier answer cached.
   const gate = lockGate(lock, session.isPending ? undefined : session.isError ? 'error' : (session.data ?? null))
   if (resync || gate === 'pending') return null
@@ -74,6 +88,7 @@ function LockGate() {
  */
 export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
   if (change === 'locked') {
+    forgetKept()
     // Every read in flight is cancelled first, then the account's reads go: a rejection or a slow step later leaves nothing behind.
     await cancelAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])
     dropAccountReads(qc, [queryKeys.session[0], queryKeys.config[0]])

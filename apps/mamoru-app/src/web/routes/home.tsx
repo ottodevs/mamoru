@@ -26,11 +26,12 @@ import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
+import { fromKept, keepAccount, keptShown, SAY_AGE_MS } from '../lib/kept.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
 import { isMove, isOver, lostCopy, lostLine, lostSends, overtaken, ownSeq, useLostLines, useLostSearch, useLostSends, useSaid, type LostSend } from '../lib/lost-answer.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
-import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
+import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, lastLines, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
 import { useMaskText } from '../lib/mask.ts'
@@ -2131,8 +2132,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const ops = useOps(accountKey, true)
   const yieldLedger = useYieldLedger(accountKey)
   // otto/mamoru#519: the benchmarks are asked for only while the /ops flag vs_benchmarks covers the account (session).
-  const vsIdle = useVsIdle(accountKey, useSession().data?.vsBenchmarks === true)
-  const vsShown = useVsIdleShown(vsIdle)
+  const session = useSession()
+  const sessionData = session.data
+  // otto/mamoru#682: what was kept of the session names the account and its page; who is signed in, and who approves, comes with this visit's.
+  const sessionRead = !!sessionData && (session.isError || !fromKept('session', session.dataUpdatedAt))
+  const vsIdle = useVsIdle(accountKey, sessionData?.vsBenchmarks === true)
+  const vsShown = useVsIdleShown({ ...vsIdle, kept: fromKept('vsIdle', vsIdle.dataUpdatedAt) })
   const opList = ops.data?.ops ?? []
   // An owner prepare that was never signed is not in flight; only armed or sent ops are. Keeps funding polling
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.
@@ -2143,18 +2148,23 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !isOver(l))
   const inFlight = lost.some((l) => !isOver(l)) || opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
+  // otto/mamoru#682: painted from the last visit while this one's reads are on their way. The figures, the positions and the
+  // history show it; nothing is offered or asked on it: that waits for `read`, this visit's own.
+  const kept = fromKept('funding', funding.dataUpdatedAt)
+  const opsKept = fromKept('ops', ops.dataUpdatedAt)
+  const opsPending = ops.isPending || (opsKept && !ops.isError)
+  useEffect(() => keptShown(), [])
   // otto/mamoru#595: once Home has its first figures, Stats is read in the background so its tab opens painted.
-  usePrefetchStats(funding.data !== undefined)
+  usePrefetchStats(funding.data !== undefined && !kept)
   // otto/mamoru#135: the poll can be 15-60 s behind a deposit. Opening a dialog that shows an amount asks for a
   // read at most 2 s old; nothing waits on it, and nothing is decided on it (prepare reads the chain).
   const refreshFunding = useFreshFunding(accountKey)
   const pools = usePools()
   // otto/mamoru#216: the Monad sleeve's balance, for shares of the whole account against a multichain target.
-  const sessionData = useSession().data
   const monadSleeve = (sessionData?.sleeves ?? []).find((x) => x.chainId === 143 && x.accountKey !== accountKey)
   // otto/mamoru#680: a page that was lost on the way, a reload and another tab go on looking for what was sent, in every account of
   // whoever is signed in, and say the same of it.
-  useLostSearch(sessionData?.accountKey && !sessionData.readOnly ? [...new Set([sessionData.accountKey, accountKey, ...(sessionData.sleeves ?? []).map((x) => x.accountKey)])] : null, funding.dataUpdatedAt)
+  useLostSearch(sessionRead && sessionData.accountKey && !sessionData.readOnly ? [...new Set([sessionData.accountKey, accountKey, ...(sessionData.sleeves ?? []).map((x) => x.accountKey)])] : null, funding.dataUpdatedAt)
   const said = useSaid()
   const monadLost = useLostSends(monadSleeve?.accountKey)
   const redone = lost.find((l) => overtaken(opList, l))?.id
@@ -2200,11 +2210,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // unmounted by an outage; it keeps the cached read until it is closed, and its own request reports what happened.
   const keepOpen = dialog !== null || renewAsked || stage !== null
   const f = liveDown && !keepOpen ? undefined : cached
+  const read = kept ? undefined : f
   const multichain = isMultichainTarget(f?.approval?.policyId)
   // otto/mamoru#428 (spec 014): the operator offers to leave Monad (a Safe there with a session or USDC left): one card
   // and one screen for both chains. While its Base step is still to sign, that screen is where the move to the Base-only
   // mix is approved, so the plain renewal row and its dialog stay out of the way.
-  const leave = monadSleeve && f?.active && f.approval?.whatsNew && leaveSteps(f.approval.whatsNew) ? f.approval.whatsNew : null
+  const leave = monadSleeve && read?.active && read.approval?.whatsNew && leaveSteps(read.approval.whatsNew) ? read.approval.whatsNew : null
   const leaveRenews = !!leave && leave.steps.some((x) => x.kind === 'renew' && !x.done)
   const baseAddress = (sessionData?.sleeves ?? []).find((x) => x.accountKey === accountKey)?.address
   // Unknown until the session has said whether a Monad sleeve exists and, if so, its balance has loaded (#142 review).
@@ -2213,13 +2224,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const qc = useQueryClient()
   // otto/mamoru#340: a deposit raised the idle balance: the history is asked again for its row (the operator keeps
   // the row before it answers with the new balance, so the one read after this shows it).
-  const lastFunding = useRef(funding.data)
+  const lastFunding = useRef(kept ? undefined : funding.data)
   useEffect(() => {
+    if (kept) return
     // otto/mamoru#486: and when the engine starts, moves on or ends a step, for the plan in Working capital (the history
     // is not polled between two steps, when no op is in flight).
     if (depositArrived(lastFunding.current, funding.data) || engineStepMoved(lastFunding.current, funding.data)) void qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) })
     if (funding.data) lastFunding.current = funding.data
-  }, [funding.data, qc, accountKey])
+  }, [funding.data, kept, qc, accountKey])
   const signedOut = funding.error instanceof ApiRequestError && funding.error.status === 401
   // otto/mamoru#486 (8.2): the move the engine is working through, as a plan inside Working capital.
   const plan = activePlan(opList, funding.data)
@@ -2248,7 +2260,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const armed = activationLive(opList)
   // A renewal the owner signed is on its way: the row that asks for it steps aside until it settles.
   const renewing = checking('renew') || checking('strategy') || opList.some((o) => o.kind === 'renew' && !TERMINAL.has(o.state))
-  const renewAsk = renewAskFor(f, renewing)
+  const renewAsk = renewAskFor(read, renewing)
   useEffect(() => {
     if (renewAsk && !askedBefore(renewAsk)) setRenewAsked(true)
   }, [renewAsk])
@@ -2260,7 +2272,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // renewal can be tried again; while a renewal is on its way the dialog's gate drops, so the ask is closed too and
   // nothing reopens on its own for an approval just renewed.
   const [signed, setSigned] = useState<{ key: string; opId: string } | null>(null)
-  const approvalKey = f?.approval ? approvalRowKey(f.approval) : null
+  const approvalKey = read?.approval ? approvalRowKey(read.approval) : null
   const markSigned = useCallback((key: string, opId: string) => setSigned({ key, opId }), [])
   const inFlightRenew = opList.find((o) => o.kind === 'renew' && !TERMINAL.has(o.state))?.opId ?? null
   useEffect(() => {
@@ -2279,20 +2291,20 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const fromChain = f?.source === 'chain'
   // Positions not read: no Working card ("nothing placed" would be a claim) and no rates, only the idle money.
   const noPositions = fromChain && f?.chainRead?.positions !== 'listed'
-  const stopped = !!f && !fromChain && !f.active && whole!.f.positions.length === 0 && !inFlight && ranBefore
+  const stopped = !!read && !fromChain && !read.active && whole!.f.positions.length === 0 && !inFlight && ranBefore
   // Over the cap, the withdraw that clears it is the one notice-worthy thing (a Start would refuse anyway); this
   // state wins over an armed activation. Only a withdraw already on its way hides it. Start itself stays offered
   // next to it (otto/mamoru#135 review): the notice is a read on the same poll as everything else here, up to
   // 60 s behind a withdraw that already cleared the cap, and the operator's own prepare is what actually refuses
   // one that has not.
   const withdrawing = checking('transfer') || opList.some((o) => o.kind === 'transfer' && !TERMINAL.has(o.state))
-  const over = withdrawing ? null : overCapOf(f)
-  const below = belowMinimumOf(f)
+  const over = withdrawing ? null : overCapOf(read)
+  const below = belowMinimumOf(read)
   // otto/mamoru#135: offered on the operator's own state, not on the poll's idle balance, which can be behind the
   // deposit that makes a restart possible, or the withdraw that clears a cap; the start's prepare reads the
   // chain and says why when it cannot.
   const canRestart = stopped
-  const canStart = !!f && !fromChain && !f.active && !inFlight && !armed && !stopped
+  const canStart = !!read && !fromChain && !read.active && !inFlight && !armed && !stopped
   const one = useOneApproval(accountKey, true)
   const oneOpen = !!one.parts && !one.finished
   // otto/mamoru#135 review: whether this card offers Stop or a restart turns on f.positions, part of the
@@ -2301,8 +2313,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // of waiting on the regular poll, so a stale zero positions can never hide Stop behind one that is still
   // really there; the Working card below rereads `f` once this lands.
   useEffect(() => {
-    if (f && !fromChain && !f.active && !inFlight && ranBefore) void refreshFunding()
-  }, [f?.active, fromChain, inFlight, ranBefore, refreshFunding])
+    if (read && !fromChain && !read.active && !inFlight && ranBefore) void refreshFunding()
+  }, [read?.active, fromChain, inFlight, ranBefore, refreshFunding])
   const addMoney = () => {
     void refreshFunding()
     setDialog('add')
@@ -2406,13 +2418,21 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [exampleAsked, empty, emptyPending])
   const exampleStats = useStats(example)
 
+  // otto/mamoru#520: the visitor's example account is this page with the visitor's header (the greeting, OPEN ACCOUNT).
+  // otto/mamoru#682: what this visit read is what the next one opens with; the example is nobody's account.
+  const exampleFrame = useExampleFrame()
+  const worth = !!cached && moneyTotal(cached, price) >= DUST_USDC
+  useEffect(() => {
+    if (!exampleFrame && !kept && funding.data) keepAccount(qc, accountKey, worth ? lastLines : null)
+  }, [exampleFrame, kept, worth, funding.dataUpdatedAt, ops.dataUpdatedAt, vsIdle.dataUpdatedAt, session.dataUpdatedAt, qc, accountKey])
+
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
   // everything (otto/mamoru#470).
   const workingShown = !!f && !noPositions
-  const transfers = (f?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
+  const transfers = (read?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
   const readingNotes =
-    past || f?.source === 'chain' ? (
+    past || read?.source === 'chain' ? (
       <>
         {past ? (
           <section className="card" data-testid="past-notice" role="status">
@@ -2420,10 +2440,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             <span className="sub">{homeCopy.pastBody}</span>
           </section>
         ) : null}
-        {f?.source === 'chain' ? (
+        {read?.source === 'chain' ? (
           <section className="card" data-testid="chain-notice" role="status">
             <span className="title">{homeCopy.chainTitle}</span>
-            <span className="sub">{f.chainRead?.positions === 'listed' && f.chainRead.listedAt ? homeCopy.chainBodyListed(agoText(f.chainRead.listedAt)) : homeCopy.chainBodyUnknown}</span>
+            <span className="sub">{read.chainRead?.positions === 'listed' && read.chainRead.listedAt ? homeCopy.chainBodyListed(agoText(read.chainRead.listedAt)) : homeCopy.chainBodyUnknown}</span>
           </section>
         ) : null}
       </>
@@ -2442,12 +2462,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     </section>
   ) : null
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
-  const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || !!f.approval.paused || !!f.approval.expired || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
+  const asked = read?.active ? read.approval : null
+  const approvalAsk = !!asked && !over && !below && approvalOpen && (asked.renewDue || !!asked.paused || !!asked.expired || (asked.missing ?? 0) > 0 || !!asked.usage || !!asked.upgrade || !!asked.capRaise) && !renewing && !leaveRenews
   // otto/mamoru#680: not while one of its steps is looked for. Its screen, when it is open, says it itself.
-  const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !isOver(l))
+  const leaveAsk = !!read && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !isOver(l))
   // otto/mamoru#516: behind the /ops flag stopped_in_signature_band, a stopped account's restart is a signature in the band, not a frame note.
-  const stoppedInBand = !!f && canRestart && sessionData?.stoppedInBand === true
-  const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
+  const stoppedInBand = canRestart && sessionData?.stoppedInBand === true
+  const cases = read ? signCases({ approval: approvalAsk ? asked! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
   const signFirst = cases[0] ?? null
   // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
   const recoveryAsks = sessionData?.accountKey && sessionData.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
@@ -2459,10 +2480,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [passed, recoveryOff, askedFor, asks.waiting])
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
-  const choosable = !!strategyView && !past && canChoose(f)
+  const choosable = !!strategyView && !past && canChoose(read)
   // otto/mamoru#634: neither is known before its own reads are in (or gave up).
-  const fundsRead = !!f || liveDown
-  const strategyRead = !strategiesOn || (fundsRead && !strategy.isPending && !ops.isPending)
+  const fundsRead = !!read || liveDown
+  const strategyRead = !strategiesOn || (fundsRead && !strategy.isPending && !opsPending)
   const notice = homeNotice({
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
@@ -2492,28 +2513,28 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // The renewal's own dialog opens by itself: not over a recovery the owner has to cancel, nor before that is known. Once open
   // it stays, or a passkey answer on its way would be lost.
   const signWaits = notice === 'recovery' || (notice === 'security' && ownersFirst(security.sec))
-  const ownersPending = !sessionData || security.pending || recoveries.isLoading
+  const ownersPending = !sessionRead || security.pending || recoveries.isLoading
   const renewOpen = renewAsked && dialog === null && !example && (renewShown.current || !(signWaits || ownersPending))
   // After the commit: a render React throws away has shown nothing.
   useLayoutEffect(() => {
     renewShown.current = renewOpen
   }, [renewOpen])
   const signPos = { i: 1, n: cases.length }
-  const signBanner = !f || !signs ? null : signFirst === 'approval' ? (
-    <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
+  const signBanner = !read || !signs ? null : signFirst === 'approval' ? (
+    <ApprovalRow key={approvalRowKey(read.approval!)} approval={read.approval!} onOpen={openApproval} pos={signPos} />
   ) : signFirst === 'stopped' ? (
     <StoppedRow onRestart={start} pos={signPos} />
   ) : signFirst === 'one' ? (
     <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
   ) : null
   // Start stays mounted while another case holds the band, hidden, so a prepared Start is not lost when one comes first.
-  const startRow = f && canStart ? <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} pos={signs && signFirst === 'start' ? signPos : null} /> : null
+  const startRow = read && canStart ? <StartRow accountKey={accountKey} funded={hasMoney(read)} one={one} pos={signs && signFirst === 'start' ? signPos : null} /> : null
   // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
-  const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signs && signFirst === 'leave' ? signPos : null} /> : null
+  const leaveCard = read && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signs && signFirst === 'leave' ? signPos : null} /> : null
 
   const strategiesNotice = notice === 'strategies' && tab === 'portfolio' ? <StrategiesNotice onOpen={() => setStage('portfolio')} /> : null
   const securityNote = (notice === 'security' || notice === 'backup') && security.sec?.known ? <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} act={sessionData?.readOnly !== true} /> : null
-  const strategyAt = choosable && !ops.isPending ? strategyNow(strategyView, f, opList) : null
+  const strategyAt = choosable && !opsPending ? strategyNow(strategyView, read!, opList) : null
   // The history is not polled between two steps of a change: each reading of the account asks for it again until it ends.
   const changing = !!strategyAt && strategyAt.state !== 'set'
   useEffect(() => {
@@ -2533,7 +2554,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const latestAt = ops.isSuccess ? (histRows.reduce<string | null>((a, r) => (a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
-    if (!ops.isSuccess) return
+    if (!ops.isSuccess || opsKept) return
     // Opening History clears its dot; the first read with no record is the baseline, so a first visit shows no dot. An
     // empty history is seen as of the epoch (never the device clock, which may run ahead): its first row brings the dot.
     const at = latestAt ?? new Date(0).toISOString()
@@ -2542,14 +2563,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       writeHistorySeen(accountKey, at)
       setSeenAt(at)
     }
-  }, [tab, latestAt, seenAt, ops.isSuccess, accountKey])
+  }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || lostSends.checking(accountKey, 'transfer') }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
-  // otto/mamoru#520: the visitor's example account is this page with the visitor's header (the greeting, OPEN ACCOUNT).
-  const exampleFrame = useExampleFrame()
   // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no actions, banners, notices or signatures.
   const quiet = tab === 'stats' || !!exampleFrame
   const engineStatusShown = whole ? shownStatus(plan, whole.f, rejoin) : null
@@ -2566,7 +2585,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // A failed owner operation still to approve again: the owner's last one of its kind (by the order they were sent, the
   // sequence in "own-<n>-…", never by when their state last changed), from the last 7 days. One note per kind.
   const lastOwn = new Map<string, OpView>()
-  for (const o of opList) {
+  // otto/mamoru#682: not from the last visit's history: what failed then may be done by now.
+  const opsNow = opsKept ? [] : opList
+  for (const o of opsNow) {
     const n = ownSeq(o.opId)
     if (n === null) continue
     const prev = lastOwn.get(o.kind)
@@ -2578,9 +2599,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     const op = r.entry.op
     return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
-  const stuck = f?.progress?.bridge && bridgeStuck(f.progress.bridge) ? f.progress.bridge : null
+  const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
   // otto/mamoru#202 (withdraw_tiers): the withdrawal the owner signed, in the notice area while it settles.
-  const tierWithdrawal = withdrawTiersOn ? withdrawInFlight(opList) : null
+  const tierWithdrawal = withdrawTiersOn ? withdrawInFlight(opsNow) : null
   const note = (key: string, body: ReactNode, testid = 'frame-note') => (
     <div key={key} className="wc-note" data-testid={testid}>
       {body}
@@ -2602,9 +2623,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ),
     ...(tierWithdrawal ? [note(`w:${tierWithdrawal.opId}`, <><span className="wc-note-k">{tierCopy.noteKicker(tierWithdrawal.state === 'confirmed')}</span><WithdrawProgress op={tierWithdrawal} /></>, 'withdraw-note')] : []),
     ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
-    ...(unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
+    ...(read && unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
     // otto/mamoru#516: the note goes only while the band shows the restart, so there is always exactly one restart.
-    ...(f && canRestart && !(signs && signFirst === 'stopped')
+    ...(canRestart && !(signs && signFirst === 'stopped')
       ? [
           note(
             'stopped',
@@ -2634,11 +2655,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#634: the band and Withdraw arrive with reads of their own; until those are in, the tab keeps the room and the
   // buttons it had on the last visit. Withdraw is off until there is something it can act on, as with a past reading.
   const wrap = useRef<HTMLDivElement>(null)
-  const settled = !!sessionData && fundsRead && strategyRead && !ownersPending && !ops.isPending
+  const settled = fundsRead && strategyRead && !ownersPending && !opsPending
   const readActions = headActions({ tab, example, empty, noWithdraw })
   const look = useLastLook({ accountKey, tab, settled, live: !liveDown && !security.failed && !recoveries.isError && !strategy.isError, head: readActions, wrap })
   const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
-  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
+  // Over a quarter of an hour old, what was kept says so, in the line that is there anyway: nothing under it moves.
+  const keptAgo = kept && !past && Date.now() - funding.dataUpdatedAt > SAY_AGE_MS ? homeCopy.pastReading(agoText(new Date(funding.dataUpdatedAt).toISOString())) : undefined
+  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} sub={keptAgo} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).
   const exampleNote = example ? (
     <div className="wc-notes frame-notes" data-testid="example-frame">
@@ -2660,7 +2683,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     <>
       <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
       {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card. */}
-      {f && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
+      {read && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
       {frameNotes.length ? (
         <div className="wc-notes frame-notes" data-testid="frame-notes">
           {frameNotes}
@@ -2769,27 +2792,35 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           while it was away (#235's glow) survive a tab switch. */}
       {tab === 'history' && (example || historyNone) ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
       <div className="tab-history" hidden={tab !== 'history' || example || historyNone} data-testid="tab-history">
-        <History ops={opList} {...(choices ? { choices } : {})} onRetry={retry} loaded={ops.isSuccess && (!strategiesOn || !strategy.isPending)} pending={ops.isPending || (strategiesOn && strategy.isPending)} live={noPositions ? null : (plan?.id ?? null)} />
+        <History ops={opList} {...(choices ? { choices } : {})} onRetry={retry} loaded={ops.isSuccess && !opsKept && (!strategiesOn || !strategy.isPending)} pending={ops.isPending || (strategiesOn && strategy.isPending)} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
 
       {f && s ? (
         <>
           <Modal open={dialog === 'add'} onClose={() => setDialog(null)} title={homeCopy.add}>
-            <DepositDetails
-              address={f.address}
-              capUsdc={f.source === 'chain' && !f.chainRead?.capKnown ? undefined : f.capUsdc}
-              onConfirmed={() => {
-                // otto/mamoru#191: no Sent screen to close by hand. Base confirmed (and said so): close, read the balance now.
-                setDialog(null)
-                void qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) })
-              }}
-            />
+            {/* The address to send to is always one read in this visit (otto/mamoru#682). */}
+            {read ? (
+              <DepositDetails
+                address={read.address}
+                capUsdc={read.source === 'chain' && !read.chainRead?.capKnown ? undefined : read.capUsdc}
+                onConfirmed={() => {
+                  // otto/mamoru#191: no Sent screen to close by hand. Base confirmed (and said so): close, read the balance now.
+                  setDialog(null)
+                  void qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) })
+                }}
+              />
+            ) : (
+              // About as tall as what comes, so the sheet does not move when it does.
+              <div className="h-[33rem] overflow-hidden">
+                <TabSkeleton />
+              </div>
+            )}
           </Modal>
           <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn && s.held === 0n ? savingsMax(f) : null} />
           <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />
           <StartDialog accountKey={accountKey} s={s} open={dialog === 'start'} onClose={() => setDialog(null)} />
-          {f.approval && f.active && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || f.approval.paused || f.approval.expired || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (
+          {f.approval && asked && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || f.approval.paused || f.approval.expired || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
             f.approval.upgrade && isMultichainTarget(f.approval.upgradePolicy) && !isVaultMove(f.approval) ? (
