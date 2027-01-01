@@ -17,6 +17,7 @@ import { checkPossession, checkRegistration } from '../auth/registration.ts'
 import { backupFlagsOf, decodeB64url } from '../auth/webauthn.ts'
 import { secondMethodRequired } from '../ops-flags.ts'
 import { credentialOnRecovery, credentialOnSecondPasskey } from '../recovery/binding.ts'
+import { signupsClosed } from './signups.ts'
 import { PENDING_TTL_MS, insertPending, pendingByCredential, pendingOfUser, pendingView, secondMethod } from './second-method.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
@@ -38,8 +39,12 @@ const notRegistered = (c: Context, why: string) => {
 }
 
 // The challenge navigator.credentials.create() must carry: single use, 5 minutes, bound to this host. Stores nothing.
+// otto/mamoru#667: none while sign-ups are closed, so no passkey is made for an account that cannot be opened. One given
+// out before they closed still works for its 5 minutes: the gate keeps room for it (SIGNUPS_KEPT).
 onboarding.post('/challenge', async (c) => {
   const rpId = new URL(c.req.url).hostname
+  const env = envOfHostname(rpId)
+  if (env && (await signupsClosed(c.env.DB, env, c.var.now()))) return apiError(c, 503, 'Sign-ups are closed for now.', 'ONB_SIGNUPS_CLOSED')
   const body: SignInChallenge = { ...(await issueChallenge(c.var.settings.sessionSecret, rpId, c.var.now(), 'register')), rpId }
   return c.json(body)
 })

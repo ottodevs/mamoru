@@ -216,6 +216,8 @@ const envHint = envHintParam === 'prod' || envHintParam === 'beta' ? envHintPara
 const withdrawTiers = param('withdrawtiers')
 // ?visitor (dev only, otto/mamoru#520): the visitor_example flag on; with &fresh, the visitor's four tabs (no account).
 const visitorOn = param('visitor')
+// ?signupsclosed (dev only, otto/mamoru#667): no new account can be opened; with &fresh, the first card says so.
+const signupsClosedOn = param('signupsclosed')
 // ?kitcopy (dev only, otto/mamoru#490): the recovery_kit_copy flag on, for the config (before an account) and the session.
 const kitCopyOn = param('kitcopy')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
@@ -646,7 +648,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 }
 
 export const fixtureClient: ApiClient = {
-  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
+  config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(signupsClosedOn ? { signupsClosed: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
   session: () => delay(liveState.owner ? sessionNow() : null),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
@@ -674,6 +676,7 @@ export const fixtureClient: ApiClient = {
   },
   // otto/mamoru#495: fixtures create the account in one step (no second way in to prove offline).
   secondMethodPending: () => delay(null),
+  signupNotify: () => delay(undefined),
   secondMethodChallenge: () => Promise.reject(new Error('fixtures: no second method')),
   secondMethod: () => {
     liveState.owner = true

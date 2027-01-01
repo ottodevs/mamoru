@@ -2,7 +2,7 @@ import type { AppConfig, OwnerResponse } from '@mamoru/domain'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
-import { useApi } from '../api/client.ts'
+import { ApiRequestError, useApi } from '../api/client.ts'
 import { downloadJson, kitFilename } from '../lib/download.ts'
 import { useKitCopy } from '../lib/kit-copy.ts'
 import { queryKeys, useConfig, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
@@ -12,6 +12,7 @@ import { inPrompt, rememberCredential } from '../lib/passkey-sign.ts'
 import { promptProblemOf, usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { passkeyProblemCopy } from '../components/passkey-problem.tsx'
 import { useScrollLock } from '../lib/scroll-lock.ts'
+import { SignupsClosed, signupsClosedCopy } from '../components/signups-closed.tsx'
 import { PasskeyMark } from '../components/ui.tsx'
 import { isPending } from '../lib/second-method.ts'
 import { SecondWayIn } from './second-way-in.tsx'
@@ -44,6 +45,9 @@ export function CardFrame({ label, testId, children, onClose }: { label: string;
     </div>
   )
 }
+
+/** otto/mamoru#667: the server gave no registration challenge because sign-ups are closed. */
+export const signupsRefused = (e: unknown) => e instanceof ApiRequestError && e.code === 'ONB_SIGNUPS_CLOSED'
 
 export type CreatePhase = 'idle' | 'creating' | 'authorizing' | 'retry'
 
@@ -262,6 +266,16 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
             void qc.invalidateQueries({ queryKey: queryKeys.session })
           }}
         />
+      </CardFrame>
+    )
+  }
+
+  // otto/mamoru#667: said before the passkey prompt. Whoever is past it (a passkey in hand, an account) goes on as before,
+  // so not until it is known whether a passkey waits here for its second way in.
+  if (!created && !owner.isPending && !waiting.isLoading && (config.data?.signupsClosed || signupsRefused(ready.error) || signupsRefused(owner.error))) {
+    return (
+      <CardFrame label={signupsClosedCopy.title} testId="onboarding" onClose={onClose}>
+        <SignupsClosed signIn={{ label: signInCopy.link, className: CARD_LINK, run: onSignIn }} />
       </CardFrame>
     )
   }

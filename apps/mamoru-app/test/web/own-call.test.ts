@@ -5,8 +5,10 @@ import { guardianStatus, sendGuardianSetup } from '../../src/web/lib/guardian.ts
 import { notOurs, ownCall } from '../own-call.ts'
 
 // The tests that count the client's calls leave out those to an absolute address (own-call.ts). So the client must ask none.
+// One call is not to our API, and is held to its exact address: the email for the landing's list (otto/mamoru#667), which
+// this Worker must never see.
 // Its calls are told apart here by where they come from, whatever their address: the timers of other files are not in `asked`.
-test('the client asks for relative paths only, whatever it is asked', async () => {
+test('the client asks for relative paths only, whatever it is asked, but for the landing\'s list', async () => {
   const from = new AsyncLocalStorage<string[]>()
   const real = globalThis.fetch
   globalThis.fetch = (async (url: string | URL | Request) => {
@@ -22,7 +24,8 @@ test('the client asks for relative paths only, whatever it is asked', async () =
       await from.run(asked, () => ask(...(name === 'guardianStatusOfThePanel' ? ['own-call'] : ['own-call', {}])))
       // The recovery screens' client is only loaded: its paths are in guardian-recovery.test.ts.
       expect([name, asked.length]).toEqual([name, name === 'recovery' ? 0 : 1])
-      for (const url of asked) expect([name, ownCall(url), new URL(url, 'https://own.test').origin]).toEqual([name, true, 'https://own.test'])
+      if (name === 'signupNotify') expect(asked).toEqual(['https://mamoru.lol/api/notify'])
+      else for (const url of asked) expect([name, ownCall(url), new URL(url, 'https://own.test').origin]).toEqual([name, true, 'https://own.test'])
     }
   } finally {
     globalThis.fetch = real
