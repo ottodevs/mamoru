@@ -5,7 +5,7 @@ import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { encodeEventTopics, erc20Abi, toHex, type Hex } from 'viem'
-import { readApproval, type AccountContext, type Address, type ApprovalAnswer, type OpView, type OwnerTxToSign } from '@mamoru/domain'
+import { isOpView, readApproval, type AccountContext, type Address, type ApprovalAnswer, type OpView, type OwnerTxToSign } from '@mamoru/domain'
 import { address, ethereumRegistry } from '@mamoru/registry'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
@@ -146,6 +146,8 @@ const FLOWS: Flow[] = [
   { name: 'a conversion on Ethereum', path: 'eth-convert', prepare: (_, { bo }) => bo.prepareConvert(ctx), kind: 'eth-convert' },
   { name: 'the Safe on Ethereum', path: 'ethereum-sibling', prepare: (_, { bo }) => bo.prepareSibling(ctx), kind: 'ethereum-sibling' },
 ]
+/** What Home sends, and has in the history from its signature on. */
+const HOME = ['activate', 'transfer', 'stop', 'renew']
 /** The operator as it would start from what was last saved, whatever this one has in memory. */
 function saving(w: W): () => Operator {
   const dir = mkdtempSync(join(tmpdir(), 'mamoru-asked-'))
@@ -191,6 +193,8 @@ describe('what came of an approval', () => {
         const answer = await call(f.path, sign(t as OwnerTxToSign))
         // What is taken says whose it is, a move too.
         expect([answer.status, answer.body.prepareId]).toEqual([200, t.prepareId])
+        // The app keeps the answer to what Home sends as a row of the history, where it is one (otto/mamoru#682).
+        if (HOME.includes(f.path)) expect([isOpView(answer.body), answer.body.kind]).toEqual([true, f.kind])
         if (f.usdc !== 0n) expect(sent()).toBeGreaterThan(0)
         for (const d of during) expect([d, kindOf(d)]).toMatchObject([{ state: 'sent', prepareId: t.prepareId }, f.kind])
         if (f.usdc !== 0n) expect(during.length).toBeGreaterThan(0)
