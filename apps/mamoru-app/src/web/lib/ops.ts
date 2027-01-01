@@ -1,5 +1,6 @@
 import type { OpView } from '@mamoru/domain'
 import { formatAmount, shortHex } from './format.ts'
+import { leftAt } from './kept.ts'
 import { usd, usdPlain } from './money.ts'
 import { stepOf } from './moves.ts'
 import { bridgeLine, chainLabel, pairLabel, poolChainId, vaultName } from './positions.ts'
@@ -194,10 +195,8 @@ export const TERMINAL = new Set<OpView['state']>(['confirmed', 'failed'])
 
 /** One of the owner's that nobody saw move in this long is not waited for any more. */
 export const OPEN_MS = 30 * 60_000
-/** When each of those that this browser sent left, by its own clock (lib/at-once.ts withSent): the time of their operation is by Mamoru's, which may be far from it. */
-export const leftAt = new Map<string, number>()
 /** When it last moved: by its operation, and not before it left from here. */
-const movedAt = (o: OpView): number => Math.max(leftAt.get(o.prepareId ?? '') ?? 0, Date.parse(o.updatedAt))
+const movedAt = (o: OpView): number => Math.max(leftAt.get(o.prepareId ?? '')?.at ?? 0, Date.parse(o.updatedAt))
 /**
  * Signed, and not over as far as anybody knows. An operator that starts again says what came of those it had, but not of one that it took more
  * than a day before (apps/mamoru-operator/src/operator.ts start): without an end that one would be on its way for ever. Start that waits for money has none.

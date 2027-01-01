@@ -8,6 +8,7 @@ import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { dashboardV23, dashboardV23TwoVaults, rowanFunding, withStuckTransfer } from '../../src/web/fixtures/money.ts'
 import { rowanAfterMove } from '../../src/web/fixtures/rowan-after.ts'
 import { strategyFunding } from '../../src/web/fixtures/strategies.ts'
+import { outs, withSent } from '../../src/web/lib/at-once.ts'
 import { historyRows, lastLines } from '../../src/web/lib/history.ts'
 import { clearOf, forgetKept, fromKept, hasKept, KEEP_MS, keepAccount, KEPT_KEY, keptShown, onKeptGone, onKeptOver, OPENING_KEY, openKept, openWithout, sessionAgain, setClear, settleKept } from '../../src/web/lib/kept.ts'
 import { LOCK_KEY } from '../../src/web/lib/lock.ts'
@@ -297,14 +298,27 @@ describe('when it goes', () => {
       ['locked elsewhere', () => afterForeignLockChange(visited(), 'locked')],
       ['another account', () => settleKept(session({ accountKey: 'acct_b' }))],
     ]
+    // And when each withdrawal left from here, by this clock.
+    const left = (accountKey = KEY) => withSent([], [{ id: `p-${accountKey}`, accountKey, kind: 'transfer', amountUsdc: '1000000', state: 'sent', at: T0 }])
+    const at = (accountKey = KEY) => outs([op(9, { state: 'submitted', prepareId: `p-${accountKey}`, updatedAt: new Date(T0).toISOString() })], T0)[0]!.at
     for (const [what, go] of ways) {
       setClear(KEY, was)
+      left()
+      expect([what, at()]).toEqual([what, T0])
       await go()
-      expect([what, clearOf(KEY)]).toEqual([what, null])
+      expect([what, clearOf(KEY), at()]).toEqual([what, null, 0])
+    }
+    // The page of the account that is signed in now may have begun: what it has is its own.
+    for (const before of [() => keepAccount(visited(), KEY, lastLines), () => localStorage.clear()]) {
+      before()
+      for (const key of [KEY, 'acct_b']) setClear(key, was), left(key)
+      settleKept(session({ accountKey: 'acct_b' }))
+      expect([clearOf(KEY), at(), clearOf('acct_b'), at('acct_b'), stored()]).toEqual([null, 0, was, T0, null])
     }
     setClear(KEY, was)
+    left()
     settleKept(session())
-    expect(clearOf(KEY)).toEqual(was)
+    expect([clearOf(KEY), at()]).toEqual([was, T0])
   })
 
   test('with a lock, here or in another tab', async () => {

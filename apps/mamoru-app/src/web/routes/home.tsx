@@ -2666,7 +2666,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     const op = r.entry.op
     return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && (lastOwn.get(op.kind)?.opId === op.opId || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, opList)))) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
-  heard.current = heardOf(heard.current, opList, retries.map(({ op }) => op))
+  useEffect(() => {
+    heard.current = heardOf(heard.current, opList, retries.map(({ op }) => op))
+  })
   // otto/mamoru#682: what is on its way out, once its sheet is closed.
   const wayOut = inDialog === 'transfer' ? null : goingOut(opList)
   const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null

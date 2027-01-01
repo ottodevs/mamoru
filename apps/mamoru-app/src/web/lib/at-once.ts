@@ -4,9 +4,10 @@
 // recovery, a recovery file, the permission that Stop takes away.
 import type { FundingView, OpView } from '@mamoru/domain'
 import type { VsIdleView } from '../api/client.ts'
+import { leftAt } from './kept.ts'
 import { inHistory, isOver, ROW, type Answered, type LostSend } from './lost-answer.ts'
 import type { Split } from './money.ts'
-import { laterOnes, leftAt, OPEN_MS, ownSeq, preparedAt, TERMINAL, underWay } from './ops.ts'
+import { laterOnes, OPEN_MS, ownSeq, preparedAt, TERMINAL, underWay } from './ops.ts'
 
 /** The row that stands for an approval until its operation is known: after every other one of the owner's. */
 export const sentId = (prepareId: string): string => `own-${Number.MAX_SAFE_INTEGER}-sent:${prepareId}`
@@ -26,7 +27,7 @@ export function sentRow(l: Pick<LostSend, 'id' | 'kind' | 'at' | 'amountUsdc' | 
 const hasIt = (ops: readonly OpView[], l: LostSend | Answered): boolean => ops.some((o) => o.prepareId === l.id || (l.state === 'answered' && o.opId === l.op.opId))
 /** The history with what is being sent or looked for on top, and what was answered since it was read. */
 export function withSent(ops: readonly OpView[], sends: readonly (LostSend | Answered)[]): readonly OpView[] {
-  for (const l of sends) leftAt.set(l.id, l.at)
+  for (const { id, at, accountKey } of sends) leftAt.set(id, { at, accountKey })
   const rows = sends.filter((l) => inHistory(l.kind) && !hasIt(ops, l))
   return rows.length ? [...rows.map((l) => (l.state === 'answered' ? { ...l.op, prepareId: l.id } : sentRow(l))), ...ops] : ops
 }
@@ -103,7 +104,7 @@ export function outs(ops: readonly OpView[], now: number = Date.now()): Out[] {
     if (o.kind !== 'transfer' || ownSeq(o.opId) === null || !o.amountUsdc || !(o.state === 'confirmed' || underWay(o, now))) return []
     const amount = BigInt(o.amountUsdc) + BigInt(o.feeUsdc ?? 0)
     if (o.block != null) return [{ amount, at: 0, block: o.block }]
-    return o.state === 'confirmed' ? [] : [{ amount, at: leftAt.get(o.prepareId ?? '') ?? 0 }]
+    return o.state === 'confirmed' ? [] : [{ amount, at: leftAt.get(o.prepareId ?? '')?.at ?? 0 }]
   })
 }
 const sum = (xs: Out[]): bigint => xs.reduce((a, o) => a + o.amount, 0n)

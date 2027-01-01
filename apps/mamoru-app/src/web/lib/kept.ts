@@ -81,6 +81,8 @@ export const clearOf = (accountKey: string): Reading | null => clear.get(account
 export function setClear(accountKey: string, r: Reading | null): void {
   if (r) clear.set(accountKey, r)
 }
+/** When each of those that this browser sent left, by its own clock (lib/at-once.ts withSent): the time of their operation is by Mamoru's, which may be far from it. */
+export const leftAt = new Map<string, { at: number; accountKey: string }>()
 
 /** What the page was opened with: where each read is in the cache, and when it was made. */
 let opened: Partial<Record<KeptRead, { at: number; queryKey: readonly unknown[] }>> = {}
@@ -104,6 +106,7 @@ const dropKept = (): void => drop(KEPT_KEY)
 export function forgetKept(): void {
   dropKept()
   clear.clear()
+  leftAt.clear()
 }
 
 /** One read of the copy is over: it alone goes from it, unless another tab has kept a newer one, also while this one was making its own. */
@@ -263,8 +266,10 @@ export function keepAccount(qc: QueryClient, accountKey: string, lines: ((ops: r
 /** Once the session of this visit is read: what was kept for no one, for another account, or beside a support view, goes. */
 export function settleKept(session: SessionView | null): void {
   const k = readKept()
-  if (k && (!session || session.readOnly || session.accountKey !== k.accountKey)) forgetKept()
+  if (k && (!session || session.readOnly || session.accountKey !== k.accountKey)) dropKept()
+  // The page of this account may have begun: what it has noted is its own.
   for (const key of clear.keys()) if (key !== session?.accountKey) clear.delete(key)
+  for (const [id, l] of leftAt) if (l.accountKey !== session?.accountKey) leftAt.delete(id)
 }
 
 /**

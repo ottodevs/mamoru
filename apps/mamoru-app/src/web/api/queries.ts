@@ -34,15 +34,23 @@ export const queryKeys = {
  * changes, and drops the one on its way: the one in its place counts (after a second time the first one is told that it was dropped).
  */
 export async function readNow(qc: QueryClient, queryKey: readonly unknown[]): Promise<boolean> {
-  // How many came, not when: one that fails can end in the millisecond of the one before it.
-  const count = () => qc.getQueryState(queryKey)?.dataUpdateCount ?? 0
-  const before = count()
-  await qc.refetchQueries({ queryKey, exact: true })
-  for (;;) {
-    if (count() > before) return true
-    const q = qc.getQueryCache().find({ queryKey, exact: true })
-    if (q?.state.fetchStatus !== 'fetching' || !q.promise) return false
-    await q.promise.catch(() => undefined)
+  const cache = qc.getQueryCache()
+  const mine = () => cache.find({ queryKey, exact: true })
+  // That one came, and not when: one that fails can end in the millisecond of the one before it. What this page writes in its place is none.
+  let came = false
+  const off = cache.subscribe((e) => {
+    if (e.type === 'updated' && e.action.type === 'success' && !e.action.manual && e.query === mine()) came = true
+  })
+  try {
+    await qc.refetchQueries({ queryKey, exact: true })
+    for (;;) {
+      if (came) return true
+      const q = mine()
+      if (q?.state.fetchStatus !== 'fetching' || !q.promise) return false
+      await q.promise.catch(() => undefined)
+    }
+  } finally {
+    off()
   }
 }
 
