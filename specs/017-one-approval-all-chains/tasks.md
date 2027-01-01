@@ -27,10 +27,10 @@ reviewer per round, recorded with `bun run verdict`.
   (spec open question 1), how the registry answers `attest` for a record the Safe already attested, and that the
   module's set-engine postcondition covers what `MamoruMigrationCheck.assertMigrated` checks.
   Must not: add the module to any package outside `contracts/owner-ops/test`.
-- **T2 Validator on forks.** Done: `results/t2-validator-forks.md`. OA-01 to OA-08, OA-11, OA-13, OA-20, OA-33, OA-34.
-  `contracts/owner-ops/src/Safe7579MultiChainValidator.sol`, its fork tests on the three chains and the ERC-7562 trace.
+- **T2 Validator on forks.** Done: `results/t2-validator-forks.md`. OA-01 to OA-08, OA-11, OA-13, OA-20, OA-33, OA-34, OA-37.
+  `contracts/owner-ops/src/Safe7579MultiChainValidator.sol`, its fork tests on the three chains, how an approval ends, and the ERC-7562 trace.
   It replaces r1's `MamoruOwnerOps`, which is not written. Left for T2b: the CREATE2 deploy script with an `EXPECTED`
-  address check and a pinned build. Must not: add storage, an owner or a pause to the validator, or deploy it.
+  address check and a pinned build. Must not: add storage beyond the epoch, an owner or a pause to the validator, or deploy it.
 - **T3 Set engine and recovery through an approval, on forks.** OA-12, OA-13, OA-27, OA-28. OAS-24, OAS-25, OAS-25c,
   OAS-26, OAS-26c. Today's Start, Stop and cancel-recovery batches as an operation's calls, with a real V4 session and a
   signed, unsent ENABLE payload. T2 covers removing one session only. Must not: change V4.
@@ -39,13 +39,14 @@ reviewer per round, recorded with `bun run verdict`.
 
 - **T4 Account package.** OA-03 to OA-06, OA-22, OA-32. OAS-48. `packages/account/owner-ops`: leaves, tree, typed data,
   digest, export format, and parity tests against Solidity. Must not: import any new dependency.
-- **T4b Install.** OA-20. OAS-44, OAS-45. The batch for existing accounts and the setup contract for new ones, with the
-  address of a new account computed and checked on forks. Must not: change the address or setup of an existing account.
+- **T4b Install.** OA-20, OA-35. OAS-44, OAS-45. The batch for existing accounts and the setup contract for new ones, with the
+  registry, attesters and threshold compared before and after, and the address of a new account computed and checked on forks. Must not: change the address or setup of an existing account.
 - **T5 Wallet checks.** OA-21. OAS-80, OAS-81, recorded in `results/`. Must not: enable wallet owners on the validator
   before MetaMask and Rabby pass; Coinbase Wallet stays on per-chain transactions until it passes.
 - **T6 App, Worker and operator.** OA-15, OA-17 to OA-20, OA-28 to OA-31. OAS-26b, OAS-40 to OAS-47. The owner-operation
   flow, the D1 tables, `checkOwnerOp`, per-chain leg submission and verification, Stop on every chain (legs and
-  per-chain transactions for V4 remotes), `incrementNonce` in every ordinary Stop and owner change, export and
+  per-chain transactions for V4 remotes), `revokeAll` in every ordinary Stop, owner change and install, and the Worker's refusal of one without
+  it (OA-35), the handling of legs that others land or spend (OA-36), export and
   `scripts/walkaway/owner-ops-submit.html`, the sibling rule for changed owners, and `optionalChains` widened to the
   account's chains for the per-chain fallback. Behind an `/ops` flag, off by default. New screens or copy need the owner's and the product lead's OK before
   merge. Must not: remove today's per-chain flows (they stay the fallback, OA-20), or enable the flag for any account.

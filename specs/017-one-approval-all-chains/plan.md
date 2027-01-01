@@ -22,14 +22,14 @@ In the rest of this plan and in the app's records, a **leg** is one chain's oper
 
 ## The validator
 
-`contracts/owner-ops/src/Safe7579MultiChainValidator.sol`. Solidity 0.8.28, no constructor arguments, no storage, CREATE2
-through the canonical deterministic deployer. 3.5 KB of runtime code.
+`contracts/owner-ops/src/Safe7579MultiChainValidator.sol`. Solidity 0.8.28, no constructor arguments, one epoch
+per account as its only storage, CREATE2 through the canonical deterministic deployer. 4.1 KB of runtime code.
 
 ```text
 EIP712Domain(string name,string version,address verifyingContract)       // "Safe Multichain Approval", "1"; no chainId
 MultiChainApproval(bytes32 merkleTreeRoot,uint48 validAfter,uint48 validUntil)
 
-leaf      = EntryPoint v0.7 userOpHash                                   // covers the account and the chain id
+leaf      = keccak256(abi.encode(LEAF_TYPEHASH, userOpHash, epochOf[account]))   // userOpHash: account and chain id
 signature = uint8 depth ‖ uint48 validAfter ‖ uint48 validUntil ‖ bytes32[depth] proof ‖ Safe signatures
 ```
 
@@ -38,13 +38,19 @@ the validator's address from the top 160 bits of the nonce and, if it is install
 `Safe.execTransactionFromModule`. So the validator's `msg.sender` is the Safe, and the `userOpHash` is the EntryPoint's.
 The validator then:
 
-1. refuses an operation whose `sender` is not the caller, and any lane but 0 (OA-07);
+1. refuses an operation whose `sender` is not the caller, and any nonce but its own, lane 0 (OA-07);
 2. reads depth and window, and refuses a window that is not bounded (OA-06);
-3. hashes the leaf up the proof to the root;
+3. hashes the operation with the account's epoch into the leaf, and the leaf up the proof to the root;
 4. checks the layout of the Safe signatures against the Safe's threshold (OA-02a);
-5. calls `Safe.checkSignatures(keccak256(preimage), preimage, signatures)` and returns the window to the EntryPoint.
+5. calls `Safe.checkSignatures(keccak256(preimage), preimage, signatures)`;
+6. sets the epoch to `keccak256(epoch ‖ the operation's signature)` and returns the window to the EntryPoint (OA-08).
 
-Every refusal is `SIG_VALIDATION_FAILED`, never a revert, so an operation can be simulated. It reads no clock (ERC-7562).
+Every refusal is `SIG_VALIDATION_FAILED`, never a revert, so an operation can be simulated. An owner contract that runs out
+of gas reads as a refusal too: `AA24` with a tight `verificationGasLimit` can mean gas. A simulation with a dummy signature
+misses the epoch's write (5,000 gas, 22,100 the first time). Validation reads no clock (ERC-7562).
+
+`revokeAll()` sets the caller's epoch to `keccak256(epoch, blockhash(block.number - 1), block.timestamp, account)`. The app
+reads `epochOf` on every chain when it builds a tree, and builds it again if one changed before the prompt.
 
 What is not in the contract, and who does it: building each chain's calldata, checking every leaf (OA-32), simulating, and
 reading the result back (OA-23). These are the app's, the Worker's and the operator's, below.
@@ -52,7 +58,7 @@ reading the result back (OA-23). These are the app's, the Worker's and the opera
 ### Cost
 
 Measured in `results/t2-validator-forks.md`. The operation has `maxFeePerGas` 0, so the EntryPoint asks the account for
-nothing and the relayer pays its own `handleOps` transaction: about 210,000 gas to add a signer with a passkey, against
+nothing and the relayer pays its own `handleOps` transaction: about 216,000 gas to add a signer with a passkey, against
 122,000 for today's Safe transaction. Public bundlers do not take an operation without a fee; the relayer and the export
 call `handleOps` directly, as the operator already does for sessions.
 
@@ -71,7 +77,7 @@ submission, a timeout reconciles the same leg, `failed` needs proof.
 ### Flow
 
 1. The app asks the Worker to prepare an operation from typed arguments (for example "add this key").
-2. The Worker reads each chain (owners, nonce, validator installed, live sessions), builds each chain's operation and the
+2. The Worker reads each chain (owners, nonce, epoch, validator installed, live sessions), builds each chain's operation and the
    tree, with the window of OA-06, and stores it as `prepared`.
 3. The app rebuilds every leaf itself (OA-32), shows the operation in plain words and asks for one approval: a passkey
    assertion with the digest as challenge, or `eth_signTypedData_v4` for a wallet. A threshold of 2 asks the second
@@ -131,22 +137,29 @@ chain. Spec 014 already brings Monad money home, so few remotes would remain to 
 
 ## Installing the validator
 
-Safe7579 asks the ERC-7484 registry about a module when it installs it, and never again. Nobody has attested this
-validator, so both ways in have to deal with that. Each is a fork test.
+Safe7579 asks the ERC-7484 registry about a validator when it installs it, and never again (an executor is asked about on
+every execution too, so the registry must not stay off). Nobody has attested this validator, so both ways in have to deal with that. Each is a fork test.
 
 - **An existing account** (Base, Ethereum siblings, design-C Safes): one owner transaction per chain, a `MultiSend` of
   calls of the Safe to itself: `setRegistry(0, [], 0)`, `installModule(1, validator, "")`, `setRegistry(registry,
-  attesters, 1)`. The registry is off only inside that batch and no third party takes part. It is folded into the next
+  attesters, threshold)`, and then `validator.revokeAll()`. The last one is not optional: every account starts at epoch 0,
+  so an approval signed before the install would work after it, and a reinstall would bring back the ones from before the
+  uninstall. The registry is off only inside that batch and no third party takes part. It is folded into the next
   owner transaction on that chain (a migration, the sibling setup of #309, a policy renewal), or is one step of its own.
-  The attesters passed back are the ones the account should trust (OA-27).
+  Whoever builds the batch
+  chooses the attesters it puts back, so the Worker reads the registry, the attesters and the threshold before, and
+  refuses a batch that leaves others, unless the change is the operation itself (OA-27).
   - The path the engine's policies use today also works (register the module, trust the Safe itself, self-attest,
     install). It is not the default: a registration names a resolver, anyone can make the first one, and a hostile
     resolver would block the attestation.
 - **A new account:** the launchpad's `addSafe7579` always sets the registry with the Rhinestone attester, so a setup with
   the validator reverts there. The setup instead delegatecalls a small contract that enables Safe7579 and calls
-  `initializeAccount` with both validators and no registry, as `MamoruRemoteInit` does for V4 remotes. The tests carry a
+  `initializeAccount` with both validators and no registry, as `MamoruRemoteInit` does for V4 remotes, and then
+  `setRegistry` with the registry and its attesters, all inside `Safe.setup`. It does not call `revokeAll`: an approval that
+  creates the account has to name its epoch, 0, and changes it in the same operation. The tests carry a
   helper for it; the production one is part of T4b. It changes the address of new accounts only.
-- **Taking it out:** `uninstallModule`, one ordinary owner transaction per chain, with Mamoru off. Sessions go on.
+- **Taking it out:** `uninstallModule` and `revokeAll`, one ordinary owner transaction per chain, with Mamoru off. Sessions
+  go on.
 - An account without the validator on some chain still works: those legs fall back to today's per-chain Safe
   transaction, and the app counts the prompts honestly.
 

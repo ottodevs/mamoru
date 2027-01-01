@@ -32,7 +32,8 @@ Failure kinds: **theft** (someone moves the user's money), **freeze** (money sta
 Shared by every account and with no public audit matched to its deployed code: the V4 stack (reviewed in house, spec
 010 T5) and the new validator. T0 matched Safe7579, SmartSession, OwnableValidator, the shared signer and the recovery
 module to audited commits (rows above; method and commits in `results/t0-read-only.md`). The validator is the one this
-spec adds, so it is small on purpose: 3.5 KB, one entry point, no storage, and an external audit before mainnet.
+spec adds, so it is small on purpose: 4.1 KB, one entry point and `revokeAll`, one epoch per account as storage, and an external audit before
+mainnet.
 
 ## Off chain
 
@@ -67,7 +68,7 @@ Adding the validator adds no JavaScript dependency. Its typed data is built with
 | Candidate | Why not now |
 |---|---|
 | Candide's multichain module as is | it wants the fallback-handler slot that Safe7579 holds; we port its check into a validator |
-| r1's closed-list module (`MamoruOwnerOps`) | a target of 12 KB against 3.5, its own nonce and execution, and its list held "add an owner", which is already full control (spec, "What r2 replaces") |
+| r1's closed-list module (`MamoruOwnerOps`) | a target of 12 KB against 4.1, its own nonce and execution, and its list held "add an owner", which is already full control (spec, "What r2 replaces") |
 | SmartSession ENABLE across chains | Safe7579's owner path wraps the hash in a SafeMessage bound to the chain; production keeps no ENABLE signatures (`no-enable-mode.test.ts`) |
 | A validator that signs ENABLE payloads (ERC-1271) | a general message signer for the account; ours refuses every message (OA-33) and carries the enable as a call |
 | Coinbase-style replay in order without a chain id | a replay by index removed a different owner on another chain (Code4rena 2024 H-01) |

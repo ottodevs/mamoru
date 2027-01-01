@@ -25,10 +25,14 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-05 ✓ | a valid approval | the submitter changes the calls, a gas limit, the fee, the proof or the window | refused | OA-02, OA-03a |
 | OAS-06 ✓ | a leg already executed | it is sent again; or the operation is sent for a Safe not listed | refused | OA-07, OA-03 |
 | OAS-07 ✓ | the approving owner was removed by an ordinary Safe transaction after signing | the leg is sent | refused | OA-04b |
-| OAS-09 ✓ | an approval before or past its window; one with a window over 24 hours; one with `validUntil` 0, alone or with `validAfter` 0; one with `validUntil < validAfter` | sent | all refused | OA-06 |
-| OAS-10 ✓ | a slot with `v` 1, even when the hash is approved on the Safe; a byte after the signatures; no signatures; a cut or too deep proof | sent | refused, without a revert | OA-02a |
+| OAS-09 ✓ | an approval before or past its window; one with a window over 24 hours; one with `validUntil` 0, alone or with `validAfter` 0; one with `validUntil < validAfter` | sent | all refused; a window of exactly 24 hours runs at both ends | OA-06 |
+| OAS-10 ✓ | a slot with `v` 1, even when the hash is approved on the Safe, or `v` 31 or 32; bits above the owner's address; bytes before, between or after the signatures; no signatures; a cut or too deep proof | sent | refused, without a revert; the Safe itself takes several of them | OA-02a |
 | OAS-10c ✓ | the same signed operation on another lane; a second approval with a nonce that another one used | sent | refused | OA-07 |
-| OAS-12 ✓ | the Safe raised its nonce for the validator | a pending leg is sent | refused | OA-08 |
+| OAS-12 ✓ | a hidden tree: an operation for each of the next 12 nonces, in a window 90 days away, and one for each guess at the next epoch | an approved operation lands, or fails after validation; or the Safe calls `revokeAll` in a Stop | nothing of the tree runs, at any nonce; with `incrementNonce` alone, the next one runs | OA-08, OA-35 |
+| OAS-12b ✓ | two operations of one approval for the same chain | sent in one bundle; sent one after the other | the bundle is refused; the second is refused | OA-08 |
+| OAS-12c ✓ | an approval signed before the install; one signed before an uninstall | installed again, with and without `revokeAll` | refused with it; runs without it | OA-08, OA-35 |
+| OAS-12d ✓ | a tree signed when the next epoch was already known (one block before `revokeAll`, or after another signed operation) | both land | it runs, and the next operation ends it | OA-08 |
+| OAS-12e ✓ | an operation with another validator's nonce, or from another account at the same epoch | given to the validator directly | refused | OA-02, OA-07 |
 | OAS-13 | a recovery finalized on Monad only, during a pending "remove owner" | the pending legs are sent | Base and Ethereum succeed, Monad refused; the operation shows partial and the signer is not shown removed while it owns the Monad Safe | OA-04b, OA-17, OA-18 |
 
 ## Operations
@@ -44,9 +48,9 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-25c | a Safe that trusts the Rhinestone attester | set engine | after the leg, the Safe trusts only itself and has a live attestation of each listed policy and of the OwnableValidator with type 7 | OA-27 |
 | OAS-26 | an active session and a signed, unsent ENABLE payload on one fork | Stop | both dead: no live id, and the ENABLE payload fails its nonce | OA-13 |
 | OAS-26b | a variant with a V4 remote on Monad (no validator) | Stop on the app | the screen lists the legs and one owner transaction for the remote; stopped only when the three read back no live id | OA-29, OA-31 |
-| OAS-26c | a pending set-engine authorization | the owner stops with an ordinary Safe transaction | the nonce moved; the pending set engine is refused | OA-28 |
+| OAS-26c | a pending set-engine authorization | the owner stops with an ordinary Safe transaction | the epoch changed; the pending set engine is refused | OA-28 |
 | OAS-26d | a Safe with no live session | Stop | the leg succeeds with no SmartSession call | OA-13 |
-| OAS-28 ✓ | the validator's bytecode | inspected | no storage, owner, admin, pause or upgrade path; same code and address on the three forks | OA-11 |
+| OAS-28 ✓ | the validator's bytecode | inspected | no storage but the epoch, no owner, admin, pause or upgrade path; same code and address on the three forks | OA-11 |
 | OAS-29 ✓ | the owner uninstalls the validator with an ordinary Safe transaction | a pending leg is sent; a session operation is sent | the first is refused, the second runs | OA-02, threats |
 | OAS-30 ✓ | a session key's signature, in either form | sent as an approval | refused; and sessions run before and after an approval | OA-02 |
 | OAS-31 ✓ | an approval's signature given to ERC-1271 | `isValidSignature` | refused | OA-33 |

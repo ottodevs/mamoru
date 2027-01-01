@@ -8,7 +8,7 @@ change. The risk of each dependency is in [`dependencies.md`](dependencies.md).
 A bug in `Safe7579MultiChainValidator` that lets a forged or replayed approval through gives an attacker any call on every
 account that installed it. This is the risk the rest of the spec is sized around:
 
-- The validator is small: 3.5 KB, one entry point, no storage, no admin.
+- The validator is small: 4.1 KB, one entry point and `revokeAll`, one epoch per account as storage, no admin.
 - The owner check is the Safe's own (`checkSignatures`); replay and the window are the EntryPoint's. Neither is new code.
 - The fork suite covers every refusal, and each check in the contract has a test that fails without it
   (`results/t2-validator-forks.md`).
@@ -25,15 +25,21 @@ account that installed it. This is the risk the rest of the spec is sized around
 | Compromised front | can ask for a harmful owner transaction, one prompt per chain | one prompt reaches every chain, with any call in it, and neither a passkey nor a wallet shows which | the Worker rebuilds every leaf from the typed arguments and compares the root before it accepts a signature (OA-32), as `checkBuilt` does today. That stops the relayer, not an attacker who sends the operation alone: the front itself stays the thing to protect |
 | Compromised Worker | can build and accept a harmful operation | the same, on every chain | the app rebuilds every leaf with its own reads (OA-32), which helps only while the Worker does not serve a changed app; ops alert on any approval whose root is not in the operation record |
 | A harmful leaf hidden for another chain | n/a | each chain sees only its own leaf, so nothing on Base shows a bad Monad leaf (Candide's K-02) | the app and the Worker rebuild every leaf, not only the count or the first (OA-32) |
-| Stolen approval (the signed bytes leak before they land) | a stolen Safe signature runs that one transaction | it runs the operations in its tree, as signed, once each, until the window ends | nothing in it can be changed (OA-03a); at most a day wide (OA-06); raising the nonce voids it (OA-08) |
-| Post-dated approval | n/a | a compromised front can set `validAfter` in the future so the window opens later | the window is at most 24 hours wide (OA-06); raising the nonce voids it (OA-08) |
+| A hidden tree: one blind prompt signs an operation for each of the next nonces, in a window months away | n/a: a Safe transaction hash is one transaction at one nonce | the next operation on a chain, or `revokeAll`, ends all of it there, whatever its nonces or dates; until then it is good. Raising the nonce alone does not end it | the epoch (OA-08), `revokeAll` in every other owner transaction (OA-35). Not ended: a chain nothing has touched since, and a chain where the account does not exist yet (spec, "How an approval ends") |
+| The signed bytes are public after the first leg | a Safe signature is public once it lands, and spent | anyone can rebuild and land the other legs, as signed, until the window ends; or land one that fails and spend it | nothing in them can be changed (OA-03a); the app simulates all before it sends one, sends them together, and asks again for a chain whose leg was spent (OA-36) |
+| A leg that creates its account, after someone else created it | n/a | anyone can create the Safe through the factory; the leg then fails (`AA10`) and takes nothing | a new approval for that chain |
+| Post-dated approval | n/a | a compromised front can set `validAfter` in the future: the window limits its width, not its date | ended by the epoch like any other (OA-08); the Worker refuses a window that does not start now (OA-06) |
 | Engine change signed blind | the owner signs a Safe tx hash | the owner signs a root | the Worker checks the sessions and policies of the batch off chain, as today (`checkBuilt`) |
-| A pending set-engine after an ordinary Stop | n/a | a set-engine approval signed before a Stop sent another way could start the engine again | every such Stop also raises the nonce (OA-28) |
+| A pending set-engine after an ordinary Stop | n/a | a set-engine approval signed before a Stop sent another way could start the engine again | every such Stop also calls `revokeAll` (OA-28, OA-35) |
+| A pending leg lands before a Stop that came through an approval | n/a | it takes the Stop's nonce, and the Stop fails | the operator is already paused (OA-30); the Stop goes again as an ordinary Safe transaction (OA-28) |
 | A new sibling for an account whose owners changed | a sibling is deployed with the original initializer | the same | the original owners own it at deployment; if any original owner was removed, the sibling is not deployed (plan, "V4 and owner changes") |
-| Re-entry through a policy or a Safe guard during a leg | as for sessions | the same | the EntryPoint's `handleOps` is non-reentrant; validation makes only static calls |
+| Re-entry through a policy or a Safe guard during a leg | as for sessions | the same | the EntryPoint's `handleOps` is non-reentrant. In validation Safe7579 uses `CALL` from the Safe twice: to the validator, and to the EntryPoint for the prefund when the operation has a fee (ours has none). The validator only reads (`checkSignatures` is a static call) and writes its own epoch |
 | Forged or altered approval | n/a | refused | OA-02 to OA-03a: the Safe's owner check, a domain bound to the validator, a leaf that covers the whole operation |
 | Replay on another chain, Safe or later | n/a | refused | the leaf holds the account and the chain id; EntryPoint nonce; window |
-| Pending approval of an owner who stays, after an owner change by another path | n/a | still valid until its window or nonce ends; r1 refused it | an owner change by Safe transaction also raises the nonce (OA-04b); after a recovery, which swaps every owner, the old owners' approvals are void |
+| Pending approval of an owner who stays, after an owner change by another path | n/a | good until the epoch changes; r1 refused it | an owner change by Safe transaction calls `revokeAll` (OA-35); after a recovery, which swaps every owner, the old owners' approvals are void |
+| An approval signed before the validator was installed, or before it was uninstalled | n/a | the epoch is 0 before the first install and survives an uninstall, so a bare install would bring it back | the install batch ends with `revokeAll` (OA-35) |
+| An adapter hook that replaces the operation's hash before the validator sees it | n/a | not possible in Safe7579 v1.0.0, which has no such hooks | assumption pinned in OA-37 |
+| The install batch leaves other attesters than before | as in any owner transaction | the same | the Worker compares registry, attesters and threshold (plan, "Installing the validator") |
 | Replay by index that hits another owner (Coinbase H-01) | n/a | refused | each leaf names the owner and its `prevOwner` on that chain; a list that changed makes the call fail (OA-07) |
 | Partial completion | each chain is its own prompt | one approval, legs land at different times | per-leg record (OA-17); a removed signer is not shown removed while it owns any Safe of the account (OA-18); a leg that misses its hour needs a new approval for that leg only |
 | Owner sets differ between chains | possible | allowed: each chain has its own calldata, checked by its own owners | the app shows a signer as added or removed only when every chain says so (OA-18); V4 already refuses to bridge between divergent Safes |
@@ -51,9 +57,10 @@ account that installed it. This is the risk the rest of the spec is sized around
 
 - The Safe's own owner path. Every owner operation can still be done with ordinary Safe transactions, one per chain.
 - Taking the validator out, with Mamoru off.
-- Raising the nonce, which voids pending approvals on that chain (OA-08).
+- `revokeAll`, which ends every pending approval on that chain (OA-08).
 
 ## Accepted residual risk, stated in the app
 
+- Between a blind prompt and the next owner operation on a chain, whatever was hidden in the prompt and is valid works there.
 - One approval now reaches every chain. A harmful approval, from a compromised front, also reaches every chain.
 - A compromised passkey controls every Safe until it is removed, as today (spec 010, I4).

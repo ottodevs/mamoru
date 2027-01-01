@@ -44,10 +44,13 @@ follower Safe, so one more prompt to every owner operation.
 checks that approval against that Safe's own owners, and the EntryPoint runs that chain's operation.
 
 - Each chain's work is an ordinary ERC-4337 user operation of the account. The owners sign the root of a Merkle tree of
-  their `userOpHash`es and a time window, as EIP-712 typed data whose domain has no chain id.
+  these operations, each bound to the account's epoch on its chain, and a time window, as EIP-712 typed data whose
+  domain has no chain id.
 - `Safe7579MultiChainValidator` (`contracts/owner-ops/src`) rebuilds the root from the operation and its proof and calls
   `Safe.checkSignatures`, the Safe's own owner check. Passkeys, security keys, wallets and any threshold work as they do
-  today. No second owner registry, no storage, no admin.
+  today. No second owner registry, no admin; its only storage is the epoch.
+- An operation that passes validation changes the epoch, so an approval runs at most one operation per chain and ends
+  there ("How an approval ends").
 - It is a validator of Safe7579, beside SmartSession. Safe7579 stays the fallback handler. The Safe stack is unchanged;
   the account gets one more installed module.
 - Anyone may submit an operation with `EntryPoint.handleOps`. The operation carries no fee, so the account pays nothing:
@@ -64,8 +67,8 @@ message.
 
 | | r1, closed-list module | r2, validator |
 |---|---|---|
-| New code that guards every account | target under 12 KB: nonce, legs, nine actions, engine rules, postconditions | 3.5 KB: proof, window, signature layout |
-| Replay, execution, re-entry | ours | EntryPoint v0.7 and Safe7579, already in every session |
+| New code that guards every account | target under 12 KB: nonce, legs, nine actions, engine rules, postconditions | 4.1 KB: proof, window, signature layout, epoch |
+| Replay, execution, re-entry | ours | EntryPoint v0.7 and Safe7579, already in every session; the epoch ends what is left of an approval |
 | What one approval can do | the listed owner calls | any call of the account (given up, below) |
 | `prevOwner`, owner lists that differ between chains | every chain must start from the same owners | each chain has its own calldata, so each may differ |
 | A chain where the account does not exist yet | not possible | the same approval creates it, when the validator is in its setup |
@@ -76,9 +79,33 @@ What r2 gives up, on purpose:
    "add an owner", which is already full control, so the list limited mistakes, not an attacker.
 2. **A wallet shows a root and a window**, not the action. The app must rebuild every leaf before it asks (OA-32).
 3. **The owner state is not in the message.** An approval by an owner who stays an owner outlives a change made by
-   another path, until its window or its nonce ends (OA-04b).
+   another path, unless that change calls `revokeAll` (OA-04b, OA-35).
 4. **A failed execution spends the approval.** The nonce moves although nothing changed (OA-07), and that chain needs a
    new approval. The relayer simulates first.
+
+### How an approval ends
+
+A front that gets one blind prompt can sign a tree of its own: up to 1,024 operations, one for each of the next nonces, in
+a window that opens months later. The nonce moves by one, so it only moves on to the next of them. The epoch is what ends
+them (OA-08):
+
+- **By an operation.** The validator replaces the account's epoch with a hash of the epoch and the operation's own
+  signature. A tree cannot hold its own signature's hash, so every other leaf of that tree on that chain is void, and so is
+  every approval signed before it. It happens in validation: the EntryPoint validates a whole bundle before it runs any
+  of it, so a change made by the operation's own calls would come too late for a second leaf in the same bundle, and would
+  be undone when the operation fails.
+- **By `revokeAll`.** The account calls it in the transactions that do not come through an approval (OA-35). Its value uses
+  the last block's hash, which is known one block ahead: a tree signed in that gap can name it, and then ends with the
+  next operation or `revokeAll`.
+
+What stays, and the app must not promise otherwise:
+
+- Until one of the two lands **on a chain**, a hidden operation that is valid now works there. A compromised front can do
+  that today as well, one prompt per chain.
+- A chain that the honest operation did not touch keeps its epoch. Only a Stop or an owner operation there ends what was
+  signed for it.
+- Where the account does not exist yet, its epoch is 0 and nobody can call `revokeAll` for it. A sibling made by an approval
+  changes it in that same operation; one made any other way calls `revokeAll` before money goes there (OA-35).
 
 ### Target approvals
 
@@ -129,37 +156,52 @@ OA-09, OA-10, OA-24, OA-25 and OA-25a. OA-23 moves from the chain to the app.
 - **OA-03** The EIP-712 domain is `name` "Safe Multichain Approval", `version` "1" and `verifyingContract` (the
   validator), with no `chainId` in the domain object or the `EIP712Domain` type. The message is
   `MultiChainApproval(bytes32 merkleTreeRoot,uint48 validAfter,uint48 validUntil)`.
-- **OA-03a** A leaf is the EntryPoint v0.7 `userOpHash`: account, nonce, init code, calls, gas limits, fees, paymaster,
-  EntryPoint and chain id. Nothing of an operation is outside the approval. Pairs are hashed in ascending order; the
-  tree is at most 10 deep.
+- **OA-03a** A leaf is `keccak256(abi.encode(LEAF_TYPEHASH, userOpHash, epoch))`. The EntryPoint v0.7 `userOpHash` covers
+  account, nonce, init code, calls, gas limits, fees, paymaster, EntryPoint and chain id, so nothing of an operation is
+  outside the approval; `epoch` is `epochOf(account)` on that chain. A tree of one leaf uses the same leaf. Pairs are
+  hashed in ascending order; the tree is at most 10 deep.
 - **OA-04b** An approval is checked against the owners of the moment it lands: an owner removed by any path can no longer
-  approve, and its pending approvals are void. An ordinary Safe transaction that changes owners also calls
-  `EntryPoint.incrementNonce` for the validator's lane (OA-08), so no other owner's pending approval outlives it. A
-  recovery cannot do that; there the window is the limit.
+  approve, and its pending approvals are void. Another owner's pending approval ends with the epoch: an owner change by an
+  ordinary Safe transaction calls `revokeAll` (OA-35). A recovery cannot; it replaces every owner, and the first owner
+  operation after it changes the epoch.
 - **OA-05** The app builds each chain's calldata from the same typed arguments and that chain's state (`prevOwner`
   included).
 - **OA-06** The Worker sets `validAfter` 60 seconds in the past and `validUntil` one hour later. The validator refuses a
   window over 24 hours, one that ends before it starts, and `validUntil` 0 ("forever" in ERC-4337). The EntryPoint
   enforces the window.
-- **OA-07** Replay is the EntryPoint's nonce. Only lane 0 of the validator is accepted, so an account's approvals run in
-  one order, and one that lands voids every other with its nonce. An operation that validates and then fails has spent
-  its nonce.
-- **OA-08** The Safe raises that nonce with `EntryPoint.incrementNonce`, which voids every pending approval on that
-  chain.
+- **OA-07** Replay is the EntryPoint's nonce. The validator accepts only its own nonces, lane 0, so an account's approvals
+  run in one order. An operation that validates and then fails has spent its nonce and its approval on that chain.
+- **OA-08** An approval is good for one epoch of the account on each chain. Every operation that passes validation changes
+  the epoch, to a value its own tree cannot name; `revokeAll()`, called by the account, changes it too. Both end every
+  pending approval on that chain whatever its nonce or window, except one signed when the new value was already known
+  ("How an approval ends"). `EntryPoint.incrementNonce` alone ends nothing. Installing or uninstalling changes no epoch.
 - **OA-23** After an operation lands, the app reads back what it changed on each chain before it reports it: owners and
   threshold, guardians, that no recovery waits, or the live session ids.
 - **OA-32** Before the app asks for an approval, and before the Worker stores it, each rebuilds every leaf from the typed
   arguments and its own reads of the chains, and compares the root. A chain sees only its own leaf, so a harmful one for
   another chain shows nowhere else.
+- **OA-35** Every transaction the app builds outside an approval that installs the validator, changes owners or guardians,
+  or stops the engine, calls `revokeAll()` in the same batch, and the Worker refuses one without it. So does the first
+  owner transaction of a sibling that no approval created, before money goes there. An operation under an
+  approval needs no such call: the contract does it.
+- **OA-36** Once one leg lands, its root and signatures are public, and the other legs can be rebuilt from the operations.
+  Anyone can land them, or land one that fails and so spend it. The app therefore simulates every leg before it sends the
+  first, sends them together, reads the result on each chain whoever sent it, and asks for a new approval for a chain
+  whose leg was spent.
 - **OA-33** The validator never signs a message for the account: its ERC-1271 path always refuses.
 
 ### The validator
 
-- **OA-11** No owner, admin, pause, upgrade or storage. It is deployed with CREATE2 through the canonical deterministic
+- **OA-11** No owner, admin, pause or upgrade, and no storage but one epoch per account. It is deployed with CREATE2 through the canonical deterministic
   deployer (`0x4e59b44847b379578588920cA78FbF26c0B4956C`) with no constructor arguments, so one address means one code
   on Base, Monad and Ethereum.
-- **OA-34** Validation follows ERC-7562 for an unstaked account, so a public bundler can take an operation that pays its
-  own fee.
+- **OA-34** Validation follows ERC-7562 for an account that exists, so a public bundler can take an operation that pays its
+  own fee. The epoch is storage associated with the account (STO-021). An operation that creates its account would need a
+  staked factory (STO-022) and Safe's is not staked, so it goes through `handleOps`; SmartSession's own storage in that
+  setup already meant that.
+- **OA-37** The `userOpHash` the validator gets is the EntryPoint's. That holds for Safe7579 v1.0.0, which is immutable and
+  has no pre-validation hooks. A later adapter with hooks that can replace the hash or the signature must not be used with
+  this validator unless the account has none installed.
 
 ### Engine operations
 
@@ -175,8 +217,9 @@ off chain, as today.
 - **OA-29** A Safe without the validator (a V4 remote) is stopped by its own owner transaction, listed on the same screen.
 - **OA-30** The operator pauses the account as soon as a Stop approval arrives.
 - **OA-31** The app reports the account stopped only when every chain reads back no live session (spec 010).
-- **OA-28** A Stop sent as an ordinary Safe transaction (today's path, or by the owner with Mamoru off) also raises the
-  nonce (OA-08), so no pending approval can start the engine again.
+- **OA-28** A Stop sent as an ordinary Safe transaction (today's path, or by the owner with Mamoru off) also calls
+  `revokeAll` (OA-35), so no pending approval can start the engine again. A leg signed earlier can land just before a Stop
+  that came through an approval and take its nonce: the app then sends the Stop as an ordinary Safe transaction.
 
 ### Signers
 
