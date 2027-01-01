@@ -145,22 +145,29 @@ export function lessIdle(f: FundingView, out: bigint, chainId: number): FundingV
 const SPAN_MS = 11 * 60_000
 /**
  * The earnings are read apart, minutes behind, and can be from long before: what left after them is out of the value and of the deposits alike, for
- * as long as they are not read again. A withdrawal leaves between its approval was prepared and it was seen confirmed, both by Mamoru's clock, as
- * theirs: they do not have one prepared after them, and have one confirmed well before. For the ones in between, the newest first, `total` says it,
- * what the account has now: as many of them are out as bring the value nearest to it. Null: not known, and then only the sure ones.
+ * as long as they are not read again. The block of the withdrawal and theirs say whether they have it. Where one of the two is not known, a
+ * withdrawal leaves between its approval was prepared and it was seen confirmed, both by Mamoru's clock, as theirs: they do not have one prepared
+ * after them, and have one confirmed well before. For the ones in between, the newest first, `total` says it, what the account has now: as many of
+ * them are out as bring the value nearest to it. Null: not known, and then only the sure ones.
  */
 export function vsIdleLess(v: VsIdleView | null, ops: readonly OpView[], total: bigint | null, now: number = Date.now()): VsIdleView | null {
   const asOf = Date.parse(v?.asOf ?? '')
   if (!v || Number.isNaN(asOf)) return v
+  /** Whether they have it; null: in between. */
+  const had = (o: OpView, block: number | undefined): boolean | null => {
+    if (block !== undefined && v.block !== undefined) return block <= v.block
+    if (asOf < (preparedAt(o.prepareId) ?? 0)) return false
+    return TERMINAL.has(o.state) && asOf >= Date.parse(o.updatedAt) + SPAN_MS ? true : null
+  }
   const left = ops
-    .flatMap((o) => outs([o], now).map(({ amount }) => ({ usd: Number(amount) / 1e6, from: preparedAt(o.prepareId) ?? 0, seq: ownSeq(o.opId)!, to: TERMINAL.has(o.state) ? Date.parse(o.updatedAt) + SPAN_MS : Infinity })))
-    .filter((o) => asOf < o.to)
+    .flatMap((o) => outs([o], now).map(({ amount, block }) => ({ usd: Number(amount) / 1e6, seq: ownSeq(o.opId)!, had: had(o, block) })))
+    .filter((o) => o.had !== true)
     .sort((a, b) => b.seq - a.seq)
   const more = total === null || v.valueUsd == null ? null : v.valueUsd - Number(total) / 1e6
-  let out = left.filter((o) => asOf < o.from).reduce((a, o) => a + o.usd, 0)
+  let out = left.filter((o) => o.had === false).reduce((a, o) => a + o.usd, 0)
   let all = out
   for (const o of left) {
-    if (asOf < o.from || more === null) continue
+    if (o.had === false || more === null) continue
     all += o.usd
     if (Math.abs(more - all) < Math.abs(more - out)) out = all
   }

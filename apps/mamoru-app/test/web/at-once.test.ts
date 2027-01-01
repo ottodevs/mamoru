@@ -177,6 +177,24 @@ describe('the earnings, read minutes apart', () => {
   test('one that left while they were being read is told by the account itself', () => {
     expect(less(v({ asOf: iso(T + 3_000) }), [op({ block: 103 })]).valueUsd).toBe(153.5)
   })
+  test('the block of both says whether they have it, however the prices moved before the account was read again', () => {
+    const at = (usd: number, patch: Partial<VsIdleView> = {}) => v({ asOf: iso(T + 30_000), valueUsd: usd, netDeposited: { usd, status: 'complete' }, values: [{ day: '2027-01-01', usd }], ...patch })
+    const out = [op({ prepareId: id, amountUsdc: '20000000', block: 103, updatedAt: iso(T + 45_000) })]
+    const shown = (view: VsIdleView, total: number, ops = out) => {
+      const r = less(view, ops, USDC(total), T + 50_000)
+      return [r.valueUsd, r.netDeposited.usd, r.values!.at(-1)!.usd]
+    }
+    // 10,000, and 20 of it left. They have it, and the position lost 11 since.
+    for (const block of [103, 104]) expect(shown(at(9_980, { block }), 9_969)).toEqual([9_980, 9_980, 9_980])
+    // They do not, and it won 11.
+    expect(shown(at(10_000, { block: 102 }), 9_991)).toEqual([9_980, 9_980, 9_980])
+    // The block is what counts, whatever the two clocks say.
+    expect(shown(at(9_980, { block: 103, asOf: iso(T - 60_000) }), 9_980)).toEqual([9_980, 9_980, 9_980])
+    expect(shown(at(10_000, { block: 102, asOf: iso(T + 3_600_000) }), 9_980)).toEqual([9_980, 9_980, 9_980])
+    // One with no block yet is told by the money, as with earnings that do not say theirs.
+    for (const usd of [9_980, 10_000]) expect(shown(at(usd, { block: 103 }), 9_980, [{ ...out[0]!, state: 'submitted', block: undefined }])).toEqual([9_980, 9_980, 9_980])
+    for (const usd of [9_980, 10_000]) expect(shown(at(usd), 9_980)).toEqual([9_980, 9_980, 9_980])
+  })
   test('one of well before them is in them, also if the account has less than they say', () => {
     const view = v()
     for (const now of [203, 150]) expect(less(view, [op({ block: 90, updatedAt: iso(T - 86_400_000) })], USDC(now))).toBe(view)
