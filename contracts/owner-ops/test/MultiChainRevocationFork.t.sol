@@ -339,7 +339,7 @@ contract MultiChainRevocationForkTest is AccountFixture {
     // ------------------------------------------------------------ installing
 
     /// Signed before the account had the validator, for the epoch every account starts with. An install that calls
-    /// `revokeAll` ends it; one that does not leaves it alive.
+    /// `revokeAll`, first or last in its batch, ends it; one that does not leaves it alive.
     function test_install_endsWhatWasSignedBefore() public {
         address[] memory owners = new address[](1);
         owners[0] = SHARED_SIGNER;
@@ -361,9 +361,15 @@ contract MultiChainRevocationForkTest is AccountFixture {
             assertTrue(ok && ISafeOwners(s).isOwner(attacker), "a bare install leaves it alive");
             vm.revertToState(before);
 
-            _installByOwner(s);
-            vm.warp(LATER);
-            _refused(t.ops[0], _treeSig(t, 0), BAD_SIGNATURE);
+            for (uint256 first; first < 2; first++) {
+                before = vm.snapshotState();
+                bytes memory calls =
+                    first == 1 ? abi.encodePacked(_revokeAllCall(), _bareInstallCalls(s)) : _installCalls(s);
+                _ownerTx(s, MULTISEND, _multiSend(calls), 1);
+                vm.warp(LATER);
+                _refused(t.ops[0], _treeSig(t, 0), BAD_SIGNATURE);
+                vm.revertToState(before);
+            }
         }
     }
 
@@ -451,8 +457,10 @@ contract MultiChainRevocationForkTest is AccountFixture {
     // ------------------------------------------------------------ one bundle: revoked after validation
 
     /// A bundle of a stranger's own: first the account's ordinary Safe transaction, inside an operation of the stranger,
-    /// then the pending leg. The EntryPoint validates both before it runs either. True if the leg's calls ran.
+    /// then the pending leg. The EntryPoint validates both before it runs either. True if the leg's calls ran; if they did
+    /// not, the leg's first call is what stopped it.
     function _strangersBundle(bytes memory ownerTx, PackedUserOperation memory leg) internal returns (bool ran) {
+        uint256 count = validator.revocationsOf(address(safe));
         address stranger = address(new StrangersAccount());
         PackedUserOperation[] memory ops = new PackedUserOperation[](2);
         ops[0].sender = stranger;
@@ -461,8 +469,10 @@ contract MultiChainRevocationForkTest is AccountFixture {
         ops[0].accountGasLimits = bytes32((uint256(100_000) << 128) | 2_000_000);
         ops[1] = leg;
         vm.recordLogs();
+        vm.startStateDiffRecording();
         vm.prank(attacker, attacker);
         ENTRY_POINT.handleOps(ops, payable(attacker));
+        Vm.AccountAccess[] memory calls = vm.stopAndReturnStateDiff();
         Vm.Log[] memory logs = vm.getRecordedLogs();
         uint256 seen;
         for (uint256 i; i < logs.length; i++) {
@@ -472,7 +482,42 @@ contract MultiChainRevocationForkTest is AccountFixture {
             else ran = ok;
         }
         assertEq(seen, 2);
+        if (!ran) _stoppedByItsFirstCall(calls, logs, count);
     }
+
+    /// Safe7579 answers ExecutionFailed() for a batch that reverts and drops the reason, so the EntryPoint's event cannot
+    /// name `Revoked(count, count + 1)`. The leg's own calls can: the Safe asked for the count the tree was built with, the
+    /// validator read the next one and reverted, and the Safe made no call after that.
+    function _stoppedByItsFirstCall(Vm.AccountAccess[] memory calls, Vm.Log[] memory logs, uint256 count) internal {
+        bytes memory ask = abi.encodeCall(Safe7579MultiChainValidator.requireNotRevoked, (count));
+        uint256 asked;
+        for (uint256 i; i < calls.length; i++) {
+            Vm.AccountAccess memory c = calls[i];
+            if (asked != 0) assertNotEq(c.accessor, address(safe), "a call after the first one");
+            if (c.account != address(validator) || keccak256(c.data) != keccak256(ask)) continue;
+            asked++;
+            assertEq(c.accessor, address(safe));
+            assertTrue(c.reverted, "the first call reverted");
+            assertEq(c.storageAccesses.length, 1);
+            assertEq(c.storageAccesses[0].slot, keccak256(abi.encode(address(safe), uint256(1))), "revocationsOf");
+            assertEq(uint256(c.storageAccesses[0].previousValue), count + 1, "the count it read");
+        }
+        assertEq(asked, 1, "asked once");
+        vm.expectRevert(abi.encodeWithSelector(Safe7579MultiChainValidator.Revoked.selector, count, count + 1));
+        vm.prank(address(safe));
+        validator.requireNotRevoked(count);
+
+        uint256 reasons;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter != address(ENTRY_POINT) || logs[i].topics[0] != REVERT_REASON_EVENT) continue;
+            (, bytes memory reason) = abi.decode(logs[i].data, (uint256, bytes));
+            assertEq(reason, abi.encodeWithSignature("ExecutionFailed()"));
+            reasons++;
+        }
+        assertEq(reasons, 1);
+    }
+
+    bytes32 constant REVERT_REASON_EVENT = keccak256("UserOperationRevertReason(bytes32,address,uint256,bytes)");
 
     /// One approval of `c` on this fork, by the main passkey or by the added one, with the first call the app puts in every
     /// operation or without it.
@@ -511,6 +556,15 @@ contract MultiChainRevocationForkTest is AccountFixture {
     /// The owner approved a start, and then stopped with an ordinary Safe transaction. Nobody can make the start run after
     /// the Stop.
     function test_aStop_endsAValidatedLeg() public {
+        _aStopEndsIt(false);
+    }
+
+    /// The same with `revokeAll` first in the Stop's batch, where the app puts it (OA-35).
+    function test_aStopWithRevokeAllFirst_endsAValidatedLeg() public {
+        _aStopEndsIt(true);
+    }
+
+    function _aStopEndsIt(bool first) internal {
         // The registry's answer about the test policy is not what this is about.
         vm.mockCall(REGISTRY, abi.encodeWithSignature("checkForAccount(address,address)"), "");
         Session[] memory ss = _session();
@@ -518,7 +572,10 @@ contract MultiChainRevocationForkTest is AccountFixture {
         Execution memory start = _call(SMART_SESSION, abi.encodeCall(ISmartSession.enableSessions, (ss)));
         for (uint256 i; i < 3; i++) {
             _on(i);
-            _endsAValidatedLeg(i, abi.encodePacked(_stopCall(), _revokeAllCall()), start, false);
+            bytes memory calls = first
+                ? abi.encodePacked(_revokeAllCall(), _stopCall())
+                : abi.encodePacked(_stopCall(), _revokeAllCall());
+            _endsAValidatedLeg(i, calls, start, false);
             assertFalse(ISmartSession(SMART_SESSION).isPermissionEnabled(pid, address(safe)), names[i]);
             assertFalse(ISmartSession(SMART_SESSION).isPermissionEnabled(_pid(ss[0]), address(safe)), names[i]);
         }
