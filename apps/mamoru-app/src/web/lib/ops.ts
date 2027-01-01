@@ -166,8 +166,8 @@ export function opTone(op: OpView): 'done' | 'pending' | 'retry' {
  * restart that the next run does not reconcile — is tracked separately (otto/mamoru#124, engine op restart
  * reconciliation) and is not something this function can tell apart from a real pending op with the fields it has.
  *
- * otto/mamoru#682: a withdrawal that failed is not superseded by one that was approved before that: it is another one, and its money is back.
- * `owed`: a failure that is still to be said, whatever came after it.
+ * otto/mamoru#682: a withdrawal that failed is not superseded by one that was approved before that, nor by one of another amount: it is another
+ * one, and its money is back. `owed`: a failure that is still to be said, whatever came after it.
  */
 export function historyOps(ops: OpView[], owed: (op: OpView) => boolean = () => false): OpView[] {
   const sorted = [...ops].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -177,7 +177,7 @@ export function historyOps(ops: OpView[], owed: (op: OpView) => boolean = () => 
     const latest = !seen.has(op.kind)
     seen.add(op.kind)
     if (op.state !== 'failed') return true
-    return !INTERNAL_FAILURES.has(op.code ?? '') && (latest || owed(op) || (op.kind === 'transfer' && !madeAgain(op, ops)))
+    return !INTERNAL_FAILURES.has(op.code ?? '') && (latest || owed(op) || (op.kind === 'transfer' && !madeAgain(op, ops.filter((o) => o.amountUsdc === op.amountUsdc && (o.asset ?? 'USDC') === (op.asset ?? 'USDC')))))
   })
 }
 /** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */

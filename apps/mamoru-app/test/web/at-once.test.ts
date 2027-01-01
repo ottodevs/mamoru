@@ -311,6 +311,12 @@ describe('a withdrawal that failed, and another one', () => {
   test('one that was approved because of it takes its place, as ever', () => {
     expect([ids([later, first]), ids([{ ...later, prepareId: undefined }, first])]).toEqual([['own-6-transfer'], ['own-6-transfer']])
   })
+  test('one of another amount, or in another asset, is another withdrawal: the one that failed stays, in any page', () => {
+    for (const other of [{ amountUsdc: '20000000' }, { asset: 'cbBTC' }] as Partial<OpView>[]) expect([other, ids([{ ...later, ...other }, first])]).toEqual([other, ['own-6-transfer', 'own-4-transfer']])
+    // And the same one again after that takes its place, whichever was the last of all.
+    const again = { ...later, opId: 'own-7-transfer', prepareId: idAt(T + 90_000), asset: 'USDC' } as OpView
+    for (const [b, c] of [[later, { ...again, amountUsdc: '20000000' }], [{ ...later, amountUsdc: '20000000' }, again]] as OpView[][]) expect(ids([c!, b!, first])).toEqual(['own-7-transfer', 'own-6-transfer'])
+  })
   test('a page that showed it as gone says that it is back, also when it hears of it late', () => {
     let heard: Heard = new Map()
     const now = T + 70_000
