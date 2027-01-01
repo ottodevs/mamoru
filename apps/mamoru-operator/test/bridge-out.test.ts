@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, dropsExclusivity, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, dropsExclusivity, MAX_FILL_DEADLINE_SEC, BASE_USDC, bridgeCalls, BridgeOut, bridgeOutRelayerNeed, depositIdFrom, L1_USDC, MAX_EXCLUSIVITY_SEC, spokePoolAbi, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -115,6 +115,12 @@ describe('bridge-out quote check (#133)', () => {
     expect(refused(good({ timestamp: String(NOW + 600) }))).toContain('future')
     expect(refused(good({ timestamp: String(NOW - 600) }))).toBe('accepted')
     expect(refused(good({ timestamp: String(NOW - 601) }))).toContain('stale')
+  })
+
+  test('the fill deadline is bounded by the SpokePool own limit, 21,600 s: one second more would revert on chain (#684)', () => {
+    expect(MAX_FILL_DEADLINE_SEC).toBe(21_600)
+    expect(refused(good({ fillDeadline: String(NOW + 21_600) }))).toBe('accepted')
+    expect(refused(good({ fillDeadline: String(NOW + 21_601) }))).toContain('fill deadline too far')
   })
 
   test('a dropped exclusivity leaves no estimate of the fill time, a kept one keeps it (#684)', () => {
@@ -571,6 +577,74 @@ describe('convert and move: started only once the owner transaction is signed (o
     expect(r.stored.state).toBe('unconfirmed')
     expect(r.stored.execStarted).toBe(true)
     expect(r.error).toBeUndefined()
+  })
+})
+
+describe('the line of a dropped exclusivity is written once the send was taken, with the move id (otto/mamoru#684)', () => {
+  const { mkdtempSync } = require('node:fs') as typeof import('node:fs')
+  const { tmpdir } = require('node:os') as typeof import('node:os')
+  const { join } = require('node:path') as typeof import('node:path')
+  type Hex = `0x${string}`
+  const SAFE = '0x0000000000000000000000000000000000000aaa' as const
+  const DROP = 'exclusivity dropped: the quote asked an exclusive window of 7119 s'
+  const lines = async (f: () => Promise<unknown>) => {
+    const logged: string[] = []
+    const was = console.log
+    console.log = (...a: unknown[]) => void logged.push(a.join(' '))
+    try {
+      await f().catch(() => undefined)
+    } finally {
+      console.log = was
+    }
+    return logged.filter((l) => l.includes('exclusivity dropped'))
+  }
+  const l1 = (gasPrice: bigint) =>
+    ({
+      getBalance: async () => 10n ** 18n,
+      getCode: async () => '0x60',
+      readContract: async () => 0n,
+      getBlockNumber: async () => 100n,
+      getGasPrice: async () => gasPrice,
+      call: async () => ({ data: `0x${'1'.padStart(64, '0')}` }),
+    }) as unknown as import('viem').PublicClient
+  const deposit = { amount: 0n, outputAmount: 0n, exclusiveRelayer: '0x0000000000000000000000000000000000000000' as const, quoteTimestamp: 0, fillDeadline: 0, exclusivityDeadline: 0, fillSec: 0 }
+  const prepared = (id: string) => ({ prepareId: id, accountKey: 'a', live: { safe: SAFE }, tx: { to: SAFE, value: 0n, data: '0x', operation: 0, nonce: 0n }, safeTxHash: `0x${'c1'.repeat(32)}`, deposit, deployed: true, expires: Date.now() + 60_000, drop: DROP })
+
+  describe('Mamoru pays the gas', () => {
+    const run = (id: string, gasPrice: bigint, send: (onSigned?: (h: Hex, n: number) => void) => Promise<never>) => {
+      const relayer = { address: '0x0000000000000000000000000000000000000001' as const, send: (_t: unknown, _s: unknown, _g: unknown, onSigned?: (h: Hex, n: number) => void) => send(onSigned) }
+      const bo = new BridgeOut(l1(gasPrice), relayer, mkdtempSync(join(tmpdir(), 'mamoru-drop-')), fetch, () => Date.parse('2026-10-20T10:00:00Z'), undefined, () => true)
+      return lines(() => (bo as unknown as { send(c: unknown, p: unknown, s: Hex, k: null): Promise<unknown> }).send({ accountKey: 'a' }, prepared(id), `0x${'11'.repeat(65)}`, null))
+    }
+    test('signed: one line with the move id', async () => {
+      const got = await run('m-relayer-1', 1n, (onSigned) => (onSigned?.(`0x${'ab'.repeat(32)}`, 0), Promise.reject(new Error('dropped'))))
+      expect(got).toEqual([`[bridge-out] move m-relayer-1: ${DROP}`])
+    })
+    test('refused before signing (gas too high, or the send): none', async () => {
+      expect(await run('m-relayer-2', 10n ** 12n, () => Promise.reject(new Error('unreachable')))).toEqual([])
+      expect(await run('m-relayer-3', 1n, () => Promise.reject(new Error('refused before signing')))).toEqual([])
+    })
+  })
+
+  describe('the account pays in USDC, by a userOp', () => {
+    const run = (id: string, handOver: () => Promise<Hex>) => {
+      const bo = new BridgeOut(l1(1n), { address: '0x0000000000000000000000000000000000000001', send: async () => Promise.reject(new Error('unused')) }, mkdtempSync(join(tmpdir(), 'mamoru-drop-')), fetch, () => Date.parse('2026-10-20T10:00:00Z'), undefined, () => true)
+      const priv = bo as unknown as Record<string, unknown>
+      const signer = { address: '0x0000000000000000000000000000000000000002' }
+      priv.approver = async () => ({ signer, create: null })
+      priv.assertHome = async () => undefined
+      priv.handOver = handOver
+      priv.resolveUserOp = async (r: { state: string }) => void (r.state = 'deposited')
+      const op = { sender: SAFE, nonce: 0n, callData: '0x', callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, signature: '0x' }
+      const u = { op, validUntil: 0, balance: 0n, gasCap: 0n, leg: { bridge: 'across', deposit, output: 0n, fillSec: 0 }, aa: {}, quote: {} }
+      return lines(() => (bo as unknown as { sendUserOp(...a: unknown[]): Promise<unknown> }).sendUserOp({ accountKey: 'a' }, prepared(id), u, `0x${'11'.repeat(65)}`, {}, signer))
+    }
+    test('the bundler took it: one line with the move id', async () => {
+      expect(await run('m-userop-1', async () => `0x${'00'.repeat(32)}`)).toEqual([`[bridge-out] move m-userop-1: ${DROP}`])
+    })
+    test('the bundler refused it: none', async () => {
+      expect(await run('m-userop-2', () => Promise.reject(new Error('refused')))).toEqual([])
+    })
   })
 })
 

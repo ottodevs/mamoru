@@ -226,8 +226,11 @@ export const MAX_FEE_BPS = 50n
 /** An exclusive relayer may hold the fill for at most this long (Across quoted ~3.5 min on 18 Oct). A quote that asks for more is not refused:
  *  the deposit is built with no exclusive relayer and no exclusivity (otto/mamoru#684, `checkQuote`). */
 export const MAX_EXCLUSIVITY_SEC = 600
-/** Fill deadlines further out than this are refused: a stuck deposit would wait that long for its refund. */
-export const MAX_FILL_DEADLINE_SEC = 24 * 3600
+/**
+ * Fill deadlines further out than this are refused: the SpokePool reverts a deposit whose fill deadline is past `block.timestamp + fillDeadlineBuffer`, and the
+ * Ethereum SpokePool's buffer is 21,600 s (`fillDeadlineBuffer()`, read on chain 1 Jan 2027). Real quotes bring about 2 h. `packages/routing` keeps its own copy (24 h).
+ */
+export const MAX_FILL_DEADLINE_SEC = 21_600
 /** The relayer does not send on Ethereum above this gas price (3 gwei; 18 Oct: 0.04). */
 export const MAX_GAS_PRICE_WEI = 3_000_000_000n
 /** otto/mamoru#532: an opened move, conversion or sibling, or a refused send, keeps the relayer's low-balance page armed this long. */
@@ -530,8 +533,8 @@ const dropLine = (q: AcrossQuote, nowSec: number) => {
 
 /**
  * What the person signs for a dropped exclusivity: no seconds we do not know, and the words the app already uses when the bridge does not complete it.
- * "A few hours" holds: the SpokePool refuses a fill deadline past its `fillDeadlineBuffer` (21,600 s on Ethereum, read on chain 1 Jan 2027), so the refund
- * wait is at most 6 h after the fill deadline, and real quotes bring about 2 h (7,023 s); MAX_FILL_DEADLINE_SEC (24 h) is never reached by a deposit that mines.
+ * "A few hours": real quotes bring a fill deadline about 2 h away (7,023 s, 1 Jan 2027), and the SpokePool allows at most 6 h (MAX_FILL_DEADLINE_SEC).
+ * The refund of a deposit nobody filled comes after that deadline, in a later bundle of Across's own; the wording promises no hour.
  */
 const SLOW_LINES = ['It can take longer than usual to arrive on Base', 'If the bridge does not deliver it in time, it goes back to your address on Ethereum; this can take a few hours']
 
@@ -1452,10 +1455,11 @@ export class BridgeOut {
     // The hash is on disk before the bundler sees the userOp: whatever happens next, status() can ask for it.
     this.journal.routes[ctx.accountKey] = route
     this.write(ctx.accountKey, route)
-    if (p.drop) console.log(`[bridge-out] move ${p.prepareId}: ${p.drop}`)
     this.sending = { accountKey: ctx.accountKey, route }
     try {
       const sent = await this.handOver(aa, op, !!now.create)
+      // The bundler took it: only now is there a deposit on its way, and the line has its real time to compare with.
+      if (p.drop) console.log(`[bridge-out] move ${p.prepareId}: ${p.drop}`)
       if (sent.toLowerCase() !== hash.toLowerCase()) logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler answered another userOp hash`, sent)
       route.state = 'unconfirmed'
       const until = this.now() + USEROP_WAIT_MS
@@ -1740,7 +1744,6 @@ export class BridgeOut {
     }
     this.journal.routes[ctx.accountKey] = route
     this.write(ctx.accountKey, route)
-    if (p.drop) console.log(`[bridge-out] move ${p.prepareId}: ${p.drop}`)
     try {
       if (!p.deployed) {
         const d = deployCall(p.live)
@@ -1754,6 +1757,8 @@ export class BridgeOut {
       // Started once SIGNED: the owner transaction may reach the provider even if the send then throws before returning a
       // hash. A refusal before signing (gas price, budget, relayer balance) sent nothing, so the route stays 'failed'.
       const started = () => {
+        // Logged once, when the owner transaction is signed: a refused deployment or a send refused before signing leaves no line.
+        if (!route.execStarted && p.drop) console.log(`[bridge-out] move ${p.prepareId}: ${p.drop}`)
         route.execStarted = true
         this.write(ctx.accountKey, route)
       }
