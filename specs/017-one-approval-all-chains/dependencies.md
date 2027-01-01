@@ -32,8 +32,8 @@ Failure kinds: **theft** (someone moves the user's money), **freeze** (money sta
 Shared by every account and with no public audit matched to its deployed code: the V4 stack (reviewed in house, spec
 010 T5) and the new validator. T0 matched Safe7579, SmartSession, OwnableValidator, the shared signer and the recovery
 module to audited commits (rows above; method and commits in `results/t0-read-only.md`). The validator is the one this
-spec adds, so it is small on purpose: 4.1 KB, one entry point and `revokeAll`, one epoch per account as storage, and an external audit before
-mainnet.
+spec adds, so it is small on purpose: 4.4 KB, one entry point, `revokeAll` and its check, one epoch and one
+count per account as storage, and an external audit before mainnet.
 
 ## Off chain
 

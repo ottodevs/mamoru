@@ -22,8 +22,9 @@ In the rest of this plan and in the app's records, a **leg** is one chain's oper
 
 ## The validator
 
-`contracts/owner-ops/src/Safe7579MultiChainValidator.sol`. Solidity 0.8.28, no constructor arguments, one epoch
-per account as its only storage, CREATE2 through the canonical deterministic deployer. 4.1 KB of runtime code.
+`contracts/owner-ops/src/Safe7579MultiChainValidator.sol`. Solidity 0.8.28, no constructor arguments, one epoch and one
+count of revocations per account as its only storage, CREATE2 through the canonical deterministic deployer. 4.4 KB of
+runtime code.
 
 ```text
 EIP712Domain(string name,string version,address verifyingContract)       // "Safe Multichain Approval", "1"; no chainId
@@ -31,6 +32,7 @@ MultiChainApproval(bytes32 merkleTreeRoot,uint48 validAfter,uint48 validUntil)
 
 leaf      = keccak256(abi.encode(LEAF_TYPEHASH, userOpHash, epochOf[account]))   // userOpHash: account and chain id
 signature = uint8 depth ‖ uint48 validAfter ‖ uint48 validUntil ‖ bytes32[depth] proof ‖ Safe signatures
+callData  = execute(0x01 00…, [ validator.requireNotRevoked(revocationsOf[account]), the operation's calls… ])
 ```
 
 How a call arrives: the EntryPoint calls `validateUserOp` on the Safe, which falls back to Safe7579. Safe7579 v1.0.0 reads
@@ -46,11 +48,22 @@ The validator then:
 6. sets the epoch to `keccak256(epoch ‖ the operation's signature)` and returns the window to the EntryPoint (OA-08).
 
 Every refusal is `SIG_VALIDATION_FAILED`, never a revert, so an operation can be simulated. An owner contract that runs out
-of gas reads as a refusal too: `AA24` with a tight `verificationGasLimit` can mean gas. A simulation with a dummy signature
-misses the epoch's write (5,000 gas, 22,100 the first time). Validation reads no clock (ERC-7562).
+of gas reads as a refusal too: `AA24` with a tight `verificationGasLimit` can mean gas. Validation reads no clock (ERC-7562).
 
-`revokeAll()` sets the caller's epoch to `keccak256(epoch, blockhash(block.number - 1), block.timestamp, account)`. The app
-reads `epochOf` on every chain when it builds a tree, and builds it again if one changed before the prompt.
+The gas limits are signed before the signature exists, and another limit needs another approval. A simulation with a dummy
+signature misses the owner check and the epoch's write. So the app adds both to the limit before it asks: 22,100 gas for the
+write while the account's epoch is 0, 5,000 after that. It then simulates the exact signed operation (step 5 of the flow).
+
+`revokeAll()` sets the caller's epoch to `keccak256(epoch, blockhash(block.number - 1), block.timestamp, account)`, adds one
+to its count and emits `ApprovalsRevoked`. On live Monad that block hash is not zero (`results/t2-validator-forks.md`). The
+app reads `epochOf` and `revocationsOf` on every chain when it builds a tree, and builds it again if one changed before the
+prompt. It never computes the next epoch: whoever sends an operation can encode its signature another way, which gives
+another epoch (OA-08a).
+
+`requireNotRevoked(expected)` reverts when the caller's count is another one. It is the first call of every operation's
+batch (OA-38), because the EntryPoint validates a whole bundle before it runs any of it: a leg validated before a
+`revokeAll` in the same bundle would otherwise run after it. It cannot compare epochs: the operation's own validation has
+changed the epoch by then. The Safe calls it through Safe7579's batch, so the caller it sees is the account.
 
 What is not in the contract, and who does it: building each chain's calldata, checking every leaf (OA-32), simulating, and
 reading the result back (OA-23). These are the app's, the Worker's and the operator's, below.
@@ -58,8 +71,9 @@ reading the result back (OA-23). These are the app's, the Worker's and the opera
 ### Cost
 
 Measured in `results/t2-validator-forks.md`. The operation has `maxFeePerGas` 0, so the EntryPoint asks the account for
-nothing and the relayer pays its own `handleOps` transaction: about 216,000 gas to add a signer with a passkey, against
-122,000 for today's Safe transaction. Public bundlers do not take an operation without a fee; the relayer and the export
+nothing and the relayer pays its own `handleOps` transaction: about 238,000 gas to add a signer with a passkey, against
+122,000 for today's Safe transaction. The first call of OA-38 is 22,000 of them: 2,500 for the check, the rest for a batch in
+place of a single call. Public bundlers do not take an operation without a fee; the relayer and the export
 call `handleOps` directly, as the operator already does for sessions.
 
 Monad charges the gas limit, not the gas used, and the EntryPoint needs the signed `callGasLimit` to be available
@@ -77,21 +91,29 @@ submission, a timeout reconciles the same leg, `failed` needs proof.
 ### Flow
 
 1. The app asks the Worker to prepare an operation from typed arguments (for example "add this key").
-2. The Worker reads each chain (owners, nonce, epoch, validator installed, live sessions), builds each chain's operation and the
-   tree, with the window of OA-06, and stores it as `prepared`.
+2. The Worker reads each chain (owners, nonce, epoch, revocation count, validator installed and with code, live sessions),
+   builds each chain's operation, with its first call (OA-38), and the tree, with the window of OA-06, and stores it as
+   `prepared`.
 3. The app rebuilds every leaf itself (OA-32), shows the operation in plain words and asks for one approval: a passkey
    assertion with the digest as challenge, or `eth_signTypedData_v4` for a wallet. A threshold of 2 asks the second
    signer the same way.
 4. The Worker rebuilds the tree from the typed arguments, the same window and a fresh read of the chains, compares the
-   root with what was signed, and stores the signature (`authorized`). This catches a compromised front, not a
-   compromised Worker (threats.md).
+   root with what was signed, refuses an operation whose first call is not the one of OA-38, and stores the signature
+   (`authorized`). This catches a compromised front, not a compromised Worker (threats.md).
 5. Each chain's operator simulates its leg and submits it from its relayer (`submitted`, `confirmed`), then reads the
-   result back (`verified`). A leg that fails in simulation is not sent, so its nonce is not spent.
+   result back (`verified`). A leg that fails in simulation is not sent, so its nonce is not spent. Each `handleOps` holds
+   one account, or the relayer sends the others again after a `FailedOp` (OA-36).
 6. When every leg is verified: readiness (below), and the app reports done.
 
 Walkaway (OA-22): the export is a JSON file with, per leg, the chain id, the EntryPoint, the calldata of `handleOps` and
 the value 0. `scripts/walkaway/owner-ops-submit.html` is a self-contained page in the repo, with no network call but the
-wallet's, that reads the file and sends each leg; `cast send` works too.
+wallet's, that reads the file and sends each leg; `cast send` works too. The tools that build calls themselves, with the
+Worker off, put `requireNotRevoked` first in every operation and `revokeAll` in every ordinary Stop, owner change, install and
+uninstall, as the Worker would ask (OA-35, OA-38).
+
+Runbook, after a front compromise: call `revokeAll` for the account on **every** chain, idle ones too, in ordinary Safe
+transactions built from a clean path (the walkaway page on a clean machine, not the app). A chain nobody touches keeps what
+was signed for it. T6 puts this line in the operations runbook.
 
 ### Signers
 
@@ -144,7 +166,7 @@ every execution too, so the registry must not stay off). Nobody has attested thi
   calls of the Safe to itself: `setRegistry(0, [], 0)`, `installModule(1, validator, "")`, `setRegistry(registry,
   attesters, threshold)`, and then `validator.revokeAll()`. The last one is not optional: every account starts at epoch 0,
   so an approval signed before the install would work after it, and a reinstall would bring back the ones from before the
-  uninstall. The registry is off only inside that batch and no third party takes part. It is folded into the next
+  uninstall. Like every `revokeAll`, it is operation 0 to a validator that has code on that chain (OA-35). The registry is off only inside that batch and no third party takes part. It is folded into the next
   owner transaction on that chain (a migration, the sibling setup of #309, a policy renewal), or is one step of its own.
   Whoever builds the batch
   chooses the attesters it puts back, so the Worker reads the registry, the attesters and the threshold before, and
@@ -156,7 +178,8 @@ every execution too, so the registry must not stay off). Nobody has attested thi
   the validator reverts there. The setup instead delegatecalls a small contract that enables Safe7579 and calls
   `initializeAccount` with both validators and no registry, as `MamoruRemoteInit` does for V4 remotes, and then
   `setRegistry` with the registry and its attesters, all inside `Safe.setup`. It does not call `revokeAll`: an approval that
-  creates the account has to name its epoch, 0, and changes it in the same operation. The tests carry a
+  creates the account has to name its epoch, 0, and changes it in the same operation. An account created any other way calls
+  it in its first owner transaction, before money goes there (OA-35). The tests carry a
   helper for it; the production one is part of T4b. It changes the address of new accounts only.
 - **Taking it out:** `uninstallModule` and `revokeAll`, one ordinary owner transaction per chain, with Mamoru off. Sessions
   go on.
