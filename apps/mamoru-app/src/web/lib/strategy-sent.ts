@@ -87,7 +87,7 @@ const TURN_LOST: readonly unknown[] = ['SAFE_NONCE_MOVED', 'SUPERSEDED', 'RENEWA
 export const stoppedFirst = (op: OpView, ops: readonly OpView[]): boolean =>
   TURN_LOST.includes(op.code) && ops.some((o) => o.kind === 'exit' && ownSeq(o.opId) !== null && o.state !== 'failed' && Date.parse(o.updatedAt) >= (preparedAt(op.prepareId) ?? Infinity))
 
-/** The owner stopped the account after this one ran. */
+/** A Stop of the owner that came after this one went through. */
 const stoppedAfter = (op: OpView, ops: readonly OpView[]): boolean => ops.some((o) => o.kind === 'exit' && o.state === 'confirmed' && (ownSeq(o.opId) ?? -1) > (ownSeq(op.opId) ?? Infinity))
 
 /** Another strategy was chosen after this transaction was prepared: there is nothing to approve again. Its own choice is in the list too, where the Worker kept it. */
@@ -166,7 +166,8 @@ function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: 
   }
   if (p.state !== 'unsure') return p
   if (why !== undefined) return view && view.askedAt > p.since ? { state: 'refused', ...its, message: why } : p
-  if (op?.state === 'confirmed' && stoppedAfter(op, ops)) return null
+  // One that ran is over. One that is still on its way ran before that Stop, or lost its turn to it: the history says which.
+  if (op && stoppedAfter(op, ops)) return op.state === 'confirmed' ? null : p
   // Its choice alone does not say that it left: the Worker keeps it also when nobody could say so. One that ran is done as well when an older 70 / 30 is what is in force.
   const ran = op?.state === 'confirmed' && at.strategy === p.strategy
   return ran || (taken(view, p) && (op !== undefined || there)) ? { state: 'done', ...its } : p

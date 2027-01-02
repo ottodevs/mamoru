@@ -71,7 +71,9 @@ const TABLE: [...Row, End][] = [
   [SENT, 'submitted', NOT_ITS, '*', '*', 'same'],
   ['unsure', 'not in the history', [...AFTER, ...BETWEEN], '*', '*', 'gone'],
   [SENT, ['submitted', 'confirmed'], [...AFTER, ...BETWEEN], '*', '*', 'gone'],
-  [SENT, 'submitted', 'its own', '*', '*', 'done'],
+  [SENT, 'submitted', 'its own', '*', ['on 70 / 30', 'not yet', 'another on its way'], 'done'],
+  // A Stop went through after it: it ran before that one, or lost its turn to it, and only the history says which.
+  [SENT, 'submitted', 'its own', '*', STOPPED, 'same'],
   // The choice alone does not say that it left: the Worker keeps it also when nobody could say so.
   ['unsure', 'not in the history', 'its own', '*', ['on 70 / 30', 'another on its way'], 'done'],
   ['unsure', 'not in the history', 'its own', '*', ['not yet', 'stopped'], 'same'],
