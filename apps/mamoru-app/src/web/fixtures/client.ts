@@ -1,4 +1,4 @@
-import { overCap, PRODUCTION_BANNER, SESSION_MARK, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
+import { overCap, PRODUCTION_BANNER, SESSION_MARK, type AppConfig, type BridgeOutRoute, BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ApiRequestError, type ApiClient, type VsIdleView } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
@@ -59,6 +59,9 @@ let followAsked = 0
 let refusedBehind = 0
 /** The signer that the other network still waits for. */
 const EARLIER = `0x5a7e${'e1'.repeat(18)}` as Hex0x
+/** ?route=deposited (dev only, otto/mamoru#692): the last move from Ethereum, at any state of it; `expired` stays so. ?wrongchain=arbitrum: 4 USDC where Mamoru can move nothing from. */
+const routeParam = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('route') as BridgeOutRoute['state'] | null) : null
+const onArbitrum = liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('wrongchain') === 'arbitrum'
 const param = (name: string) => liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).has(name)
 const fresh = param('fresh')
 // ?overcap (dev only): the armed approval met a 26.92 USDC deposit, over the 25 USDC cap. Nothing started.
@@ -518,7 +521,7 @@ const liveState = {
   ethereumUsdc: '150000000',
   // ?wrongchaineth (#211): 0.05537835 ETH on Ethereum until the owner converts it.
   ethereumEth: param('wrongchaineth') ? '55378350000000000' : '0',
-  bridge: { route: null, enabled: true } as BridgeOutView,
+  bridge: { route: routeParam ? { state: routeParam, amountUsdc: '150000000', outputUsdc: '149980000', at: new Date().toISOString(), bridge: 'cctp' } : null, enabled: true } as BridgeOutView,
   // ?sibling (dev only, #311): Mamoru can take over what is on Ethereum with one approval (with ?wrongchaineth for the ETH).
   sibling: { state: 'none', offered: param('sibling') } as EthereumSiblingView,
   owner: !fresh,
@@ -834,7 +837,9 @@ export const fixtureClient: ApiClient = {
     delay({
       address: FIXTURE_ADDRESS,
       accountChainId: 8453,
-      chains: param('wrongchain') || param('wrongchaineth')
+      chains: onArbitrum
+        ? [{ chainId: 42161, name: 'Arbitrum', status: 'observed' as const, block: 300_000_000, usdc: '4000000', eth: '0', observedAt: new Date().toISOString() }]
+        : param('wrongchain') || param('wrongchaineth')
         ? [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: param('wrongchain') ? liveState.ethereumUsdc : liveState.ethereumUsdc === '150000000' ? '0' : liveState.ethereumUsdc, eth: liveState.ethereumEth, observedAt: new Date().toISOString() }]
         : depositFirst
           ? // ?depositfirst: Ethereum read and empty, so the deposit card shows (a chain not observed keeps the dashboard).

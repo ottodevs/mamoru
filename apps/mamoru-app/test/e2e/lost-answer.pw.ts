@@ -351,24 +351,40 @@ test('leaving Monad: a step that is looked for waits in its screen, and Home doe
   await expect(note(page)).toHaveCount(0)
 })
 
-test('the move from Ethereum: its button waits, also after the page is loaded again', async ({ page }) => {
+test('the move from Ethereum: its button waits, also after the page is loaded again, and Home says it meanwhile', async ({ page }) => {
   await passkey(page)
   await page.clock.install()
-  await page.goto('/?wrongchain&lost=never')
+  const AT = (more: string) => `/positions?wrongchain&braismoney=v23&security=l2&${more}`
+  await page.goto(AT('lost=never'))
   const move = page.getByTestId('bridge-out')
-  await move.getByRole('button').click()
+  const asks = page.getByTestId('elsewhere')
+  // One tap prepares it, as when its steps were on the page.
+  await asks.getByRole('button', { name: 'Move to Base' }).click()
   await move.getByRole('button', { name: 'Approve' }).click()
   await expect(move.getByRole('button')).toHaveText('Checking')
   await page.reload()
+  const row = page.getByTestId('elsewhere-row')
+  await expect(row).toContainText('Checking your move from Ethereum')
+  await expect(asks).toHaveCount(0)
+  await row.getByRole('button').click()
   await expect(move.getByRole('button')).toHaveText('Checking')
   await expect(move.getByRole('button')).toBeDisabled()
   // The page before this one may have had its answer at the last moment.
   await page.clock.fastForward(12_000)
   await expect(move).toContainText('Your move from Ethereum was not sent.')
   await expect(move.getByRole('button')).toBeEnabled()
+  // Said in its sheet while that is open, and by the notice once it is closed, which opens it at the same step.
+  await expect(note(page)).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(note(page)).toContainText('Your move from Ethereum was not sent.')
+  await expect(asks).toHaveCount(0)
+  await note(page).getByRole('button', { name: 'Approve again' }).click()
+  await expect(move.getByRole('button', { name: 'Approve' })).toBeEnabled()
+  await expect(move).not.toContainText('not sent')
+  await expect(note(page)).toHaveCount(0)
   // Refused: why, once.
-  await page.goto('/?wrongchain&sent=refused')
-  await move.getByRole('button').click()
+  await page.goto(AT('sent=refused'))
+  await asks.getByRole('button', { name: 'Move to Base' }).click()
   await move.getByRole('button', { name: 'Approve' }).click()
   await expect(move).toContainText('You can withdraw less than that right now.')
   await expect(move).not.toContainText('not sent')

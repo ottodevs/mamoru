@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { FundingView, OpView, RecoveryRequestView, SessionView } from '@mamoru/domain'
+import type { BridgeOutView, OtherChainsView, FundingView, OpView, RecoveryRequestView, SessionView } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
@@ -402,13 +402,42 @@ describe('what is on its way is no notice, and what did not go through is the on
   })
 })
 
+describe('the move from Ethereum that the account counts (otto/mamoru#692)', () => {
+  const flight = { id: 'ethereum-route', kind: 'bridge' as const, from: 1, to: 8453, recipient: FIXTURE_ADDRESS, amountUsdc: '150000000', stage: 'burned' as const, feeUsdc: '0', finality: 'standard' as const }
+  const counted = (): FundingView => ({ ...still(), money: { ...still().money!, inFlight: [flight] } }) as FundingView
+  const route = (state: 'deposited' | 'filled', ago: number): BridgeOutView => ({ enabled: true, route: { state, amountUsdc: '150000000', outputUsdc: '149980000', at: new Date(Date.now() - ago).toISOString() } })
+  const home = async (path: string, move: BridgeOutView) => {
+    const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+    await router.load()
+    const qc = client(saved, counted())
+    qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), move)
+    return paint(qc, router)
+  }
+  const said = (html: string) => between(html, '<h1>', '</div>').replace(/^.*<\/h1>/, '').replace(/<[^>]+>/g, '')
+  test('is said once, from its own read, in the line or in the row that opens it', async () => {
+    expect(said((await home('/', route('deposited', 60_000))).html)).toBe('150.00 USDC on its way from Ethereum.')
+    const { html } = await home('/positions', route('deposited', 60_000))
+    expect([html.match(/data-testid="elsewhere-row"/g)?.length, html.includes('data-testid="transfer"')]).toEqual([1, false])
+    // It arrived, and the account was read before that.
+    expect(said((await home('/', route('filled', 1_000))).html)).not.toContain('Ethereum')
+  })
+  test('and from the account where its own read does not know it yet: sent from another device, after an older one', async () => {
+    for (const move of [{ enabled: true, route: null }, route('filled', 86_400_000)]) {
+      expect(said((await home('/', move)).html)).toBe('150.00 USDC moving from Ethereum to Base.')
+      expect((await home('/positions', move)).html).toContain('data-testid="transfer"')
+    }
+  })
+})
+
 describe('whatever the account has to say of itself, there is never a second box (otto/mamoru#692)', () => {
   const own = (n: number, kind: OpView['kind'], p: Partial<OpView> = {}) => ({ opId: `own-${n}-${kind}`, kind, state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z', ...p }) as OpView
   const idle = (usdc: string, p: Partial<FundingView> = {}): FundingView => ({ ...still(), active: false, positions: [], money: undefined, approval: undefined, usdc, cbbtc: '0', idle: [{ token: 'USDC', amount: usdc, decimals: 6, valueUsdc: usdc }], overCap: null, ...p }) as FundingView
   const over = { usdc: '120500000', capUsdc: '100000000', overCap: { code: 'DEPOSIT_OVER_CAP' as const, usdc: '120500000', capUsdc: '100000000', excessUsdc: '20500000' } }
   /** How the account is, with its history and what the line under the title says of it, where nothing is on its way. */
-  const STATES: Record<string, { f: () => FundingView | Promise<FundingView>; ops?: OpView[]; line: string | null; box?: boolean }> = {
+  const STATES: Record<string, { f: () => FundingView | Promise<FundingView>; ops?: OpView[]; line: string | null; box?: boolean; move?: BridgeOutView }> = {
     'nothing to say': { f: still, line: null },
+    'money on its way from Ethereum': { f: still, line: '150.00 USDC on its way from Ethereum.', move: { enabled: true, route: { state: 'deposited', amountUsdc: '150000000', outputUsdc: '149980000', at: new Date().toISOString() } } },
+    'money on its way from Ethereum and between two networks': { f: moving, line: '150.00 USDC on its way from Ethereum.', move: { enabled: true, route: { state: 'deposited', amountUsdc: '150000000', outputUsdc: '149980000', at: new Date().toISOString() } } },
     'read from chain, with Mamoru not answering': { f: () => ({ ...still(), source: 'chain', active: false, approval: undefined, engine: undefined, chainRead: { positions: 'listed', listedAt: new Date(Date.now() - 2_400_000).toISOString() } }) as FundingView, line: 'Mamoru is not answering. Retrying.' },
     'over the limit': { f: () => idle(over.usdc, over), ops: [], line: null, box: true },
     'under the minimum': { f: () => idle('6930000', { deployed: false, deployMinUsdc: '20000000' }), ops: [], line: 'Add 13.07 USDC to start Mamoru.' },
@@ -419,13 +448,14 @@ describe('whatever the account has to say of itself, there is never a second box
   }
   const inTwoDays = Date.now() + 2 * 86_400_000
   /** What may ask for the one box, besides what the account says: each one by itself. */
-  const NOTICES: Record<string, { session?: SessionView; ops?: OpView[]; f?: (f: FundingView) => FundingView; status?: unknown; recovery?: RecoveryRequestView }> = {
+  const NOTICES: Record<string, { session?: SessionView; ops?: OpView[]; f?: (f: FundingView) => FundingView; status?: unknown; recovery?: RecoveryRequestView; other?: OtherChainsView['chains'] }> = {
     'no other notice': {},
     'a recovery that waits': { session: { ...saved, recoveryAlertBanner: true }, recovery: { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS, module: '0x5a7e000000000000000000000000000000000004', startedAt: new Date(inTwoDays - 3 * 86_400_000).toISOString(), executeAfter: new Date(inTwoDays).toISOString(), ours: false } },
     'signers that Mamoru does not know': { session: unsaved, status: { ...guardianStatus(1), heldByOthers: true } },
     'what did not go through': { ops: [{ ...own(20, 'transfer', { state: 'failed', amountUsdc: '5000000' }), updatedAt: new Date(Date.now() - 3_600_000).toISOString() }] },
     'a renewal': { f: (f) => (f.active ? { ...f, approval: dueApproval as FundingView['approval'] } : f) },
     'the security': { session: unsaved },
+    'money on another network and the security': { session: unsaved, other: [{ chainId: 42161, name: 'Arbitrum', status: 'observed', block: 1, usdc: '4000000', eth: '0', observedAt: '2026-11-01T00:00:00.000Z' }] },
     'the security and a renewal': { session: unsaved, f: (f) => (f.active ? { ...f, approval: dueApproval as FundingView['approval'] } : f) },
   }
   for (const [state, s] of Object.entries(STATES))
@@ -434,6 +464,8 @@ describe('whatever the account has to say of itself, there is never a second box
         for (const path of ['/', '/positions', '/history']) {
           const qc = client(n.session ?? saved, (n.f ?? ((f) => f))(await s.f()), [...(n.ops ?? []), ...(s.ops ?? v23Ops())])
           if (n.status) qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), n.status)
+          qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), s.move ?? { route: null, enabled: true })
+          if (n.other) qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: n.other })
           if (n.recovery) qc.setQueryData(queryKeys.recoveryRequests(FIXTURE_ACCOUNT_KEY), { requests: [n.recovery] })
           const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
           await router.load()
@@ -442,7 +474,7 @@ describe('whatever the account has to say of itself, there is never a second box
           const boxes = top.match(/class="(?:sign-band|wc-note|card[^"]*)"/g)?.length ?? 0
           expect([state, name, path, boxes]).toEqual([state, name, path, name === 'no other notice' && !s.box ? 0 : name === 'a renewal' && !s.box && (state.startsWith('read from') || state === 'under the minimum') ? 0 : 1])
           const line = between(html, '<h1>', '</div>').replace(/^.*<\/h1>/, '').replace(/<[^>]+>/g, '')
-          if (s.line && !(path === '/positions' && state.startsWith('money between'))) expect([state, name, path, line]).toEqual([state, name, path, s.line])
+          if (s.line && !(path === '/positions' && state.startsWith('money '))) expect([state, name, path, line]).toEqual([state, name, path, s.line])
         }
     })
 })

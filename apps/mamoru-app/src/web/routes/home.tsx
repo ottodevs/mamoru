@@ -28,8 +28,8 @@ import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENT
 import { arrivedAfter, askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, leftAfter, less, lessIdle, outs, owedTo, rowKey, signedNow, splitLess, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../lib/at-once.ts'
 import { clearOf, fromKept, keepAccount, keptShown, SAY_AGE_MS, setClear } from '../lib/kept.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
-import { inHistory, isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend } from '../lib/lost-answer.ts'
-import { closedNotices, failuresInOrder, homeLine, homeNotice, lineCopy, onItsWay, OVER, ownersFirst } from '../lib/notices.ts'
+import { inHistory, isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend, type MoveKind } from '../lib/lost-answer.ts'
+import { closedNotices, elsewhereId, failuresInOrder, homeLine, homeNotice, lineCopy, onItsWay, OVER, ownersFirst } from '../lib/notices.ts'
 import { activationLive, everStarted, failedLine, needsRetry, stoppedBy, STRATEGY_FAILED, toDoAgain, underWay, waitsForMoney, withdrawalLine } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, lastLines, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
@@ -52,7 +52,7 @@ import { BASE_SLEEVE, explorerAddress, explorerTx, knownChain, sleeveChain, useC
 import { JPYT_CAPTION, receiveLine, withdrawOptions } from '../lib/withdraw-assets.ts'
 import { DepositDetails, hasMoney } from './add-money.tsx'
 import type { Landed } from '../components/connect-wallet.tsx'
-import { fundsElsewhere, startsFromEthereum, WrongNetwork } from '../components/other-chain-notice.tsx'
+import { askLabel, BRIDGE_CHAIN_ID, elsewhereCopy, elsewhereNow, ElsewhereRow, ElsewhereSheet, fundsElsewhere, moveUnderway, startsFromEthereum } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
 import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
@@ -2098,10 +2098,10 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
 }
 
 /** otto/mamoru#680: what Home says of an approval whose answer was lost, once it is known that it was not sent, or that nobody can say. */
-export function LostNote({ l, can, onRetry, onClose }: { l: LostSend; can: (kind: Retried) => boolean | null; onRetry: (kind: Retried) => void; onClose: () => void }) {
+export function LostNote({ l, can, onRetry, onClose }: { l: LostSend; can: (kind: Retried | MoveKind) => boolean | null; onRetry: (kind: Retried | MoveKind) => void; onClose: () => void }) {
   const maskText = useMaskText()
   // One that could not be checked is not offered again from here, nor one that has a screen of its own.
-  const kind = l.state === 'never' && (inHistory(l.kind) || l.kind === 'strategy') ? l.kind : null
+  const kind = l.state === 'never' && (inHistory(l.kind) || l.kind === 'strategy' || isMove(l.kind)) ? l.kind : null
   return (
     <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-over={l.state}>
       <span className="text-[0.85rem]">{maskText(lostLine(l))}</span>
@@ -2257,7 +2257,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   // What a dialog is about is said there while it is open, and here once it is closed: never in both.
   const inDialog = dialog === 'withdraw' ? 'transfer' : dialog === 'stop' ? 'exit' : dialog === 'start' ? 'activate' : null
-  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey]).filter((l) => l.kind !== inDialog)
+  /** otto/mamoru#692: the network whose money has its sheet open, and what the button that opened it asked for. */
+  const [awayAt, setAwayAt] = useState<number | null>(null)
+  const begin = useRef<MoveKind | null>(null)
+  const openAway = (chainId: number, act: MoveKind | null) => {
+    begin.current = act
+    setAwayAt(chainId)
+  }
+  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey]).filter((l) => l.kind !== inDialog && !(isMove(l.kind) && awayAt !== null))
   const [renewAsked, setRenewAsked] = useState(false)
   const renewShown = useRef(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
@@ -2393,6 +2400,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const chainKey = chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
   const sibling = useEthereumSibling(chainKey)
   const otherChains = useOtherChains(chainKey)
+  const bridgeOut = useBridgeOut(chainKey)
+  const lostMoves = useLostSends(chainKey).filter((l) => l.state === 'lost')
   const shortNow = belowNow && !(sibling.data?.offered && startsFromEthereum(otherChains.isError ? undefined : otherChains.data)) ? belowNow : null
   const heldBack = !!overNow || !!shortNow
   // Nothing is said of it while the money that changes it is on its way, nor until the account is read with it. Start waits for that reading.
@@ -2403,6 +2412,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const canStart = unstarted && !heldBack
   const one = useOneApproval(accountKey, true)
   const oneOpen = !!one.parts && !one.finished && (!heldBack || one.parts.some((p) => p.signed))
+  // otto/mamoru#692: the money on other networks: what is asked about it, the line of what goes from there, and the words beside the total. An amount
+  // seen before a check that failed is not claimed to be there now; a move on its way stays so while one read of it fails.
+  const startPending = unstarted || oneOpen
+  const away = elsewhereNow({ view: otherChains.isError ? undefined : otherChains.data, move: bridgeOut.data, canMove: !bridgeOut.isError && bridgeOut.data?.enabled === true, sibling: sibling.data, startPending, lost: lostMoves })
+  const awayRead = !otherChains.isLoading && (fundsElsewhere(otherChains.data).length === 0 || !(bridgeOut.isLoading || sibling.isLoading))
   // otto/mamoru#135 review: whether this card offers Stop or a restart turns on f.positions, part of the
   // operator's cache (up to 60 s behind) — never invalidated by an engine move this client did not just submit
   // itself (another tab's stop, say). The moment the account looks idle, ask for a fresh (<=2 s) read instead
@@ -2446,13 +2460,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const manual = useThrottledRefresh(refreshAll, funding.dataUpdatedAt)
 
   // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
-  // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
+  // seen at its address on another network, or on its way from there, is money: the read its notice shows (same query).
   // Base sleeve only: the card, its copy and the reads below are about Base and the chains it watches.
   const depositFirstOn = sessionData?.depositFirst === true && chain.chainId === BASE_SLEEVE.chainId
   // otto/mamoru#202: two Max options on Withdraw and its progress in the notice area; off, today's screen.
   const withdrawTiersOn = withdrawTiersFor(placed?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
   const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
-  const bridgeOut = useBridgeOut(otherKey)
   const route = bridgeOut.data?.route ?? null
   // Fail closed: a read not answered yet or failed is not "nothing there". The move from Ethereum answers 404 where the
   // operator has no Ethereum route at all, which is the one failure that means none.
@@ -2529,14 +2542,24 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
   // everything (otto/mamoru#470).
   const workingShown = !!f && !noPositions && !empty
-  const transfers = (read?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
-  // otto/mamoru#692: an account that was over the limit and is not any more: if it is again, it is said again.
-  const overPast = !!read && !fromChain && !overNow && closed.includes(OVER)
+  // The one from Ethereum is said from its own read, which knows how it goes, and for which this one can be late. Sent from another device, it is not
+  // known there until it is asked for again.
+  const ownRoute = !!route && (moveUnderway(route) || Date.parse(route.at) > funding.dataUpdatedAt - 60_000)
+  const inFlightNow = (read?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
+  const transfers = ownRoute ? inFlightNow.filter((t) => t.from !== BRIDGE_CHAIN_ID) : inFlightNow
+  const routeUnknown = !ownRoute && chainKey !== undefined && inFlightNow.some((t) => t.from === BRIDGE_CHAIN_ID)
   useEffect(() => {
-    if (!overPast) return
-    closedNotices.forget(accountKey, OVER)
-    setClosed((all) => all.filter((id) => id !== OVER))
-  }, [overPast, accountKey])
+    if (routeUnknown) for (const key of [queryKeys.bridgeOut, queryKeys.otherChains]) void qc.invalidateQueries({ queryKey: key(accountKey) })
+  }, [routeUnknown, funding.dataUpdatedAt, qc, accountKey])
+  // otto/mamoru#692: an account that was over the limit, or had money on another network, and not any more, as it was seen there or it left: if it is so
+  // again, it is said again.
+  const awayGone = otherChains.isError ? [] : (otherChains.data?.chains ?? []).filter((c) => (c.status === 'observed' && !away.there.some((x) => x.chainId === c.chainId)) || (c.chainId === BRIDGE_CHAIN_ID && away.going !== null)).map((c) => elsewhereId(c.chainId))
+  const notSo = [...(!!read && !fromChain && !overNow ? [OVER] : []), ...awayGone].filter((id) => closed.includes(id)).join(' ')
+  useEffect(() => {
+    if (!notSo) return
+    for (const id of notSo.split(' ')) closedNotices.forget(accountKey, id)
+    setClosed((all) => all.filter((id) => !notSo.split(' ').includes(id)))
+  }, [notSo, accountKey])
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
   const asked = read?.active ? read.approval : null
   const approvalAsk = !!asked && !heldBack && approvalOpen && (asked.renewDue || !!asked.paused || !!asked.expired || (asked.missing ?? 0) > 0 || !!asked.usage || !!asked.upgrade || !!asked.capRaise) && !renewing && !leaveRenews
@@ -2590,12 +2613,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const canChooseNow = choosable && !mine?.readOnly
   /** One of an earlier visit did not go through: what comes after it waits for this visit's history, and not for long. */
   const failureFirst = oldFailure && !ops.isError && !heldEnough
+  const awayAsk = away.asks.find((a) => !closed.includes(elsewhereId(a.c.chainId))) ?? null
   const notice = homeNotice({
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
     failed: failures.length > 0 || (opsPending || (choicesPending && !!lastMove && !moveOver(lastMove)) ? null : false),
     over: over && !closed.includes(OVER) ? (failureFirst ? null : true) : false,
     signature: cases.length > 0 ? (failureFirst ? null : true) : fundsRead ? false : null,
+    // Behind a guardian nobody knows, so not before that is read.
+    elsewhere: !awayRead || security.pending ? null : awayAsk !== null,
     // Nor is one asked for while nobody can say what came of the last one.
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !undecided(strategyHere) && !checking('strategy') && !strategyView.keptPools && !mine?.readOnly : null,
     recoveryOffered: recoveryOffered(mine),
@@ -2629,7 +2655,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // it stays, or a passkey answer on its way would be lost.
   const signWaits = notice === 'recovery' || (notice === 'security' && ownersFirst(security.sec))
   const ownersPending = !sessionRead || security.pending || recoveries.isLoading
-  const renewOpen = renewAsked && dialog === null && !example && (renewShown.current || !(signWaits || ownersPending))
+  const renewOpen = renewAsked && dialog === null && awayAt === null && !example && (renewShown.current || !(signWaits || ownersPending))
   // After the commit: a render React throws away has shown nothing.
   useLayoutEffect(() => {
     renewShown.current = renewOpen
@@ -2664,7 +2690,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   // otto/mamoru#510: POSITIONS has a dot while money is moving (a transfer between networks, a move the engine works
   // through, an operation in progress); HISTORY while there are rows newer than this viewer's last visit to History.
-  const moving = !!f && (transfers.length > 0 || !!plan || !!f.progress || !!f.engine?.placing)
+  const moving = !!f && (transfers.length > 0 || away.going !== null || !!plan || !!f.progress || !!f.engine?.placing)
   const latestAt = ops.isSuccess ? (histRows.reduce<string | null>((a, r) => (r.entry.type === 'op' && isSent(r.entry.op) ? a : a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
@@ -2699,7 +2725,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const aging = Number.isFinite(keptAt)
   // So does the line of what is being checked, which says something else when that takes long.
   const checks = [...lostLines.filter((l) => !isOver(l)), ...(ended?.state === 'unsure' ? [{ kind: 'strategy' as const, at: ended.since }] : [])]
-  const ticks = aging || checks.length > 0
+  const ticks = aging || checks.length > 0 || away.checking
   useEffect(() => {
     if (!ticks) return
     const t = setInterval(minute, 60_000)
@@ -2710,6 +2736,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
   // otto/mamoru#682, #692: what is on its way, and how the account is, are no notice, and take the place of the line under the title (lib/notices.ts).
   const between = tab === 'positions' && workingShown ? null : betweenLine(transfers, stuck?.chainId ?? null)
+  // otto/mamoru#692: on Positions, a row for each other network that has something, or that it goes from, which opens what there is to know and to do.
+  const going = away.going?.replace(/\.$/, '')
+  const awayRows = [...(going && !away.there.some((c) => c.chainId === BRIDGE_CHAIN_ID) ? [{ id: BRIDGE_CHAIN_ID, name: elsewhereCopy.ethereum, text: going }] : []), ...away.there.map((c) => ({ id: c.chainId, name: c.name, text: (c.chainId === BRIDGE_CHAIN_ID && going) || elsewhereCopy.row(c) }))].map((r) => (
+    <ElsewhereRow key={r.id} name={r.name} text={maskText(r.text)} onOpen={() => openAway(r.id, null)} />
+  ))
   const line = homeLine({
     down: liveDown || read?.source === 'chain',
     old: keptAgo,
@@ -2721,6 +2752,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       checks,
     }),
     // Positions has each one in a row that opens, and why one is late.
+    ethereum: tab === 'positions' && f ? null : away.going,
     between,
     needs: over && notice !== 'over' && !failureFirst ? lineCopy.over(usd(ceilCents(BigInt(over.excessUsdc)))) : below ? lineCopy.below(usd(ceilCents(below.missingUsdc))) : null,
     stopped: stopped && !(signs && signFirst === 'stopped'),
@@ -2745,7 +2777,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   )
   /** What came to nothing, with the way to approve it again and the way to have read it. */
   const failureNote = (f: (typeof failures)[number]): ReactNode => {
-    if ('lost' in f) return note(`lost:${f.lost.id}`, <LostNote l={f.lost} can={(kind) => canRetry(kind) && !(kept || opsKept)} onRetry={(kind) => (lostSends.drop(f.lost.id), retry(kind))} onClose={() => lostSends.close(f.lost.id)} />, 'lost-note')
+    if ('lost' in f) {
+      const again = (kind: Retried | MoveKind) => (isMove(kind) ? (!mine?.readOnly && away.asks.some((a) => a.act === kind) ? true : null) : canRetry(kind) && !(kept || opsKept))
+      const onRetry = (kind: Retried | MoveKind) => (lostSends.drop(f.lost.id), isMove(kind) ? openAway(BRIDGE_CHAIN_ID, kind) : retry(kind))
+      return note(`lost:${f.lost.id}`, <LostNote l={f.lost} can={again} onRetry={onRetry} onClose={() => lostSends.close(f.lost.id)} />, 'lost-note')
+    }
     const line = 'op' in f ? (f.op.kind === 'transfer' || f.op.kind === 'exit' || f.op.strategyMove ? failedLine(f.op) : f.r.text) : itsLine ? STRATEGY_FAILED : f.refused.message
     return note(
       'op' in f ? `retry:${f.r.id}` : 'strategy',
@@ -2786,11 +2822,32 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           ),
         ]
       : []),
+    ...(awayAsk && notice === 'elsewhere'
+      ? [
+          note(
+            'elsewhere',
+            <span className="flex flex-wrap items-center justify-between gap-3" role="status">
+              <span className="text-[0.85rem]">{maskText(awayAsk.text)}</span>
+              <span className="flex gap-2">
+                {awayAsk.act && !mine?.readOnly ? (
+                  <button type="button" className="chipbtn" aria-haspopup="dialog" onClick={() => openAway(awayAsk.c.chainId, awayAsk.act)}>
+                    {askLabel[awayAsk.act]}
+                  </button>
+                ) : null}
+                <button type="button" className="chipbtn" onClick={() => closeNotice(elsewhereId(awayAsk.c.chainId))}>
+                  {lostCopy.close}
+                </button>
+              </span>
+            </span>,
+            'elsewhere',
+          ),
+        ]
+      : []),
   ]
   // otto/mamoru#634: the band and Withdraw arrive with reads of their own; until those are in, the tab keeps the room and the
   // buttons it had on the last visit. Withdraw is off until there is something it can act on, as with a past reading.
   const wrap = useRef<HTMLDivElement>(null)
-  const settled = fundsRead && strategyRead && !ownersPending && !opsPending
+  const settled = fundsRead && strategyRead && !ownersPending && !opsPending && awayRead
   const readActions = headActions({ tab, example, empty, noWithdraw })
   const look = useLastLook({ accountKey, tab, settled, live: !liveDown && !security.failed && !recoveries.isError && !strategy.isError, head: readActions, wrap })
   const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
@@ -2812,16 +2869,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       )}
     </div>
   ) : null
-  const frame = (
-    <>
-      <WrongNetwork accountKey={accountKey} startPending={unstarted || oneOpen} />
-      {frameNotes.length ? (
-        <div className="wc-notes frame-notes" data-testid="frame-notes">
-          {frameNotes}
-        </div>
-      ) : null}
-    </>
-  )
+  const frame = frameNotes.length ? (
+    <div className="wc-notes frame-notes" data-testid="frame-notes">
+      {frameNotes}
+    </div>
+  ) : null
 
   return (
     <>
@@ -2892,7 +2944,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             down={liveDown}
             chain={fromChain ? (f?.chainRead ?? { positions: 'unknown', listedAt: null }) : null}
             total={total}
-            scopeNote={past && !cached ? moneyCopy.pastScope : [totalScopeNote(f, !!monadSleeve, false), unpricedIdle.length ? homeCopy.unpricedIdle(unpricedIdle) : null].filter(Boolean).join(' ') || null}
+            scopeNote={past && !cached ? moneyCopy.pastScope : [totalScopeNote(f, !!monadSleeve, false), unpricedIdle.length ? homeCopy.unpricedIdle(unpricedIdle) : null, away.there.length ? maskText(elsewhereCopy.total(away.there)) : null].filter(Boolean).join(' ') || null}
             transfers={[]}
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
@@ -2915,6 +2967,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         ) : (
           <>
             {strategyRow}
+            {awayRows.length ? <div className="wc-notes frame-notes">{awayRows}</div> : null}
             {noPositions ? (
               <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} />
             ) : (
@@ -2935,6 +2988,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       </div>
       <SiteFooter />
 
+      <Modal open={awayAt !== null} onClose={() => setAwayAt(null)} title={elsewhereCopy.sheet(otherChains.data?.chains.find((c) => c.chainId === awayAt)?.name ?? elsewhereCopy.ethereum)}>
+        {awayAt !== null ? <ElsewhereSheet accountKey={accountKey} chainId={awayAt} startPending={startPending} act={!mine?.readOnly} begin={begin} /> : null}
+      </Modal>
       {f && s ? (
         <>
           <Modal open={dialog === 'add'} onClose={() => setDialog(null)} title={homeCopy.add}>

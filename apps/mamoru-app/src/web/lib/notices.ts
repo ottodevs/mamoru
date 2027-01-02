@@ -7,9 +7,9 @@ import { strategiesCopy, type StrategyId } from './strategies.ts'
 
 /**
  * What holds the band. `failed`: an approval did not go through, was not sent or could not be checked; `over`: the account holds more than Mamoru
- * starts with; `signature`: the engine waits for the owner; `backup`: only the passkey backup is left to tick.
+ * starts with; `signature`: the engine waits for the owner; `elsewhere`: money on another network; `backup`: only the passkey backup is left to tick.
  */
-export type HomeNotice = 'recovery' | 'failed' | 'over' | 'signature' | 'security' | 'strategies' | 'backup'
+export type HomeNotice = 'recovery' | 'failed' | 'over' | 'signature' | 'elsewhere' | 'security' | 'strategies' | 'backup'
 
 /** Who holds the account is the question: others do already, or a recovery waits. Nothing is signed before that is read. */
 export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?.known && (sec.reason === 'held-by-others' || sec.reason === 'unknown-module' || !!sec.recoveryWaiting)
@@ -18,7 +18,8 @@ export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?
  * A recovery someone started comes first: it has a date and the owner can still cancel it. So does an account that ended with
  * owners Mamoru does not know: nobody is asked to sign on it before they read that. Then what the owner approved and came to nothing
  * (otto/mamoru#682): they think it is done, and it can be closed. Then the limit, as nothing starts over it (otto/mamoru#692). Then a signature,
- * without which the engine does nothing. Then the account's security, and only once that is settled the choice of a strategy.
+ * without which the engine does nothing. Then the money that is on another network, which earns nothing there. Then the account's security, and only
+ * once that is settled the choice of a strategy.
  *
  * Security is settled at level 2 (a second signer and a recovery method), or with a second signer where the recovery cannot
  * be set up yet: a notice nobody can act on would keep the strategy out for good. A guardian nobody knows can always be removed. Never while the owners were not read.
@@ -26,16 +27,18 @@ export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?
  * otto/mamoru#634: `null` is "not read yet". What comes after it in this order waits, or it would show for a moment and leave. Three do not: the limit
  * and a signature, as the engine waits for them and a history may take long, and a guardian nobody knows.
  */
-export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; failed: boolean | null; over: boolean | null; signature: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
+export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; failed: boolean | null; over: boolean | null; signature: boolean | null; elsewhere: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
   if (o.recovery) return 'recovery'
   const { sec } = o
   if (ownersFirst(sec)) return 'security'
   if (o.failed) return 'failed'
   if (o.over) return 'over'
   if (o.signature) return 'signature'
+  if (sec?.known && sec.reason === 'unknown-guardian') return 'security'
+  if (o.failed === null || o.over === null || o.signature === null || o.elsewhere === null) return null
+  // Also where the security cannot be read: who waits for that read is the page (`elsewhere` is null until it is in).
+  if (o.elsewhere) return 'elsewhere'
   if (!sec?.known) return null
-  if (sec.reason === 'unknown-guardian') return 'security'
-  if (o.failed === null || o.over === null || o.signature === null) return null
   if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
   if (o.strategies === null) return null
   if (o.strategies) return 'strategies'
@@ -64,9 +67,11 @@ const keep = (accountKey: string, ids: readonly string[]): void => {
 }
 /** The notice of an account over the limit, as it is closed. */
 export const OVER = 'over'
+/** The one of money on another network. */
+export const elsewhereId = (chainId: number): string => `elsewhere:${chainId}`
 /**
  * The notices that were closed, in this browser, so they are not back at the next visit: what did not go through by its operation, a stopped account
- * by its Stop, and one over the limit for as long as it is over it. No amount is kept.
+ * by its Stop, and one over the limit, or with money on another network, for as long as that is so. No amount is kept.
  */
 export const closedNotices = {
   get: (accountKey: string): readonly string[] => {
@@ -109,10 +114,10 @@ export const lineCopy = {
  * otto/mamoru#692: the line under the title, one thing at a time. Nothing else says that Mamoru does not answer, nor how old the figures are. Then what
  * is on its way: what the owner approved, and the money that Mamoru moves. Last how the account is: what it lacks to start, or that it is stopped.
  */
-export function homeLine(o: { down: boolean; old: string | undefined; way: string | null; /** Between the owner's accounts on two networks. */ between: string | null; /** What it takes to start. */ needs: string | null; stopped: boolean }): HomeLine | null {
+export function homeLine(o: { down: boolean; old: string | undefined; way: string | null; /** From Ethereum. */ ethereum: string | null; /** Between the owner's accounts on two networks. */ between: string | null; /** What it takes to start. */ needs: string | null; stopped: boolean }): HomeLine | null {
   if (o.down) return { text: lineCopy.down, kind: 'going' }
   if (o.old !== undefined) return { text: o.old, kind: 'age' }
-  const going = o.way ?? o.between
+  const going = o.way ?? o.ethereum ?? o.between
   if (going !== null) return { text: going, kind: 'going' }
   const state = o.needs ?? (o.stopped ? lineCopy.stopped : null)
   return state === null ? null : { text: state, kind: 'state' }

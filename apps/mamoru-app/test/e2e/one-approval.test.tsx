@@ -63,7 +63,7 @@ describe('the Ethereum notice with one approval (#311)', () => {
 
   test('offered while Start is still to be approved: the notice says Start covers it and has no button of its own', () => {
     const { text, html } = notice(client({ state: 'none', offered: true }), true)
-    expect(text).toContain('The approval to start Mamoru below covers it too')
+    expect(text).toContain('The approval to start Mamoru covers it too')
     expect(html).not.toContain('data-testid="ethereum-approval"')
     expect(html).not.toContain('data-testid="eth-convert"')
   })

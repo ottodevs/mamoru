@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { useBegin, type Begin } from '../lib/begin.ts'
 import { beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { approveSibling, nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
@@ -14,9 +15,9 @@ export const ethereumCopy = {
   /** The notice body when the account can hand its Ethereum funds to Mamoru with one approval (#311). */
   offered: (name: string) =>
     `This is not part of your Mamoru balance yet: it is at your address on ${name}. Approve once and Mamoru turns it into USDC and brings it to this same account on Base by itself. The ${name} gas comes out of what is there. Do not send more on ${name}.`,
-  /** The same, while Start (below) is still to be approved: Start covers it. */
+  /** The same, while Start is still to be approved: Start covers it. */
   withStart: (name: string) =>
-    `This is not part of your Mamoru balance yet: it is at your address on ${name}. The approval to start Mamoru below covers it too: Mamoru then turns it into USDC and brings it to this same account on Base by itself. Do not send more on ${name}.`,
+    `This is not part of your Mamoru balance yet: it is at your address on ${name}. The approval to start Mamoru covers it too: Mamoru then turns it into USDC and brings it to this same account on Base by itself. Do not send more on ${name}.`,
   /** Set up, or on its way: Mamoru brings it over; nothing to approve. */
   underway: (name: string) => `This is not part of your Mamoru balance yet: it is at your address on ${name}, and Mamoru is bringing it to this same account on Base. Do not send more on ${name}.`,
   state: {
@@ -106,7 +107,7 @@ export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow
  * The Ethereum part alone, from the notice (#311): for an account already running on Base, or one that left it for
  * later. One prepare, one passkey prompt, two taps.
  */
-export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
+export function EthereumApprovalAction({ accountKey, begin }: { accountKey: string; begin?: Begin | undefined }) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
@@ -121,6 +122,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const approveRef = useRef<() => Promise<void>>(async () => undefined)
   approveRef.current = approve
   useEffect(() => forget, [accountKey, prepared, forget])
+  useBegin(begin, 'sibling', prepare)
 
   async function prepare() {
     lost.clear()

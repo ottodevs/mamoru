@@ -16,7 +16,7 @@ import { MonadConsentDialog, SplitTable, splitRows } from '../components/monad-c
 import { BottomBar, EngineLine, MainTabs, TabHead, TabSkeleton } from '../components/tabs.tsx'
 import { LogOut, TopNav } from '../components/nav.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
-import { OtherChainNotice } from '../components/other-chain-notice.tsx'
+import { ElsewhereRow, OtherChainNotice } from '../components/other-chain-notice.tsx'
 import { PositionSheet } from '../components/position-sheet.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { ReportCard } from '../components/report-dialog.tsx'
@@ -356,6 +356,9 @@ function Bands() {
       </Spec>
       <Spec name="OtherChainNotice (wrong network)" file="components/other-chain-notice.tsx" wide>
         <OtherChainNotice view={otherChains} />
+      </Spec>
+      <Spec name="ElsewhereRow (money on another network, in Positions)" file="components/other-chain-notice.tsx" wide>
+        <ElsewhereRow name="Ethereum" text="150.00 USDC, not in your total" onOpen={noop} />
       </Spec>
       <Spec name="StuckNote" file="components/money-map.tsx" wide>
         {stuck ? <StuckNote reason={stuck.stuckReason} from={stuck.from} to={stuck.to} burnTx={stuck.burnTx} landed /> : <span>no fixture</span>}

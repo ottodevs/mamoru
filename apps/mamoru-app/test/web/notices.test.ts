@@ -21,6 +21,7 @@ const ORDER = [
   ['more than Mamoru starts with', 'over'],
   ['a signature', 'signature'],
   ['a guardian Mamoru does not know', 'security'],
+  ['money on another network', 'elsewhere'],
   ['the security of the account', 'security'],
   ['the choice of a strategy', 'strategies'],
   ['the backup of the passkey', 'backup'],
@@ -57,6 +58,7 @@ function at(...on: What[]): string | null {
     failed: has('what did not go through'),
     over: has('more than Mamoru starts with'),
     signature: has('a signature'),
+    elsewhere: has('money on another network'),
     strategies: has('the choice of a strategy'),
     recoveryOffered: true,
   })
@@ -73,6 +75,7 @@ describe('the one notice', () => {
       'more than Mamoru starts with': 'over',
       'a signature': 'signature',
       'a guardian Mamoru does not know': 'security: unknown-guardian',
+      'money on another network': 'elsewhere',
       'the security of the account': 'security: no-second-signer',
       'the choice of a strategy': 'strategies',
       'the backup of the passkey': 'backup',
@@ -154,12 +157,13 @@ describe('what is only on its way', () => {
 })
 
 describe('the line under the title', () => {
-  const none = { down: false, old: undefined, way: null, between: null, needs: null, stopped: false }
+  const none = { down: false, old: undefined, way: null, ethereum: null, between: null, needs: null, stopped: false }
   /** In the order in which they are said. */
   const LINES = [
     ['Mamoru does not answer', { down: true }, 'Mamoru is not answering. Retrying.', 'going'],
     ['how old the figures are', { old: 'Last reading 40 min ago' }, 'Last reading 40 min ago', 'age'],
     ['what the owner approved', { way: 'Mamoru is starting.' }, 'Mamoru is starting.', 'going'],
+    ['money from Ethereum', { ethereum: '150.00 USDC on its way from Ethereum.' }, '150.00 USDC on its way from Ethereum.', 'going'],
     ['money between two networks', { between: '30.00 USDC moving from Base to Monad.' }, '30.00 USDC moving from Base to Monad.', 'going'],
     ['what it takes to start', { needs: lineCopy.below('13.07') }, 'Add 13.07 USDC to start Mamoru.', 'state'],
     ['a stopped account', { stopped: true }, 'Mamoru is stopped.', 'state'],

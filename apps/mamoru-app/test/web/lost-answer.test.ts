@@ -1291,7 +1291,9 @@ describe('a line that says what came of it', () => {
     const l = { ...unread, seenAt: 5 * day }
     expect([L.onHome(l, [], 6 * day - 1), L.onHome(l, [], 6 * day), L.onHome(l, [l.id], 1)]).toEqual([true, false, false])
     expect([L.onHome(unread, [], 7 * day - 1), L.onHome(unread, [], 7 * day)]).toEqual([true, false])
-    // One that is checked is said for as long as it is, and only once its answer is known to be lost. A move has its own notice.
+    // One that is checked is said for as long as it is, and only once its answer is known to be lost. What goes from Ethereum has its own line for that,
+    // and is said here once it is over (otto/mamoru#692).
+    expect([L.onHome({ ...l, kind: 'bridge' }, [], 6 * day - 1), L.onHome({ ...l, kind: 'bridge' }, [], 6 * day)]).toEqual([true, false])
     const at = (state: LostSend['state'], kind: LostSend['kind'] = 'exit') => L.onHome({ ...l, kind, state, overAt: undefined }, [], 3 * day)
     expect([at('lost'), at('sent'), at('asked'), at('lost', 'bridge')]).toEqual([true, false, false, false])
   })
@@ -1375,7 +1377,7 @@ test('the words: what is checked or what did not happen, and never how it works'
   }
   const of = (state: LostSend['state'], kind: LostSend['kind'], amountUsdc?: string) => L.lostLine({ state, kind, amountUsdc })
   expect([of('lost', 'activate'), of('never', 'activate'), of('unchecked', 'activate')]).toEqual(['Mamoru is checking that it started.', 'Mamoru did not get your approval to start.', 'Mamoru could not check that it started. Look at History before you approve it again.'])
-  expect([of('sent', 'sibling'), of('never', 'sibling'), of('unchecked', 'sibling')]).toEqual(['Mamoru is checking your last approval.', 'Your approval on Ethereum was not sent.', 'Mamoru could not check your last approval. Look at your account before you approve it again.'])
+  expect([of('sent', 'sibling'), of('never', 'sibling'), of('unchecked', 'sibling')]).toEqual(['Mamoru is checking your approval on Ethereum.', 'Your approval on Ethereum was not sent.', 'Mamoru could not check your approval on Ethereum. Look at your account before you approve it again.'])
   const at = new Date(2027, 0, 1, 14, 5).getTime()
   expect([L.lostCopy.meta({ at, amountUsdc: '50000000' }), L.lostCopy.meta({ at })]).toEqual(['50.00 USDC · 14:05', '14:05'])
 })
