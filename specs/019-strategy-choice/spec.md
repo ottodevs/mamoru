@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#617. Related: #552 (volatile exposure, live and never activated), #618 (policy v9 for `70 / 30`),
 #598 and spec 017 (one approval on every chain), spec 018 (which passkeys can approve), spec 014 (Monad money home).
-Status: r7, 29 Dec 2026. r7 only adds the proposal for new accounts (ST-18 to ST-24, T8), not approved. r5 changed only the screens (ST-10 to ST-13) and split T5, after the owner approved the design. r6
+Status: r8, 1 Jan 2027. r8 only adds ST-13b, what is shown while an approval is being sent, from the owner's rule of that day. r7 only adds the proposal for new accounts (ST-18 to ST-24, T8), not approved. r5 changed only the screens (ST-10 to ST-13) and split T5, after the owner approved the design. r6
 adds the owner's rule of 27 Dec, two ways back in before any choice (ST-17), and what building T1 to T3 settled (ST-04,
 ST-05, ST-08). Waits for the three owner decisions at the end.
 
@@ -56,7 +56,7 @@ owner picks another.
   one choice: a challenge is consumed on use, and a signed transaction is unique in the table by the hash it signs. The same transaction sent again by its
   account goes to the operator, which sends it once, and adds no row. One prepared before a later choice, or before another transaction of the Safe, is refused as expired.
   If its row cannot be written although the transaction may have left, the Worker raises an alert and tries for some twenty seconds more. If that fails too, the account
-  keeps the strategy it had and buys no bitcoin, the app shows that one, and its owner chooses again. The app shows the strategy the Worker answers, never the one just signed.
+  keeps the strategy it had and buys no bitcoin, the app shows that one, and its owner chooses again. The app shows the strategy the Worker answers, never the one just signed, except while it is being sent (ST-13b).
   A signed-in session alone never changes a strategy (constitution VIII).
 - **ST-04** Choices are kept in an append-only table: account, environment, strategy, policy id, time and proof. The
   row is written when the owner approves, so the newest approval wins: a signed transaction whose answer came after a later choice adds none. It covers the Safe it was approved for, in that
@@ -124,13 +124,29 @@ owner picks another.
   cost paid is in the detail of the change (ST-15). The transaction of the first `70 / 30` is paid by Mamoru.
 - **ST-13a** What the passkey signs is asked for when the review opens, and again before it expires, so nothing is requested
   between the hold and the prompt. A hold belongs to what is on screen: another transaction, renewed under it, lets go of it.
-  A refusal shows there, with its reason, before anything is signed. After an approval the app shows the strategy the Worker
-  answers when it is read again, never what was signed. When the answer was lost, or that read failed, nothing else can be
-  approved, from this stage or one opened again, until the owner checks and it is read. The choice of a transaction is kept
-  also when nobody could say whether it left, so that one is done when the history or the account shows it, and called off
-  when neither does after a minute. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
+  A refusal shows there, with its reason, before anything is signed. Once an approval was answered the app shows the strategy the Worker
+  has when it is read again, never what was signed (ST-13b for the time before that). When the answer was lost, or that read failed, nothing else can be
+  approved, from this stage, one opened again, or a line of Home or the history, until it is known: when the owner checks, and by itself while the
+  app is open. It is done when the strategy has the choice and, for a transaction, the history has it or the account does `70 / 30`. A choice is called
+  off when a strategy that was asked for a minute after its answer was lost does not have it: one asked for before says nothing. A transaction that
+  was taken is called off only when the history says that it did not go through; one that ran ends as well with a Stop after it. Another strategy chosen after it ends either.
+  What came after a transaction is known by the time it was prepared, never by the place in the list: its own choice is stored after the operator
+  answered, or never, and an older `70 / 30` is not its own. One that was refused is over only by a choice that the page did not have when it was signed:
+  one made on another device while it was read is why it was refused, and the owner hears that. Every case is in the table of `strategy-settle.test.ts`. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
   and the app says how it ended. The review of the first `70 / 30` lists what its transaction does, says in plain sight when
   it ends a pause of a guardian, and offers nothing to sign when the operator did not say either.
+- **ST-13b** An exception to "what is shown is what the Worker answers", of 1 January 2027. The owner's rule of that day is that the
+  whole interface is optimistic: what a person approved shows at once, and a wait that changes nothing for them is not shown
+  (otto/mamoru#682). So from the signature until the answer the app shows the strategy that was chosen, with its true state: the
+  stage goes to its close, the notice is gone, and Positions has its name and says what it says after the answer, that the change
+  is being made or that the approval waits to confirm. It is not in force yet: no money is counted as placed there and no share
+  changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
+  that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
+  says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
+  owner closes it, approves again or reads it in the stage; a recovery, signers or a guardian that Mamoru does not know and a signature it waits for come first. A transaction that failed is not offered again once another strategy was
+  chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
+  waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History one
+  line has the name of the new strategy, so that it is plain why. Stop does not wait.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy
   in force and shows none; started again, `100% vault` is back and `70 / 30` waits for its policy to be signed again.

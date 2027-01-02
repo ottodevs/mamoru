@@ -6,9 +6,17 @@
 //   refused   the Worker says no before the approval; expired: it says no to the first approval
 //   unsure    the first approval is taken and its answer is lost; silent: it is lost and nothing was taken
 //   unread    the first approval is taken, and the strategy cannot be read just after it
-//   slow      an approval takes five seconds to be answered
+//   slow      an approval takes five seconds to be answered (&late=approval:<ms> for another time); slowno: it is refused then (the first one; `70 / 30` with &lost=never)
+//   never     the first approval is cut with no answer, after five seconds here and the client's own limit in the app (&late=approval:<ms>)
+//   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first, and Mamoru runs again some seconds after that
+//   failed    a `70 / 30` approved an hour ago did not go through (an approval takes as long as with `slow`); failedno: and the next approval is refused; later: and `100% vault` was chosen after it.
+//             The first read of the strategy comes some seconds after the rest
+//   adrift    the first `100% vault` is cut with no answer at once, and it gets there as late as an answer with `slow`; failedadrift: the same, after a `70 / 30` that failed
+//   fallen    the first `70 / 30` is answered, as late as with `slow`, as one that did not go through, and the history does not have it
+//   stops     the account stops while its approval is on its way, which takes as long as with `slow`
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
+// `window.strategyWorld`: `elsewhere(s)` is a choice of another device; `deaf`: the strategy cannot be read; `turnsUp(id)`: the history has an earlier `70 / 30`.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { choiceOf, idOf, MIX_POLICY } from '../lib/strategy-choice.ts'
@@ -16,7 +24,7 @@ import type { StrategyId } from '../lib/strategies.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
 
-export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'paused'] as const
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'never', 'fails', 'beaten', 'failed', 'failedno', 'failedadrift', 'later', 'adrift', 'fallen', 'stops', 'paused'] as const
 export type StrategyCase = (typeof STRATEGY_CASES)[number]
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -48,25 +56,36 @@ const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge' | 'strategyChoose' | 'strategyMovePrepare' | 'strategyMove'>
 
 /** As the operator makes them: the time first, so a later one is greater. */
-export const fixtureApprovalId = (n: number): string => Date.now().toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
+export const fixtureApprovalId = (n: number, at: number = Date.now()): string => at.toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
 
-export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
+export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>, lateMs = 5_000): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
   const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
     const c = choiceOf(s)
     return { id, strategy: c.strategy, policyId: c.strategy === 'policy' ? c.policyId : null, approvedAt: ago(min) }
   }
-  let mix: 'pools' | StrategyId = start === 'vault' ? 'vault' : start === 'mix' ? 'mix' : 'pools'
+  let mix: 'pools' | StrategyId = start === 'vault' || start === 'later' ? 'vault' : start === 'mix' ? 'mix' : 'pools'
   let ops: OpView[] = start === 'vault' ? [...strategyOps('done'), ...v23Ops()] : start === 'mix' ? heldOps() : start === 'nocost' ? v23Ops().map((o) => ({ ...o, facts: undefined })) : paid()
-  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : []
+  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : start === 'failed' || start === 'failedno' || start === 'failedadrift' ? [row(19, 'mix', 60)] : start === 'later' ? [row(20, 'vault', 30), row(19, 'mix', 60)] : []
   let kept = start === 'kept'
   let first = true
   /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
   let signed = false
+  let stopped = false
   const calls: string[] = []
+  const late = <T>(v: () => T | Promise<T>) => new Promise<void>((r) => setTimeout(r, lateMs)).then(v)
+  /** Refused on its way: nothing was taken. */
+  const refusedLate = () => {
+    first = false
+    return late(() => no(409, 'BRIDGE_IN_FLIGHT', 'USDC is on its way between your networks. Choose once it lands.'))
+  }
   if (typeof window !== 'undefined') (window as { strategyCalls?: string[] }).strategyCalls = calls
   let unread = 0
+  let slowRead = start === 'failed' || start === 'later'
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
-  const base = ops
+  // Its choice was kept, as the Worker keeps it once the operator has the transaction.
+  if (start.startsWith('failed') || start === 'later') ops = [{ opId: 'own-98-renew', prepareId: fixtureApprovalId(98, Date.now() - 61 * 60_000), kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: ago(59) }, ...ops]
+  /** What stays in it while the engine works. */
+  let base = ops
 
   const take = (s: StrategyId) => {
     const c = { ...row((choices[0]?.id ?? 20) + 1, s, 0), approvedAt: new Date().toISOString() }
@@ -89,12 +108,28 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
     }, after + 9000)
   }
 
+  const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; deaf: boolean } = {
+    elsewhere: (s) => void take(s),
+    turnsUp: (id, state) => {
+      const op: OpView = { opId: 'own-97-renew', prepareId: id, kind: 'renew', state: state ?? 'confirmed', ...(state === 'failed' ? { code: 'OWNER_TX_REVERTS' } : {}), strategyMove: true, updatedAt: ago(state ? 0 : 9) }
+      base = [op, ...base]
+      ops = [op, ...ops]
+    },
+    deaf: false,
+  }
+  if (typeof window !== 'undefined') (window as { strategyWorld?: typeof world }).strategyWorld = world
+
   const methods: Methods = {
     strategy: () => {
       calls.push('strategy')
+      if (world.deaf) return delay(null).then(() => no(503, 'UNAVAILABLE', 'Mamoru could not read your strategy just now.'))
       if (unread > 0) {
         unread--
         return delay(null).then(() => no(503, 'UNAVAILABLE', 'Mamoru could not read your strategy just now.'))
+      }
+      if (slowRead) {
+        slowRead = false
+        return new Promise<void>((r) => setTimeout(r, 2_500)).then(() => delay(view()))
       }
       return delay(view())
     },
@@ -123,8 +158,20 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(lost)
       }
+      if (first && (start === 'slowno' || start === 'failedno')) return refusedLate()
+      if (first && start === 'never') {
+        first = false
+        return late(() => Promise.reject(new DOMException('signal timed out', 'TimeoutError')))
+      }
+      if (first && start.endsWith('adrift')) {
+        first = false
+        setTimeout(() => run(take(s)), lateMs)
+        return delay(null).then(lost)
+      }
       const c = take(s)
-      run(c)
+      if (start === 'stops') stopped = true
+      // The engine begins once it was answered.
+      run(c, start === 'slow' || start === 'failed' ? lateMs : 0)
       if (first && start === 'unsure') {
         first = false
         return delay(null).then(lost)
@@ -133,7 +180,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         unread = 3
       }
-      return start === 'slow' ? new Promise((r) => setTimeout(() => r(view()), 5_000)) : delay(view())
+      return ['slow', 'stops', 'failed'].includes(start) ? late(view) : delay(view())
     },
     strategyMovePrepare: () => {
       calls.push('move-prepare')
@@ -167,7 +214,29 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(unknown)
       }
+      if (first && (start === 'slowno' || start === 'failedno')) return refusedLate()
+      if (first && start === 'fallen') {
+        first = false
+        return late(() => ({ opId: 'own-130-renew', prepareId: body.prepareId, kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: new Date().toISOString() }) as OpView)
+      }
       const c = take('mix')
+      if (first && (start === 'fails' || start === 'beaten')) {
+        first = false
+        const op: OpView = { opId: `own-${100 + c.id}-renew`, prepareId: body.prepareId, kind: 'renew', state: 'submitted', strategyMove: true, updatedAt: new Date().toISOString() }
+        ops = [op, ...base]
+        setTimeout(() => {
+          stopped = start === 'beaten'
+          setTimeout(() => (stopped = false), 10_000)
+          const at = new Date().toISOString()
+          ops = [
+            ...(stopped ? [{ opId: `own-${101 + c.id}-exit`, prepareId: fixtureApprovalId(calls.length), kind: 'exit', state: 'confirmed', txHash: `0x${'e'.repeat(64)}`, updatedAt: at } as OpView] : []),
+            { ...op, state: 'failed', code: stopped ? 'SAFE_NONCE_MOVED' : 'OWNER_TX_REVERTS', updatedAt: at },
+            ...base,
+          ]
+        }, 4000)
+        return delay(op)
+      }
+      if (start === 'stops') stopped = true
       setTimeout(() => {
         signed = true
         op.state = 'confirmed'
@@ -182,8 +251,8 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(unknown)
       }
-      return delay(op)
+      return start === 'slow' || start === 'stops' ? late(() => op) : delay(op)
     },
   }
-  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}) }), ops: () => ops }
+  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}), ...(stopped ? { active: false } : {}) }), ops: () => ops }
 }

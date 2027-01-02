@@ -77,6 +77,27 @@ describe('the strategy in force (ST-14)', () => {
   })
 })
 
+// otto/mamoru#682: what the owner approved shows from its signature (spec 019 ST-03, the exception of 1 January 2027).
+describe('one that is being sent', () => {
+  const sent = (strategy: 'vault' | 'mix') => ({ strategy, at: NOW })
+  test('is the one on its way, with what the page says once the Worker has it, and never the one in force', () => {
+    expect(strategyNow(view(), pools, [], NOW, sent('vault'))).toEqual({ strategy: null, next: 'vault', state: 'moving' })
+    expect(strategyNow(view(chose('policy')), mix, [], NOW, sent('vault'))).toEqual({ strategy: null, next: 'vault', state: 'moving' })
+    expect(strategyNow(view(chose('vault')), { ...vault, approval: mix.approval! }, [], NOW, sent('mix'))).toEqual({ strategy: null, next: 'mix', state: 'moving' })
+    for (const s of ['vault', 'mix'] as const) {
+      const at = strategyNow(view(chose(s === 'vault' ? 'vault' : 'policy', 0)), s === 'mix' ? { ...pools, approval: mix.approval! } : pools, [], NOW)
+      expect(strategyNow(view(), s === 'mix' ? { ...pools, approval: mix.approval! } : pools, [], NOW, sent(s))).toEqual({ strategy: null, next: s, state: at.state })
+    }
+  })
+  test('the first 70 / 30 waits for its transaction; with nothing to move, no money is said to move', () => {
+    expect(strategyNow(view(chose('vault')), pools, [], NOW, sent('mix'))).toEqual({ strategy: null, next: 'mix', state: 'signing' })
+    expect(strategyNow(view(), vault, [], NOW, sent('vault'))).toEqual({ strategy: null, next: 'vault', state: 'set' })
+  })
+  test('a stopped account shows none', () => {
+    expect(strategyNow(view(), { ...pools, active: false }, [], NOW, sent('vault'))).toEqual({ strategy: null, state: 'set' })
+  })
+})
+
 describe('the mix now (ST-11)', () => {
   test('where the capital is, in basis points; a held token is bitcoin, not idle money', () => {
     expect(mixNow(pools)).toEqual({ vault: 5878, pools: 4093, bitcoin: 0, idle: 0 })

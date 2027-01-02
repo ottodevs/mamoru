@@ -1,4 +1,4 @@
-import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
+import type { AppConfig, FundingView, OpView, StatsView, StrategyView } from '@mamoru/domain'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useReducer } from 'react'
 import { ApiRequestError, useApi, type ApiClient, type VsIdleView } from './client.ts'
@@ -56,10 +56,16 @@ export async function readNow(qc: QueryClient, queryKey: readonly unknown[]): Pr
 
 const TERMINAL = new Set(['confirmed', 'failed'])
 
-/** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. */
-export function useStrategy(accountKey: string, enabled: boolean) {
+/** What the Worker has, and when it was asked for, by this device's clock: a choice that is not there may have come after that. */
+export type StrategyRead = StrategyView & { askedAt: number }
+export async function readStrategy(api: Pick<ApiClient, 'strategy'>, accountKey: string): Promise<StrategyRead> {
+  const askedAt = Date.now()
+  return { ...(await api.strategy(accountKey)), askedAt }
+}
+/** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. `soon`: nobody could say what came of an approval. */
+export function useStrategy(accountKey: string, enabled: boolean, soon = false) {
   const api = useApi()
-  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000, refetchInterval: 60_000, refetchOnWindowFocus: true })
+  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => readStrategy(api, accountKey), enabled, staleTime: 30_000, refetchInterval: soon ? 15_000 : 60_000, refetchOnWindowFocus: true })
 }
 
 export function useConfig() {

@@ -441,6 +441,26 @@ describe('what came of it', () => {
     await approve(qc, async () => (lostSends.forget(), op()))
     expect([lostSends.onTheWay(K), qc.getQueryData<unknown>(queryKeys.ops(K))]).toEqual([[], { ops: [] }])
   })
+  test('a strategy is in the history before anybody is told that it was answered, and that is no reading of it', async () => {
+    const mix = op({ opId: 'own-9-strategy', kind: 'strategy' as never, amountUsdc: undefined })
+    const sendMix = (qc: QueryClient, answer: () => OpView) =>
+      approveOnce<unknown, unknown>({ api, qc, what: { id: 'p1', accountKey: K, kind: 'strategy' }, sign: async () => 'signed', send: async () => answer() })
+    const had = () => {
+      const qc = new QueryClient()
+      qc.setQueryData(queryKeys.ops(K), { ops: [] }, { updatedAt: 5 })
+      return { qc, ops: () => qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(K))!.ops.map((o) => o.opId) }
+    }
+    const a = had()
+    const seen: string[][] = []
+    const stop = lostSends.subscribe(() => lostSends.get(K).some((l) => l.state === 'sent') || seen.push(a.ops()))
+    await sendMix(a.qc, () => mix)
+    stop()
+    expect([seen.at(-1), a.ops(), a.qc.getQueryState(queryKeys.ops(K))!.dataUpdatedAt]).toEqual([['own-9-strategy'], ['own-9-strategy'], 5])
+    // Signed out before its answer: nothing of it is written.
+    const b = had()
+    await sendMix(b.qc, () => (lostSends.forget(), mix))
+    expect(b.ops()).toEqual([])
+  })
   test('refused with its screen closed, Home has one line for it and the row goes', async () => {
     const screen = new AbortController()
     await approve(new QueryClient(), () => (screen.abort(), no()), screen.signal).catch(() => undefined)
@@ -453,5 +473,9 @@ describe('what came of it', () => {
   })
   test('one that went out and did not go through says where the money is', () => {
     expect(failedLine(op({ state: 'failed' }))).toBe('Your withdrawal did not go through. Your 50.00 USDC are still in your account.')
+  })
+  test('a Stop that did not go through says that Mamoru goes on', () => {
+    expect(failedLine(op({ opId: 'own-9-exit', kind: 'exit', state: 'failed' }))).toBe('Mamoru did not stop.')
+    expect(failedLine(op({ opId: 'own-9-activate', kind: 'activate', state: 'failed' }))).toBe('Start needs another approval.')
   })
 })

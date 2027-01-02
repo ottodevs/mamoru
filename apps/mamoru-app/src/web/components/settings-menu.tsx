@@ -11,6 +11,7 @@ import { cancelAccountReads, dropAccountReads, queryKeys, useSignInChallenge } f
 import { forgetKept } from '../lib/kept.ts'
 import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
 import { lostSends } from '../lib/lost-answer.ts'
+import { pendingApproval } from '../lib/strategy-sent.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { pop } from '../lib/pop.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
@@ -122,6 +123,7 @@ export async function lockNow(qc: QueryClient, accountKey: string, done: () => v
   if (!(await lock(accountKey))) return showToast({ text: settingsCopy.lockFailed })
   // otto/mamoru#680: first what is still looking for an approval, so it writes nothing back.
   lostSends.forget()
+  pendingApproval.forget()
   // After the lock: nothing is kept again under one.
   forgetKept()
   done()

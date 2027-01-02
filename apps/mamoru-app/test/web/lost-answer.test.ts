@@ -972,11 +972,13 @@ describe('the page is lost on the way', () => {
     const answer = approve(L, { c, a })
     await turn()
     const b = account(c, () => HAND)
-    b.qc.setQueryData(queryKeys.ops(K), { ops: [] })
+    const shows = [queryKeys.ops(K), queryKeys.funding(K), queryKeys.strategy(K)]
+    for (const key of shows) b.qc.setQueryData(key, { ops: [] })
     second.goOnLooking(b.api, b.qc, [K], c)
     L.lostSends.drop(ID)
     expect(await answer).toMatchObject({ opId: 'own-3-transfer' })
     await until(() => b.qc.getQueryState(queryKeys.ops(K))!.isInvalidated)
+    expect(shows.map((key) => b.qc.getQueryState(key)!.isInvalidated)).toEqual([true, true, true])
     expect([b.asked.length, kept().length]).toEqual([0, 0])
   })
 

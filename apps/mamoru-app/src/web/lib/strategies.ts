@@ -6,6 +6,8 @@ export type StrategyId = 'vault' | 'mix'
 export const STRATEGIES: readonly StrategyId[] = ['vault', 'mix']
 export type StrategyScene = 'intro' | 'choose' | 'review' | 'done'
 
+/** The tab under the stage, which is where it goes back to. */
+export type StageFrom = 'portfolio' | 'positions' | 'history'
 /** What the change costs (swaps and network fees). Without a figure there is nothing to approve (ST-13). */
 export type StrategyCost = { state: 'loading' } | { state: 'ready'; usdc: string } | { state: 'unavailable' }
 
@@ -13,13 +15,14 @@ export type StrategyCost = { state: 'loading' } | { state: 'ready'; usdc: string
  * Whether the owner can approve now: the Worker answered that the account may choose, and what the passkey signs is here,
  * so its prompt opens inside the gesture. `of`: which one it is; a hold over another starts again. `terms`: what a
  * transaction does, line by line (the first `70 / 30` is one; empty while it is read). `warning`: the line of it to read
- * before the rest. `unsure`: an approval left and nobody could say what became of it. `taken`: it was read, and it is done.
+ * before the rest. `unsure`: an approval left and nobody could say what became of it. `taken`: it is on its way, or it was read and is done.
+ * `approval`: the one that either is about, by when it left; a refusal without it is of none.
  */
 export type StrategyCheck =
   | { state: 'loading'; terms?: readonly string[] }
   | { state: 'ready'; of?: string; terms?: readonly string[]; warning?: string }
-  | { state: 'refused'; message: string; unsure?: boolean }
-  | { state: 'taken' }
+  | { state: 'refused'; message: string; unsure?: boolean; approval?: number }
+  | { state: 'taken'; approval: number }
 
 /** The vault that would lend this account's USDC, as the app names it ("Morpho · Gauntlet USDC Prime"), and its rate of the last 30 days. */
 export type StrategyVault = { label: string; ratePct: number | null }
@@ -94,18 +97,22 @@ export const strategiesCopy = {
     unavailable: 'Mamoru cannot change your strategy right now. Nothing has moved. Try again in a minute.',
     recheck: 'Check again',
     failed: 'That did not go through. Nothing has moved. Try again.',
+    /** Its turn went to a Stop that was approved meanwhile. */
+    stopped: 'Mamoru stopped first, so your strategy did not change.',
     expired: 'That approval expired. Nothing has moved. Approve it again.',
   },
   /** Positions (ST-14): what is in force, and the way to change it. */
   row: { label: 'Strategy', pools: 'Your pools', none: 'Not set', moving: 'Mamoru is making the change', signing: 'Waiting for your approval to confirm', change: 'Change' },
+  /** On top of Portfolio, beside the name of the one that is being sent. */
+  sent: 'New strategy',
   /** On the choice, for the one the account already runs. */
   current: 'Your strategy now',
-  /** And for the one whose transaction is not on chain yet. */
-  confirming: 'Waiting to confirm',
   /** After an answer that did not say, or one that says it is too late (ST-03). */
   unsure: 'Mamoru did not answer. Your choice may have gone through.',
   unsaved: 'Your approval went through, but your choice does not show yet.',
-  done: { title: 'Done.', yours: (of: StrategyId) => `Your strategy is ${of === 'mix' ? '70\u00a0/\u00a030' : '100%\u00a0vault'}.`, line: 'Mamoru takes it from here.', go: { portfolio: 'Back to Portfolio', positions: 'Back to Positions' } },
+  /** What came of either, when the choice is still not there a minute later. */
+  unchanged: 'Mamoru did not get your choice, so your strategy did not change.',
+  done: { title: 'Done.', yours: (of: StrategyId) => `Your strategy is ${of === 'mix' ? '70\u00a0/\u00a030' : '100%\u00a0vault'}.`, line: 'Mamoru takes it from here.', go: { portfolio: 'Back to Portfolio', positions: 'Back to Positions', history: 'Back to History' } satisfies Record<StageFrom, string> },
 }
 
 /** What the owner gives up and risks, once, right above the approval. */

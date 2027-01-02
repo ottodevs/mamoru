@@ -239,7 +239,7 @@ const downNow = (name: string): boolean => {
 const read = <T>(name: 'session' | 'funding' | 'ops', value: () => T): Promise<T> =>
   new Promise((done) => setTimeout(done, Number(lateBy[name] ?? slowReadsMs))).then(() => (downNow(name) ? Promise.reject(new ApiRequestError(503, { error: 'Mamoru is not answering.', code: 'OPERATOR_UNAVAILABLE' })) : delay(value())))
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true, ...recoverySet().session } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 /** otto/mamoru#682: as the Worker does, the session says its mark and the browser holds it. */
 const marked = (s: SessionView): SessionView => {
   if (!param('kept') || typeof document === 'undefined') return s
@@ -361,7 +361,7 @@ const settingsMenu = param('settings')
 // ?strategies=<case> (dev only, otto/mamoru#617): the strategies and account_security flags on, on an account that can choose
 // (fixtures/strategies.ts lists the cases). &security=l0 leaves it with no second way back in.
 const strategiesParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('strategies') : null
-const strategies = strategiesParam === null ? null : strategiesFixture((STRATEGY_CASES as readonly string[]).includes(strategiesParam) ? (strategiesParam as StrategyCase) : 'offered', delay)
+const strategies = strategiesParam === null ? null : strategiesFixture((STRATEGY_CASES as readonly string[]).includes(strategiesParam) ? (strategiesParam as StrategyCase) : 'offered', delay, lateBy.approval ? Number(lateBy.approval) : undefined)
 const securityParam = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('security') ?? (strategies ? 'l2' : null)) : null
 const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'held', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
 // ?recovery=base|monad|both (dev only, otto/mamoru#512): the recovery_alert_banner flag on, and a recovery request pending on
@@ -614,15 +614,16 @@ if (wtop === 'flight' || wtop === 'done') {
 
 // ?lost=landed|failed|never|unchecked (dev only, otto/mamoru#680): the answer to what the owner approved never comes, and for 6 s it is
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
-// through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute.
+// through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute. &later=<ms>: in place of the 6 s.
 // ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left. ?slowsend=<ms>: the answer takes so long.
 // ?sent=fails: it was taken, and 3 s later it did not go through. ?sent=first-fails: so the first one, after 14 s, and the ones after it do.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
-const LATER_MS = 6_000
+const LATER_MS = Number(answerAs?.get('later') ?? 6_000)
 const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
 const SEND_MS = Number(answerAs?.get('slowsend') ?? 0)
-const refused = answerAs?.get('sent') === 'refused' ? <T>(): Promise<T> => later(null, SEND_MS).then(() => Promise.reject(new ApiRequestError(409, { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' }))) : null
+const NO = { exit: { error: 'another operation of this account is still being settled from the chain: try again in a minute', code: 'OWNER_OP_SETTLING' }, other: { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' } }
+const refused = answerAs?.get('sent') === 'refused' ? <T>(kind?: OpView['kind']): Promise<T> => later(null, SEND_MS).then(() => Promise.reject(new ApiRequestError(409, kind === 'exit' ? NO.exit : NO.other))) : null
 function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, prepareId, kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }
@@ -639,7 +640,7 @@ function answerTo(kind: OpView['kind'], take: () => OpView, ops: OpView[] = live
   const id = liveState.prepared
   const amount = kind === 'transfer' ? String(liveState.transferUsdc) : undefined
   leftAt.set(id, Date.now())
-  if (refused) return refused()
+  if (refused) return refused(kind)
   if (answerAs?.get('sent') === 'failed') return later(null, SEND_MS).then(() => delay(didNot(kind, id, amount)))
   const taken = () => {
     const fails = answerAs?.get('sent') === 'fails' ? 3_000 : answerAs?.get('sent') === 'first-fails' && leftAt.size === 1 ? 14_000 : 0
@@ -882,7 +883,7 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => read('ops', () => (fromOthers(), { ops: isMonad(k) ? monadState.ops : (strategies?.ops() ?? liveState.ops) })),
+  ops: (k) => read('ops', () => (fromOthers(), { ops: isMonad(k) ? monadState.ops : strategies ? [...liveState.ops, ...strategies.ops()] : liveState.ops })),
   ...(strategies ?? strategiesFixture('kept', delay)).methods,
   activatePrepare: (k) =>
     delay(

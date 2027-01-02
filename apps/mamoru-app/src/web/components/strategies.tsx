@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { TURN } from '../lib/grains.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, strategyFacts, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
+import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, strategyFacts, type Mix, type StageFrom, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
 import { useBrowserBack, useSwipeBack } from '../lib/use-back.ts'
 import { HoldButton } from './hold-button.tsx'
 import { Key } from './key.tsx'
@@ -62,7 +62,7 @@ export type StrategiesProps = {
   after?: Record<StrategyId, Mix>
   /** The strategy in force, which is no change to choose again. */
   current?: StrategyId | null
-  /** The one whose transaction is not on chain yet. */
+  /** The one whose approval is being sent, or whose transaction is not on chain yet. */
   next?: StrategyId | null
   /** What was signed is on its way: closing no longer stops it. */
   sending?: boolean
@@ -77,12 +77,12 @@ export type StrategiesProps = {
    */
   onLook?: (s: StrategyId | null, reviewing: boolean) => void
   /**
-   * Asks for the passkey and sends the choice. Resolves once the choice is taken. `message` is what the review says when
+   * Asks for the passkey and sends the choice. Resolves once the choice is taken; the stage goes to its close before that, when `check` says so. `message` is what the review says when
    * it was not; null when the owner has already been told (the passkey dialog). `signal` aborts when the stage closes.
    */
   onApprove: (s: StrategyId, signal: AbortSignal) => Promise<{ ok: true } | { ok: false; message: string | null }>
   /** The tab it was opened from, which is where it goes back to. */
-  from?: 'portfolio' | 'positions'
+  from?: StageFrom
   /** Where it opens (the catalogue and the tests; an owner always starts at the introduction). */
   initial?: { scene: StrategyScene; pick?: StrategyId }
 }
@@ -126,8 +126,13 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   const titleId = useId()
   const factsId = useId()
 
+  /** Where it is now, for what was begun in the scene before. */
+  const at = useRef(scene)
+  at.current = scene
   const go = (to: StrategyScene) => {
-    setLeaving(reducedMotion() ? null : scene)
+    if (to === at.current) return
+    setLeaving(reducedMotion() ? null : at.current)
+    at.current = to
     setScene(to)
     setError(null)
     setFirst(false)
@@ -138,10 +143,15 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     return () => clearTimeout(t)
   }, [leaving, scene])
 
-  // Each scene starts at its title: a screen reader reads it, and Enter approves nothing by accident.
+  // Each scene starts at its title: a screen reader reads it, and Enter approves nothing by accident. A review that is back from its close
+  // starts at why.
+  const before = useRef(scene)
   useEffect(() => {
     title.current?.closest('.sg-scene')?.scrollTo(0, 0)
-    title.current?.focus({ preventScroll: true })
+    const back = before.current === 'done' ? alert.current : null
+    before.current = scene
+    if (back) back.focus()
+    else title.current?.focus({ preventScroll: true })
   }, [scene])
 
   const leave = useCallback(() => {
@@ -197,11 +207,24 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   }, [looked, reviewing])
   useEffect(() => () => look.current?.(null, false), [])
 
-  // Read again, the approval that nobody answered turned out to be taken.
+  // It is signed and on its way, or, read again, the one that nobody answered turned out to be taken.
   const settled = check.state === 'taken' && scene === 'review'
+  /** The approval that the close is about. */
+  const closed = useRef<number | null>(null)
+  // And it was not taken: the review says why. Anything else that stops an approval now (an account that stopped) is of no matter to the close.
+  const undone = check.state === 'refused' && check.approval !== undefined && check.approval === closed.current && scene === 'done' && pick !== null
   useEffect(() => {
-    if (settled) go('done')
-  }, [settled])
+    if (check.state === 'taken' && settled) {
+      closed.current = check.approval
+      go('done')
+    } else if (undone) go('review')
+  }, [settled, undone])
+
+  // Chosen on another device while it was under review: there is nothing to approve, and its card says that it is the one, or is on its way.
+  const moot = reviewing && same && !busy && !closing && check.state === 'ready'
+  useEffect(() => {
+    if (moot) go('choose')
+  }, [moot])
 
   // The approval gives its place to a refusal: whoever was on it goes to what it says.
   const refused = check.state === 'refused'
@@ -213,7 +236,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   /** Everything the review says, beside what is signed: a hold approves what was there when it began. */
   const onScreen = pick && ready ? [check.of, cost.usdc, mixLine(now), mixLine(after[pick]), check.warning].join('|') : undefined
   const approve = async () => {
-    if (!pick || request.current || !ready || scene !== 'review' || closing) return
+    if (!pick || same || request.current || !ready || scene !== 'review' || closing) return
     const mine = new AbortController()
     request.current = mine
     setBusy(true)
@@ -224,8 +247,8 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     if (mine.signal.aborted) return
     request.current = null
     setBusy(false)
-    if (r.ok) go('done')
-    else setError(r.message)
+    go(r.ok ? 'done' : 'review')
+    if (!r.ok) setError(r.message)
   }
 
   const choose = (s: StrategyId) => {
@@ -306,7 +329,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
         </div>
         <div className="sg-foot">
           <Key type="submit" disabled={same} data-testid="strategies-continue">
-            {first ? copy.choose.first : !same ? copy.choose.go : pick === inForce ? copy.current : copy.confirming}
+            {first ? copy.choose.first : !same ? copy.choose.go : pick === inForce ? copy.current : copy.row.moving}
           </Key>
           {onKeep ? (
             <button
@@ -447,7 +470,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
 
   return (
     <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
-      <StrategyGrains scene={scene} pick={pick} now={now} busy={busy || sending} />
+      <StrategyGrains scene={scene} pick={pick} now={now} busy={reviewing && (busy || sending)} />
       {reviewing ? (
         <button type="button" className="sg-round is-back" disabled={busy} onClick={back} aria-label={copy.review.back} data-testid="strategies-back">
           <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

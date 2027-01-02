@@ -414,7 +414,7 @@ test('with reduced motion the line is there at once', async ({ page }) => {
 })
 // Each is taken, and fails with its sheet open.
 for (const [what, query, doing, failed] of [
-  ['Stop', `${V7}&sent=fails`, 'Mamoru is stopping.', 'Stop needs another approval'],
+  ['Stop', `${V7}&sent=fails`, 'Mamoru is stopping.', 'Mamoru did not stop'],
   ['Start', '/?stopped&sent=fails', 'Mamoru is starting.', 'Start needs another approval'],
 ] as const)
   test(`${what} that fails with its sheet open: the sheet says so, and then one line on Home`, async ({ page }) => {

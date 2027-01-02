@@ -26,9 +26,16 @@ export function needsRetry(op: OpView): boolean {
 
 /** otto/mamoru#682: what is said of a withdrawal until it is confirmed. */
 export const ON_ITS_WAY = 'On its way'
-/** What Home and the dialog say of one that went out and did not go through: where the money is. */
+export const STRATEGY_FAILED = 'Your new strategy did not go through.'
+/** What Home and the dialog say of one that went out and did not go through: where the money is, or that Mamoru goes on. */
 export const failedLine = (op: OpView): string =>
-  op.kind === 'transfer' ? `Your withdrawal did not go through. Your ${op.amountUsdc ? `${usd(op.amountUsdc)} USDC are` : 'money is'} still in your account.` : opLine(op)
+  op.kind === 'transfer'
+    ? `Your withdrawal did not go through. Your ${op.amountUsdc ? `${usd(op.amountUsdc)} USDC are` : 'money is'} still in your account.`
+    : op.kind === 'exit'
+      ? 'Mamoru did not stop.'
+      : op.strategyMove
+        ? STRATEGY_FAILED
+        : `${opLine(op)}.`
 
 /** What a withdrawal takes out: "50.00 USDC". */
 export const takenOut = (op: Pick<OpView, 'amountUsdc' | 'asset'>): string =>
@@ -66,6 +73,8 @@ export function opLine(op: OpView): string {
       if (done) return 'Mamoru started'
       return op.code === 'ARMED' || op.state === 'proposed' ? 'Start approved' : 'Starting Mamoru'
     case 'renew':
+      // otto/mamoru#618: the transaction of a strategy is one too. While it goes on, the change is the line.
+      if (op.strategyMove && failed) return '70 / 30 did not go through'
       if (op.extend) {
         if (failed) return 'Approval needs another try'
         return done ? 'Approval extended' : 'Extending approval'

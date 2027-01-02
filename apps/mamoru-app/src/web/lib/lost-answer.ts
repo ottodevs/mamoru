@@ -520,7 +520,7 @@ async function takeOver(api: ApiClient, qc: QueryClient, id: string, accountKey:
   while (mine === epoch) {
     const l = byId(id)
     // Its page had the answer: what this one shows is from before it.
-    if (!l) return [queryKeys.ops, queryKeys.funding, queryKeys.bridgeOut, queryKeys.ethereumSibling].forEach((key) => void qc.invalidateQueries({ queryKey: key(accountKey) }))
+    if (!l) return [queryKeys.ops, queryKeys.funding, queryKeys.strategy, queryKeys.bridgeOut, queryKeys.ethereumSibling].forEach((key) => void qc.invalidateQueries({ queryKey: key(accountKey) }))
     if (isOver(l)) return askLater(api, qc, id, clock)
     const gone = await left(l, clock.now())
     if (mine !== epoch) return
@@ -637,6 +637,9 @@ export async function approveOnce<S, T>(d: {
     d.onSend?.()
     try {
       const answer = await d.send(signed)
+      // A strategy is told by its choice and its operation: this one is in the history before the choice is read again, or the page would say for a moment that it has none.
+      const had = kind === 'strategy' && mine === epoch ? d.qc.getQueryState<{ ops: OpView[] }>(queryKeys.ops(accountKey)) : undefined
+      if (had?.data) d.qc.setQueryData(queryKeys.ops(accountKey), withOp(had.data, answer as unknown as OpView), { updatedAt: had.dataUpdatedAt })
       // In the place of what stood for it, for every tab: no page goes back in between, whatever it has read of the history. Not for who signed out meanwhile.
       if (mine === epoch) answered(l, answer)
       return answer

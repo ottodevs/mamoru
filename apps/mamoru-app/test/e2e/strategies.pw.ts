@@ -96,6 +96,21 @@ test('a refused approval stays on the review and can be tried again; a cost that
   await expect(page.getByTestId('strategies-approve')).toBeEnabled()
 })
 
+test('the close goes back to the review only for the approval that it is about', async ({ page }) => {
+  const say = (detail: object) => page.evaluate((d) => window.dispatchEvent(new CustomEvent('bench-check', { detail: d })), detail)
+  await open(page, '?scene=review&pick=mix')
+  await say({ state: 'taken', approval: 1 })
+  await expect(stage(page)).toHaveAttribute('data-scene', 'done')
+  for (const other of [{}, { approval: 2 }]) {
+    await say({ state: 'refused', message: 'another one', ...other })
+    await page.waitForTimeout(600)
+    await expect(stage(page)).toHaveAttribute('data-scene', 'done')
+  }
+  await say({ state: 'refused', message: 'this one', approval: 1 })
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+  await expect(page.getByRole('alert')).toHaveText('this one')
+})
+
 /** A finger down and up at once, however slow the machine is, and the click that a browser makes of it. */
 const tap = (page: Page) =>
   button(page).evaluate((b: HTMLElement) => {
