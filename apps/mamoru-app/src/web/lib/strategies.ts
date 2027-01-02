@@ -98,7 +98,7 @@ export const strategiesCopy = {
   },
   /** Positions (ST-14): what is in force, and the way to change it. */
   row: { label: 'Strategy', pools: 'Your pools', none: 'Not set', moving: 'Mamoru is making the change', signing: 'Waiting for your approval to confirm', change: 'Change' },
-  /** On top of Portfolio, beside the name of the one whose transaction is being sent. */
+  /** On top of Portfolio, beside the name of the one that is being sent. */
   sent: 'New strategy',
   /** On the choice, for the one the account already runs. */
   current: 'Your strategy now',

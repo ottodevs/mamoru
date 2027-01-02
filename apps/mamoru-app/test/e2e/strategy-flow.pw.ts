@@ -309,6 +309,10 @@ test('100% vault while it is being sent: its name and the change, nothing else t
   await approved(page, 'slow&late=approval:15000', 'vault')
   await page.getByTestId('strategies-finish').click()
   await expect(stage(page)).toHaveCount(0)
+  await tab(page, 'Portfolio')
+  await expect(page.getByTestId('strategy-note')).toHaveText('New strategy100% vault')
+  await tab(page, 'Positions')
+  await expect(page.getByTestId('strategy-note')).toHaveCount(0)
   await watchRow(page)
   await expect(row(page)).toContainText('100% vault')
   await expect(row(page)).toContainText('Mamoru is making the change')
@@ -353,6 +357,18 @@ test('the first 70 / 30 while it is being sent: it waits to confirm, and the not
   await page.waitForTimeout(1_500)
   // Once it is confirmed the engine goes on, and no earlier strategy, or none, was there in between.
   expect((await rowSaid(page)).filter((t) => !t.includes('70 / 30'))).toEqual([])
+})
+
+test('its answer comes after the account has it: Withdraw is still off, and the line still says why', async ({ page }) => {
+  await approved(page, 'slow&late=approval:14000', 'mix')
+  await page.getByTestId('strategies-finish').click()
+  await expect(row(page)).toContainText('Mamoru is making the change', { timeout: 10_000 })
+  await tab(page, 'Portfolio')
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeDisabled()
+  await expect(page.getByTestId('strategy-note')).toHaveText('New strategy70 / 30')
+  // And both are over with the answer.
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 15_000 })
+  await expect(page.getByTestId('strategy-note')).toHaveCount(0)
 })
 
 for (const [s, query] of [['vault', 'slowno'], ['mix', 'slowno&lost=never']] as const)

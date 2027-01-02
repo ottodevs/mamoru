@@ -137,7 +137,8 @@ owner picks another.
   stage goes to its close, the notice is gone, and Positions has its name and says what it says after the answer, that the change
   is being made or that the approval waits to confirm. It is not in force yet: no money is counted as placed there and no share
   changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
-  that is still open goes back to the review. Meanwhile no other strategy can be approved, and Withdraw waits. Stop does not.
+  that is still open goes back to the review. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and
+  History one line has the name of the new strategy, so that it is plain why. Stop does not wait.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy
   in force and shows none; started again, `100% vault` is back and `70 / 30` waits for its policy to be signed again.

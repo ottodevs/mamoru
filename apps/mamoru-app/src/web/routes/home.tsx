@@ -44,7 +44,7 @@ import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-banner.tsx'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { strategiesCopy } from '../lib/strategies.ts'
-import { canChoose, needsMove, strategyNow } from '../lib/strategy-choice.ts'
+import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
 import { pendingApproval, sentNow, type Sent } from '../lib/strategy-sent.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, workedRate, type AccountRate, type PositionRate } from '../lib/rates.ts'
@@ -2694,8 +2694,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ? note('w', <><span className="wc-note-k">{tierCopy.noteKicker(steps.state === 'confirmed')}</span><WithdrawProgress op={steps} /></>, 'withdraw-note')
     : wayOut
       ? note('w', <><span className="wc-note-k">{tierCopy.noteKicker(false)}</span><span className="text-[0.85rem]" role="status">{maskText(takenOut(wayOut))}</span></>, 'sending-note')
-      : // A strategy whose transaction is being sent holds Withdraw for as long. On Positions its own row says it.
-        sentStrategy && read && tab !== 'positions' && needsMove(sentStrategy.strategy, read)
+      : // A strategy that is being sent holds Withdraw for as long. On Positions its own row says it.
+        sentStrategy && tab !== 'positions'
         ? note('w', <><span className="wc-note-k">{strategiesCopy.sent}</span><span className="text-[0.85rem]" role="status">{strategiesCopy.of[sentStrategy.strategy].name}</span></>, 'strategy-note')
         : null
   const frameNotes: ReactNode[] = [
