@@ -9,7 +9,8 @@
 //   slow      an approval takes five seconds to be answered (&late=approval:<ms> for another time); slowno: it is refused then (the first one; `70 / 30` with &lost=never)
 //   never     the first approval is cut with no answer, after five seconds here and the client's own limit in the app (&late=approval:<ms>)
 //   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first, and Mamoru runs again some seconds after that
-//   failed    a `70 / 30` approved an hour ago did not go through (an approval takes as long as with `slow`); failedno: and the next approval is refused; later: and `100% vault` was chosen after it
+//   failed    a `70 / 30` approved an hour ago did not go through (an approval takes as long as with `slow`); failedno: and the next approval is refused; later: and `100% vault` was chosen after it.
+//             The first read of the strategy comes some seconds after the rest
 //   stops     the account stops while its approval is on its way, which takes as long as with `slow`
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
@@ -76,6 +77,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   }
   if (typeof window !== 'undefined') (window as { strategyCalls?: string[] }).strategyCalls = calls
   let unread = 0
+  let slowRead = start === 'failed' || start === 'later'
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
   // Its choice was kept, as the Worker keeps it once the operator has the transaction.
   if (start === 'failed' || start === 'failedno' || start === 'later') ops = [{ opId: 'own-98-renew', prepareId: fixtureApprovalId(98, Date.now() - 61 * 60_000), kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: ago(59) }, ...ops]
@@ -108,6 +110,10 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       if (unread > 0) {
         unread--
         return delay(null).then(() => no(503, 'UNAVAILABLE', 'Mamoru could not read your strategy just now.'))
+      }
+      if (slowRead) {
+        slowRead = false
+        return new Promise<void>((r) => setTimeout(r, 2_500)).then(() => delay(view()))
       }
       return delay(view())
     },

@@ -496,13 +496,15 @@ test('a 70 / 30 that did not go through is closed for good, and its row in Histo
 })
 
 test('a page that opens with one that did not go through says one thing from the first, whatever is read first', async ({ page }) => {
+  test.setTimeout(60_000)
   await page.addInitScript(() => {
     const seen = ((window as unknown as { seen: Set<string> }).seen = new Set<string>())
     new MutationObserver(() => {
       for (const id of ['retry-note', 'security-note']) if (document.querySelector(`[data-testid="${id}"]`)) seen.add(id)
     }).observe(document, { childList: true, subtree: true })
   })
-  for (const [query, only] of [['failed', 'retry-note'], ['later', 'security-note']] as const) {
+  // Also where a second signer is missing: that one does not wait for the strategy by itself.
+  for (const [query, only] of [['failed', 'retry-note'], ['failed&security=l1&offer', 'retry-note'], ['later', 'security-note']] as const) {
     await open(page, query)
     await expect(page.getByTestId(only)).toBeVisible()
     await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled()
