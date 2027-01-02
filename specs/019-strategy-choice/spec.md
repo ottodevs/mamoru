@@ -126,8 +126,10 @@ owner picks another.
   between the hold and the prompt. A hold belongs to what is on screen: another transaction, renewed under it, lets go of it.
   A refusal shows there, with its reason, before anything is signed. Once an approval was answered the app shows the strategy the Worker
   has when it is read again, never what was signed (ST-13b for the time before that). When the answer was lost, or that read failed, nothing else can be
-  approved, from this stage or one opened again, until it is read: when the owner checks, and by itself while the app is open. It is done
-  when the strategy, the history or the account shows it, and called off when none of them does after a minute. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
+  approved, from this stage, one opened again, or a line of Home or the history, until it is known: when the owner checks, and by itself while the
+  app is open. It is done when the strategy has the choice and, for a transaction, the account runs it or is on its way to it. A choice is called
+  off when a strategy that was asked for a minute after its answer was lost does not have it: one asked for before says nothing. A transaction that
+  was taken is called off only when the history says that it did not go through. Another strategy chosen after it ends either. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
   and the app says how it ended. The review of the first `70 / 30` lists what its transaction does, says in plain sight when
   it ends a pause of a guardian, and offers nothing to sign when the operator did not say either.
 - **ST-13b** An exception to "what is shown is what the Worker answers", of 1 January 2027. The owner's rule of that day is that the
@@ -138,7 +140,7 @@ owner picks another.
   changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
   that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
   says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
-  owner closes it, approves again or reads it in the stage. A transaction that failed is not offered again once another strategy was
+  owner closes it, approves again or reads it in the stage; a recovery, signers or a guardian that Mamoru does not know and a signature it waits for come first. A transaction that failed is not offered again once another strategy was
   chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
   waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History one
   line has the name of the new strategy, so that it is plain why. Stop does not wait.
