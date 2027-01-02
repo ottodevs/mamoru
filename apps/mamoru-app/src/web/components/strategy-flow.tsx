@@ -104,12 +104,14 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     const its = { strategy: 'mix', at: was.at, op: was.id } as const
     // It was sent. What it became is what the history and the Worker say, as after any other answer (ST-03).
     const end = (view?: StrategyRead): Pending | null => settle({ state: 'unsure', ...its, message: copy.unsaved, since: Date.now() }, { view, ...account() })
-    const known = end()
-    if (known?.state !== 'unsure') return pendingApproval.set(accountKey, known)
+    // By what was read before it is over, where another strategy was chosen after it, or it did not go through. Anything else waits for a reading that began after it was found.
+    const known = end(qc.getQueryData<StrategyRead>(queryKeys.strategy(accountKey)))
+    if (!known) return now?.op === was.id ? pendingApproval.set(accountKey, null) : undefined
+    if (known.state === 'refused') return pendingApproval.set(accountKey, known)
     const sending: Pending = { state: 'sending', ...its }
     pendingApproval.set(accountKey, sending)
     void readAgain().then((v) => pendingApproval.end(accountKey, sending, end(v ?? undefined)))
-  }, [found, accountKey, qc, readAgain])
+  }, [found, was, accountKey, qc, readAgain])
   const runs = canChoose(f)
   const keyOf = (s: StrategyId | null) => ['strategy-check', accountKey, s, moves(s)] as const
   const checkKey = keyOf(review)

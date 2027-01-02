@@ -537,7 +537,7 @@ test('a 70 / 30 that did not go through, and then a refusal of 100% vault: one l
 
 // otto/mamoru#682: while nobody can say what came of one, nothing else can be signed, from wherever it is asked for.
 const UNSURE = 'Mamoru did not answer. Your choice may have gone through.'
-type World = { strategyWorld: { elsewhere: (s: 'vault' | 'mix') => void; turnsUp: (id: string, state?: 'submitted') => void; deaf: boolean } }
+type World = { strategyWorld: { elsewhere: (s: 'vault' | 'mix') => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; deaf: boolean } }
 /** `100% vault` approved, and its answer lost: the review says so. */
 const adrift = async (page: Page, query: string) => {
   await open(page, query)
@@ -921,6 +921,84 @@ test('sent by a page that is gone, and found as one that did not go through: the
   expect(await scenes(page)).not.toContain('done')
   expect(await prompts(page)).toHaveLength(0)
 })
+
+/** A `70 / 30` that another tab sent `ago` ms before, and its answer was lost. */
+const lostElsewhere = async (page: Page, ago: number, state: 'lost' | 'unchecked' = 'lost') => {
+  const id = (Date.now() - ago).toString(16).padStart(12, '0') + '5a7e'.repeat(8)
+  await page.evaluate(
+    ([id, accountKey, state, ago]) => {
+      localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey, kind: 'strategy', at: Date.now() - ago, state, ...(state === 'unchecked' ? { overAt: Date.now() } : {}) }))
+      dispatchEvent(new StorageEvent('storage', { key: `mamoru:lost:${id}` }))
+    },
+    [id, FIXTURE_ACCOUNT_KEY, state, ago] as const,
+  )
+  return id
+}
+/** It turns up in the history, and this page has asked about it. */
+const found = async (page: Page, id: string, state?: 'submitted' | 'failed') => {
+  await page.evaluate(
+    ([id, state]) => {
+      ;(window as unknown as World).strategyWorld.turnsUp(id, state)
+      for (const e of ['offline', 'online']) dispatchEvent(new Event(e))
+    },
+    [id, state] as const,
+  )
+  await expect.poll(() => page.evaluate((id) => localStorage.getItem(`mamoru:lost:${id}`), id), { timeout: 20_000, intervals: [50] }).toBeNull()
+}
+/** All that `sel` says from now on, also for one turn. */
+const heard = (page: Page, sel: string) =>
+  page.evaluate((sel) => {
+    const said = ((window as unknown as { heard: string[] }).heard = [] as string[])
+    const on = (n: Node | null) => (n instanceof Element ? n : n?.parentElement)?.closest(sel)
+    new MutationObserver((all) => {
+      for (const m of all) {
+        if (!on(m.target) && ![...m.addedNodes].some((n) => n instanceof Element && (n.matches(sel) || n.querySelector(sel)))) continue
+        said.push(m.oldValue ?? '', m.target.textContent ?? '', ...[...m.addedNodes, ...m.removedNodes].map((n) => n.textContent ?? ''))
+      }
+    }).observe(document.body, { subtree: true, childList: true, characterData: true, characterDataOldValue: true })
+  }, sel)
+const saidOf = (page: Page) => page.evaluate(() => (window as unknown as { heard: string[] }).heard.join(' | '))
+
+for (const state of ['submitted', 'failed', undefined] as const)
+  test(`an earlier 70 / 30 turns up in the history (${state ?? 'confirmed'}) once 100% vault was approved after it: it does not take its place`, async ({ page }) => {
+    await open(page, 'offered')
+    const id = await lostElsewhere(page, 600_000, 'unchecked')
+    await signedHere(page, 'vault')
+    await expect.poll(async () => (await calls(page)).slice(-2)).toEqual(['choose:vault', 'strategy'])
+    await expect(row(page)).toContainText('100% vault')
+    await heard(page, '[data-testid="strategy-row"]')
+    await found(page, id, state)
+    await page.waitForTimeout(3_000)
+    expect(await saidOf(page)).not.toContain('70 / 30')
+    await expect(row(page)).toContainText('100% vault')
+    await expect(page.getByRole('heading', { name: 'Done.' })).toBeVisible()
+  })
+
+test('a 70 / 30 of another tab did not go through while the one of this tab is on its way: what comes of this one is still said', async ({ page }) => {
+  await signed(page, 'fails', 'mix')
+  await expect.poll(async () => (await calls(page)).slice(-2)).toEqual(['move', 'strategy'])
+  const id = await lostElsewhere(page, 1_500)
+  await found(page, id, 'failed')
+  await expect(stage(page).getByRole('alert')).toHaveText('That did not go through. Nothing has moved. Try again.', { timeout: 15_000 })
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+})
+
+for (const state of ['submitted', 'failed', undefined] as const)
+  test(`sent by a page that is gone, and found (${state ?? 'confirmed'}) when the page knows that 100% vault was chosen after it: nothing is said of it`, async ({ page }) => {
+    await open(page, 'vault')
+    // The vault was chosen a quarter of an hour ago.
+    const id = await lostElsewhere(page, 1_200_000)
+    await tab(page, 'Positions')
+    await page.getByTestId('strategy-change').click()
+    await pick(page, 'mix')
+    await expect(stage(page).getByRole('alert')).toContainText('Mamoru is checking your new strategy.')
+    await heard(page, '.sg-stage')
+    await found(page, id, state)
+    await expect(approve(page)).toBeEnabled({ timeout: 10_000 })
+    const said = await saidOf(page)
+    expect([said.includes('That did not go through'), said.includes('Done.')]).toEqual([false, false])
+    expect(await prompts(page)).toHaveLength(0)
+  })
 
 // The Worker stores the choice of a transaction after the operator has answered, so the history has it first.
 for (const deaf of [false, true])
