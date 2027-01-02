@@ -103,8 +103,8 @@ describe('routes', () => {
     // otto/mamoru#486 (v32): idle money is a note under Working capital, no section.
     expect(text).toContain('Idle 10.00 USDC waits for the next move.')
     expect(text).not.toContain('Idle capital')
-    // otto/mamoru#486 (v32): no STOP ALLOCATION under Working capital; WITHDRAW in the top row stays.
-    expect(text).not.toContain('Stop allocation')
+    // otto/mamoru#693: under the positions, and only there (test/e2e/stop.test.tsx).
+    expect(text).toContain('Stop allocation')
     // Rates not loaded: n/a with the reason, never a figure.
     expect(text).toContain('APR · 30d')
     expect(text).toContain('APR · 30d n/a')
