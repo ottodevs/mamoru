@@ -89,6 +89,8 @@ const SENT: Record<LostSend['kind'], string> = {
 export const lostCopy = {
   busy: 'Checking',
   checking: (kind: LostSend['kind']) => `Mamoru is checking ${WHAT[kind]}.`,
+  /** Under a title, when that takes long: on one line of a phone. */
+  still: (kind: LostSend['kind']) => `Checking ${WHAT[kind]}. Just wait.`,
   never: (kind: LostSend['kind'], amount?: string) => (kind === 'transfer' && amount ? `Your withdrawal of ${usd(amount)} USDC was not sent.` : NEVER[kind]),
   unchecked: (kind: LostSend['kind']) => `Mamoru could not check ${WHAT[kind]}. Look at ${isMove(kind) ? 'your account' : 'History'} before you approve it again.`,
   /** The move that was asked about, when its notice already shows a newer one. */

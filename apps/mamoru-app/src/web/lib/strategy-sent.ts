@@ -93,25 +93,6 @@ const stoppedAfter = (op: OpView, ops: readonly OpView[]): boolean => ops.some((
 /** Another strategy was chosen after this transaction was prepared: there is nothing to approve again. Its own choice is in the list too, where the Worker kept it. */
 export const chosenSince = (op: Partial<OpView>, choices: readonly StrategyChoiceView[]): boolean => choices.some((c) => idOf(c) !== 'mix' && approvedAfter(op, c))
 
-const closedKey = (accountKey: string): string => `mamoru:strategy-closed:${accountKey}`
-/** The one that did not go through whose notice was closed, by its operation: in this browser, so it is not back at the next visit. Only the last one is said. */
-export const closedMove = {
-  get: (accountKey: string): string | null => {
-    try {
-      return localStorage.getItem(closedKey(accountKey))
-    } catch {
-      return null
-    }
-  },
-  set: (accountKey: string, opId: string): void => {
-    try {
-      localStorage.setItem(closedKey(accountKey), opId)
-    } catch {
-      // Blocked: closed for as long as the page lives.
-    }
-  },
-}
-
 /** Why the transaction of a strategy did not go through, and the line of the history that says it once the stage is closed. */
 export const notThrough = (op: OpView, ops: readonly OpView[]): { message: string; line?: string } => (stoppedFirst(op, ops) ? { message: copy.review.stopped } : { message: copy.review.failed, line: op.opId })
 

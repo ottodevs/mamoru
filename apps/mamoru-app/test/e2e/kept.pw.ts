@@ -315,6 +315,18 @@ test('nor for longer than a few seconds where the history never comes', async ({
   await expect(page.locator('dialog[open]')).toHaveCount(1)
 })
 
+for (const [ops, wait] of [['3500', 'the history is in'], ['600000', 'some seconds, where it never comes']] as const)
+  test(`what did not go through in the last visit comes before a signature, so that one waits until ${wait}`, async ({ page }) => {
+    await visit(page, '/?renewdue&kept')
+    await failedYesterday(page)
+    await page.evaluate(() => sessionStorage.clear())
+    await page.goto(`/?renewdue&kept&late=funding:800,ops:${ops}`)
+    await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+    await page.waitForTimeout(1_000)
+    await expect(page.getByTestId('renew')).toHaveCount(0)
+    await expect(page.getByTestId('renew')).toBeVisible({ timeout: 7_000 })
+  })
+
 test('and one of long before holds nothing back', async ({ page }) => {
   await visit(page, '/?renewdue&kept')
   await renewalOnItsWay(page, 20 * 60)
@@ -385,7 +397,7 @@ test('an approval that is still looked for holds Withdraw from the first paint',
   const sent = { id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '10000000', at, state: 'lost' }
   await page.evaluate((l) => localStorage.setItem(`mamoru:lost:${l.id}`, JSON.stringify(l)), sent)
   await page.goto(`/?dashboard=v7&kept${SLOW}`)
-  await expect(page.getByTestId('lost-note')).toContainText('Mamoru is checking your withdrawal.', { timeout: 5_000 })
+  await expect(page.getByTestId('tab-doing')).toHaveText('Mamoru is checking your withdrawal.', { timeout: 5_000 })
   await expect(page.getByTestId('withdraw-button').locator('visible=true').first()).toBeDisabled()
   await expect(total(page)).toContainText('1,039.16')
 })

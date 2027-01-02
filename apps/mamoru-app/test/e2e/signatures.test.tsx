@@ -101,9 +101,13 @@ describe('before each passkey signature', () => {
 })
 
 // otto/mamoru#680: what Home offers of an approval whose answer was lost.
-test('only one that never was sent is offered again; what nobody could say can only be closed, and what is looked for waits', () => {
-  const buttons = (state: 'never' | 'unchecked' | 'lost', kind: 'transfer' | 'exit' | 'renew' = 'transfer') =>
-    [...render(<LostNote l={{ id: '5a7e', accountKey: 'acct_5a7e', kind, at: Date.now(), state }} onRetry={() => undefined} onClose={() => undefined} />).html.matchAll(/<button[^>]*>([^<]*)</g)].map((m) => m[1])
-  expect([buttons('never'), buttons('never', 'exit'), buttons('never', 'renew')]).toEqual([['Approve again', 'Close'], ['Approve again', 'Close'], ['Close']])
-  for (const kind of ['transfer', 'exit', 'renew'] as const) expect([buttons('unchecked', kind), buttons('lost', kind)]).toEqual([['Close'], []])
+test('only one that never was sent is offered again, where it can be; what nobody could say can only be closed', () => {
+  const buttons = (state: 'never' | 'unchecked', kind: 'transfer' | 'exit' | 'activate' | 'renew' | 'sale' | 'strategy', can: boolean | null = true) =>
+    [...render(<LostNote l={{ id: '5a7e', accountKey: 'acct_5a7e', kind, at: Date.now(), state }} can={() => can} onRetry={() => undefined} onClose={() => undefined} />).html.matchAll(/<button([^>]*)>([^<]*)</g)].map((m) => m[2] + (m[1]!.includes('disabled') ? ' (waits)' : ''))
+  for (const kind of ['transfer', 'exit', 'activate', 'renew'] as const) {
+    expect([buttons('never', kind), buttons('never', kind, false), buttons('never', kind, null)]).toEqual([['Approve again', 'Close'], ['Approve again (waits)', 'Close'], ['Close']])
+    expect(buttons('unchecked', kind)).toEqual(['Close'])
+  }
+  // These have a screen of their own.
+  for (const kind of ['sale', 'strategy'] as const) expect(buttons('never', kind)).toEqual(['Close'])
 })

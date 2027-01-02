@@ -123,7 +123,7 @@ test('with two Max, both wait, and nothing of the sheet moves when they are back
     await expect(m).toBeDisabled()
     await expect(m).toContainText(MAX_BACK)
   }
-  const tall = () => sheet(page).getByTestId('withdraw-maxes').evaluate((e) => e.getBoundingClientRect().height)
+  const tall = () => sheet(page).getByTestId('withdraw-maxes').evaluate((e) => Math.round(e.getBoundingClientRect().height))
   const at = await tall()
   for (const m of await maxes.all()) await expect(m).toBeEnabled({ timeout: 25_000 })
   await expect(sheet(page)).not.toContainText(MAX_BACK)
@@ -238,7 +238,8 @@ test('a page loaded again and another tab show the same', async ({ page, context
     // The tabs took the demo out of the address.
     if (p === page) await page.goto(demo)
     await expect(total(p)).toContainText(AFTER)
-    await expect(way(p)).toHaveText(WAY)
+    // The page that sent it is gone in the second one, and whoever looks after that is the one that asks about it.
+    await expect(way(p)).toHaveText(/^(10\.00 USDC on its way|Mamoru is checking your withdrawal)\.$/)
     await expect(button(p)).toBeDisabled()
     await tab(p, 'History').click()
     await expect(p.locator('.hist-row').first()).toContainText('Withdrawal of 10.00 USDC')
@@ -290,7 +291,7 @@ test('its answer is lost: the sheet says that it is being checked, and so does i
   await expect(page.getByTestId('checking')).toContainText('Mamoru is checking your withdrawal.')
   await expect(sheet(page)).not.toContainText(/withdrew|on its way/i)
   await page.getByTestId('checking').getByRole('button', { name: 'Close' }).click()
-  await expect(notes(page)).toHaveCount(1)
+  await expect(way(page)).toHaveText('Mamoru is checking your withdrawal.')
   await tab(page, 'History').click()
   const row = page.locator('.hist-row').first()
   await expect(row).toContainText('Checking')
@@ -334,12 +335,23 @@ test('another tab: what the account still asks for once the renewal ended is the
   await expect(other.getByTestId('renew')).toBeVisible({ timeout: 30_000 })
   await other.close()
 })
-test('a renewal that is refused: its band is back, and one line says why', async ({ page }) => {
+test('a renewal that is refused: one notice says so and offers it again, and its band is back once that is closed', async ({ page }) => {
   await renew(page, '&sent=refused')
-  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 6_000 })
-  await expect(page.getByTestId('renew-dialog')).toHaveCount(0)
+  await expect(notes(page)).toContainText('Your renewal was not sent.', { timeout: 6_000 })
   await expect(notes(page)).toHaveCount(1)
-  await expect(notes(page)).toContainText('Your renewal was not sent.')
+  for (const id of ['renew', 'renew-dialog']) await expect(page.getByTestId(id)).toHaveCount(0)
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toHaveCount(0)
+  await expect(page.getByTestId('renew')).toBeVisible()
+})
+test('and it is approved again from there', async ({ page }) => {
+  await renew(page, '&sent=refused')
+  await notes(page).getByRole('button', { name: 'Approve again' }).click({ timeout: 6_000 })
+  await expect(page.getByTestId('renew-dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  // What it was about is said by the band from then on.
+  await expect(notes(page)).toHaveCount(0)
+  await expect(page.getByTestId('renew')).toBeVisible()
 })
 
 /** Once, in view as it is approved, and the same on Portfolio and Positions. */
@@ -413,6 +425,24 @@ test('it did not go through: that is the one notice, and the page moves once for
     await expect(backup).toHaveCount(0)
   }
 })
+test('two that did not go through: one at a time, the last one first, and then what waited behind them', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'exit', at: Date.now() - 60_000, state: 'never', overAt: Date.now() - 50_000 })))
+  await open(page, `/?strategies=vault&sent=failed`)
+  const backup = page.getByTestId('security-note')
+  const close = () => notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toContainText('Mamoru did not get your approval to stop.')
+  await withdraw(page)
+  await page.keyboard.press('Escape')
+  await expect(notes(page)).toContainText('Your withdrawal did not go through.')
+  for (const says of ['Your withdrawal did not go through.', 'Mamoru did not get your approval to stop.']) {
+    await expect(notes(page)).toContainText(says)
+    await expect(notes(page)).toHaveCount(1)
+    await expect(backup).toHaveCount(0)
+    await close()
+  }
+  await expect(notes(page)).toHaveCount(0)
+  await expect(backup).toBeVisible()
+})
 // Each is taken, and fails with its sheet open.
 for (const [what, query, doing, failed] of [
   ['Stop', `${V7}&sent=fails`, 'Mamoru is stopping.', 'Mamoru did not stop'],
@@ -456,11 +486,15 @@ test('Start: Mamoru is starting from the signature on, until it runs', async ({ 
   await expect(page.getByText('Mamoru is starting.')).toHaveCount(0)
   expect(await moved(page)).toBeLessThan(1)
 })
-test('Start that is refused: its band is back, and one line says why', async ({ page }) => {
+test('Start that is refused: one notice says why and offers it again, and its band is back once that is closed', async ({ page }) => {
   await start(page, 'slowsend=2000&sent=refused')
-  await expect(page.getByTestId('start')).toBeVisible({ timeout: 6_000 })
-  await expect(notes(page)).toHaveCount(1)
+  await expect(notes(page)).toHaveCount(1, { timeout: 6_000 })
+  await expect(notes(page).getByRole('button')).toHaveText(['Approve again', 'Close'])
+  await expect(page.getByTestId('start')).toHaveCount(0)
   await expect(page.getByText('Mamoru is starting.')).toHaveCount(0)
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toHaveCount(0)
+  await expect(page.getByTestId('start')).toBeVisible()
 })
 
 test('Stop: it is stopping, and never said to have stopped before the account says so', async ({ page }) => {

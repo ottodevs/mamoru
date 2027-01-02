@@ -142,7 +142,7 @@ owner picks another.
   changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
   that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
   says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
-  owner closes it, approves again or reads it in the stage; a recovery, signers or a guardian that Mamoru does not know and a signature it waits for come first. A transaction that failed is not offered again once another strategy was
+  owner closes it, approves again or reads it in the stage; only a recovery and signers that Mamoru does not know come before it. A transaction that failed is not offered again once another strategy was
   chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
   waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History the
   line under the title has the name of the new strategy, so that it is plain why. Stop does not wait.

@@ -4,7 +4,7 @@ import { strategyFunding } from '../../src/web/fixtures/strategies.ts'
 import type { LostSend } from '../../src/web/lib/lost-answer.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
-import { chosenSince, closedMove, notThrough, pendingApproval, sentNow, settle, stoppedFirst, type Pending, type Sent } from '../../src/web/lib/strategy-sent.ts'
+import { chosenSince, notThrough, pendingApproval, sentNow, settle, stoppedFirst, type Pending, type Sent } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#682, spec 019 ST-03: which strategy is being sent, for this page and for another tab.
 const record = (state: LostSend['state'], at = 1_000): LostSend => ({ id: '5a7e', accountKey: 'k', kind: 'strategy', at, state })
@@ -172,27 +172,6 @@ test('an approval on its way is there for whoever opens the stage again', () => 
   pendingApproval.set('k', null)
   expect([pendingApproval.get('k'), told]).toEqual([null, 2])
 })
-
-test('the one that was closed is known at the next visit, by account; a browser that keeps nothing asks again', () => {
-  const was = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-  const store = new Map<string, string>()
-  const give = (value: unknown) => Object.defineProperty(globalThis, 'localStorage', { configurable: true, value })
-  try {
-    give({ getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) })
-    closedMove.set('k', 'own-7-renew')
-    expect([closedMove.get('k'), closedMove.get('other')]).toEqual(['own-7-renew', null])
-    const no = () => {
-      throw new Error('blocked')
-    }
-    give({ getItem: no, setItem: no })
-    closedMove.set('k', 'own-8-renew')
-    expect(closedMove.get('k')).toBeNull()
-  } finally {
-    if (was) Object.defineProperty(globalThis, 'localStorage', was)
-    else delete (globalThis as { localStorage?: unknown }).localStorage
-  }
-})
-
 test('signed out or locked: nothing is said of it to who signs in next', () => {
   pendingApproval.set('k', { state: 'refused', ...its, message: 'why' })
   pendingApproval.forget()
