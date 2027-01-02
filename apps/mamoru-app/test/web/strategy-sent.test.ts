@@ -4,7 +4,7 @@ import { strategyFunding } from '../../src/web/fixtures/strategies.ts'
 import type { LostSend } from '../../src/web/lib/lost-answer.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
-import { notThrough, pendingApproval, sentNow, settle, stoppedFirst, type Pending, type Sent } from '../../src/web/lib/strategy-sent.ts'
+import { chosenSince, closedMove, notThrough, pendingApproval, sentNow, settle, stoppedFirst, type Pending, type Sent } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#682, spec 019 ST-03: which strategy is being sent, for this page and for another tab.
 const record = (state: LostSend['state'], at = 1_000): LostSend => ({ id: '5a7e', accountKey: 'k', kind: 'strategy', at, state })
@@ -73,6 +73,17 @@ describe('how an approval ended, by what was read after it', () => {
     // No Stop, one that failed too, one from before it was prepared, an exit of the engine, or a transaction that failed by itself.
     expect([is(lost), is(lost, stop('failed', T + 4_000)), is(lost, stop('confirmed', T - 1_000)), is(lost, { ...stop('confirmed', T + 4_000), opId: 'eng-8-exit' }), is(op('failed', { code: 'OWNER_TX_REVERTS' }), stop('confirmed', T + 4_000))]).toEqual([false, false, false, false, false])
   })
+  test('another strategy that was chosen after it was prepared leaves nothing to approve again, and its own choice does not', () => {
+    const c = (strategy: 'vault' | 'policy', when: number) => ({ id: 1, strategy, policyId: strategy === 'policy' ? MIX_POLICY : null, approvedAt: new Date(when).toISOString() })
+    const own = c('policy', T + 1_000)
+    const failed = op('failed')
+    expect([chosenSince(failed, []), chosenSince(failed, [own]), chosenSince(failed, [own, c('vault', T - 1)])]).toEqual([false, false, false])
+    // Also one that was chosen while it was on its way: before it failed.
+    expect([chosenSince(failed, [c('vault', T + 2_000), own]), chosenSince(failed, [c('vault', T + 60_000), own])]).toEqual([true, true])
+    // An id from before that says no time: one chosen after it failed.
+    const old = op('failed', { prepareId: '5a7e'.repeat(8) })
+    expect([chosenSince(old, [c('vault', T + 2_000)]), chosenSince(old, [c('vault', T + 60_000)])]).toEqual([false, true])
+  })
   test('one that nobody answered for is done when its choice is there, and did not arrive when it is not a minute later', () => {
     expect(ended(unsure, { view: chose(4, 'vault'), viewAt: T + 1 })).toEqual({ state: 'done', ...its })
     // Not by a reading from before it, nor before the minute.
@@ -104,6 +115,26 @@ test('an approval on its way is there for whoever opens the stage again', () => 
   stop()
   pendingApproval.set('k', null)
   expect([pendingApproval.get('k'), told]).toEqual([null, 2])
+})
+
+test('the one that was closed is known at the next visit, by account; a browser that keeps nothing asks again', () => {
+  const was = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const store = new Map<string, string>()
+  const give = (value: unknown) => Object.defineProperty(globalThis, 'localStorage', { configurable: true, value })
+  try {
+    give({ getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) })
+    closedMove.set('k', 'own-7-renew')
+    expect([closedMove.get('k'), closedMove.get('other')]).toEqual(['own-7-renew', null])
+    const no = () => {
+      throw new Error('blocked')
+    }
+    give({ getItem: no, setItem: no })
+    closedMove.set('k', 'own-8-renew')
+    expect(closedMove.get('k')).toBeNull()
+  } finally {
+    if (was) Object.defineProperty(globalThis, 'localStorage', was)
+    else delete (globalThis as { localStorage?: unknown }).localStorage
+  }
 })
 
 test('signed out or locked: nothing is said of it to who signs in next', () => {

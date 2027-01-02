@@ -1,7 +1,7 @@
 // otto/mamoru#682 (spec 019 ST-03): the approval of a strategy that left. The page shows the strategy it is for from its
 // signature, and the stage, closed and opened again, signs nothing over it. Apart from lib/strategy-approve.ts, which loads
 // with the stage.
-import type { FundingView, OpView, StrategyView } from '@mamoru/domain'
+import type { FundingView, OpView, StrategyChoiceView, StrategyView } from '@mamoru/domain'
 import { useEffect } from 'react'
 import type { LostSend } from './lost-answer.ts'
 import { ownSeq, preparedAt, TERMINAL } from './ops.ts'
@@ -66,6 +66,32 @@ const TURN_LOST: readonly unknown[] = ['SAFE_NONCE_MOVED', 'SUPERSEDED', 'RENEWA
 /** A Stop of the owner got there first. There is nothing to approve again: the account has no strategy until Mamoru runs. */
 export const stoppedFirst = (op: OpView, ops: readonly OpView[]): boolean =>
   TURN_LOST.includes(op.code) && ops.some((o) => o.kind === 'exit' && ownSeq(o.opId) !== null && o.state !== 'failed' && Date.parse(o.updatedAt) >= (preparedAt(op.prepareId) ?? Infinity))
+/**
+ * Another strategy was chosen after this one was prepared: there is nothing to approve again. By the time of that choice, as it has no transaction, and
+ * the operator names the choice of a transaction only once it is confirmed. Its own is in the list too, where the Worker kept it.
+ */
+export const chosenSince = (op: OpView, choices: readonly StrategyChoiceView[]): boolean =>
+  choices.some((c) => idOf(c) !== 'mix' && Date.parse(c.approvedAt) > (preparedAt(op.prepareId) ?? Date.parse(op.updatedAt)))
+
+const closedKey = (accountKey: string): string => `mamoru:strategy-closed:${accountKey}`
+/** The one that did not go through whose notice was closed, by its operation: in this browser, so it is not back at the next visit. Only the last one is said. */
+export const closedMove = {
+  get: (accountKey: string): string | null => {
+    try {
+      return localStorage.getItem(closedKey(accountKey))
+    } catch {
+      return null
+    }
+  },
+  set: (accountKey: string, opId: string): void => {
+    try {
+      localStorage.setItem(closedKey(accountKey), opId)
+    } catch {
+      // Blocked: closed for as long as the page lives.
+    }
+  },
+}
+
 /** Why the transaction of a strategy did not go through, and the line of the history that says it once the stage is closed. */
 export const notThrough = (op: OpView, ops: readonly OpView[]): { message: string; line?: string } => (stoppedFirst(op, ops) ? { message: copy.review.stopped } : { message: copy.review.failed, line: op.opId })
 

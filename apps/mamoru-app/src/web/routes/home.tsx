@@ -45,7 +45,7 @@ import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-b
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { strategiesCopy, type StageFrom, type StrategyId } from '../lib/strategies.ts'
 import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
-import { pendingApproval, sentNow, stoppedFirst, useSettle, type Sent } from '../lib/strategy-sent.ts'
+import { chosenSince, closedMove, pendingApproval, sentNow, stoppedFirst, useSettle, type Sent } from '../lib/strategy-sent.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, workedRate, type AccountRate, type PositionRate } from '../lib/rates.ts'
 import { acceptancePayload, detectLocale, transferConfirmDisabled, waitLabel, withdrawAnywayLabel, type Locale } from '../lib/price-divergence.ts'
@@ -1317,7 +1317,7 @@ export function History({ ops, onRetry, canRetry = () => true, loaded = true, pe
   const { page, more } = historyPage(listed, shown)
   // A row that needs the owner again keeps its retry, under the sentence now that the TX column is gone.
   const retryOf = (op: OpView | null) =>
-    op && needsRetry(op) && onRetry ? <AgainButton op={op} can={canRetry} onRetry={onRetry} className=" hist-retry" /> : null
+    op && needsRetry(op) && onRetry && !(op.strategyMove && chosenSince(op, choices ?? [])) ? <AgainButton op={op} can={canRetry} onRetry={onRetry} className=" hist-retry" /> : null
   return (
     <>
       <section ref={topRef} className="panel is-open panel-static panel-v2 history-panel" data-testid="history" data-open="true">
@@ -2263,6 +2263,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     return () => void (on = false)
   }, [answeredAway, qc, accountKey])
   /** `at`: the strategy that it opens on, when it was approved already and has to be again. */
+  const [moveClosed, setMoveClosed] = useState(() => closedMove.get(accountKey))
+  const closeMove = (opId: string) => {
+    closedMove.set(accountKey, opId)
+    setMoveClosed(opId)
+    // The stage has nothing more to say of it either.
+    if (strategyHere?.state === 'refused') pendingApproval.set(accountKey, null)
+  }
   const [stage, setStage] = useState<null | { from: StageFrom; at?: StrategyId }>(null)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   // What a dialog is about is said there while it is open, and here once it is closed: never in both.
@@ -2577,6 +2584,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   useEffect(() => {
     if (passed !== recoveryOff[askedFor] && passed.length) setRecoveryOff((all) => ({ ...all, [askedFor]: toldBy(all[askedFor] ?? [], asks.waiting) }))
   }, [passed, recoveryOff, askedFor, asks.waiting])
+  // otto/mamoru#682: an approval of a strategy that came to nothing, or that nobody could say of, with its stage closed. Not the one that the history says below.
+  const unsaid = stage === null && (strategyHere?.state === 'unsure' || (strategyHere?.state === 'refused' && !strategyHere.line)) ? strategyHere : null
   // otto/mamoru#682: the withdrawals that this page showed as gone, until it has said of each that it failed.
   const heard = useRef<Heard>(new Map())
   const owed = (op: OpView) => stillToSay(op, opList, heard.current)
@@ -2593,12 +2602,16 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     const prev = lastOwn.get(o.kind)
     if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
   }
+  // otto/mamoru#682: the transaction of a strategy is nothing to approve again once another one was chosen, which the strategy says: until that is read nothing is said of it.
+  const choicesPending = strategiesOn && strategy.isPending
+  const lastMove = lastOwn.get('renew')
+  /** A Stop took its turn, which was said once; its notice was closed; another one was chosen since; or what comes of a later one is what is said now. */
+  const moveOver = (op: OpView) => stoppedFirst(op, opList) || op.opId === moveClosed || chosenSince(op, choices ?? []) || !!sentStrategy || unsaid !== null
   // Not while the screen where it is approved again is open, or says it itself.
   const retries = (opsKept || kept ? [] : histRows).flatMap((r) => {
     if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
     const op = r.entry.op
-    // One that lost its turn to a Stop was said once, and there is nothing to approve.
-    if (op.strategyMove && stoppedFirst(op, opList)) return []
+    if (op.strategyMove && (choicesPending || moveOver(op))) return []
     return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && (lastOwn.get(op.kind)?.opId === op.opId || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, opList)))) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
   useEffect(() => {
@@ -2610,8 +2623,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#634: neither is known before its own reads are in (or gave up).
   const fundsRead = !!read || liveDown
   const strategyRead = sessionRead && (!strategiesOn || (fundsRead && !strategy.isPending && !opsPending))
-  // otto/mamoru#682: an approval of a strategy that came to nothing, or that nobody could say of, with its stage closed. Not the one that the history says below.
-  const unsaid = stage === null && (strategyHere?.state === 'unsure' || (strategyHere?.state === 'refused' && !strategyHere.line)) ? strategyHere : null
   const canChooseNow = choosable && !mine?.readOnly
   const notice = homeNotice({
     sec: security.sec,
@@ -2619,7 +2630,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     signature: cases.length > 0 || (fundsRead ? false : null),
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !strategyView.keptPools && !mine?.readOnly : null,
     recoveryOffered: recoveryOffered(mine),
-    line: lostLines.length > 0 || unsaid !== null || retries.some(({ op }) => op.strategyMove),
+    line: lostLines.length > 0 || unsaid !== null || retries.some(({ op }) => op.strategyMove) || (choicesPending && !!lastMove?.strategyMove && needsRetry(lastMove) && !moveOver(lastMove)),
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
@@ -2694,7 +2705,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
   // Another withdrawal waits while a strategy is being sent, as the button does.
-  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? canChooseNow || null : kind !== 'transfer' || !sentStrategy)
+  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? (canChooseNow ? !sentStrategy : null) : kind !== 'transfer' || !sentStrategy)
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || !!sentStrategy || lostSends.checking(accountKey, 'transfer') }
   // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that this button would open on.
   const waitsOnCopy = dialog === 'withdraw' && (kept || (onCopy && actionsOff.withdrawOff))
@@ -2798,7 +2809,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         `retry:${r.id}`,
         <span className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-[0.85rem]">{maskText(op.kind === 'transfer' || op.kind === 'exit' || op.strategyMove ? failedLine(op) : r.text)}</span>
-          <AgainButton op={op} can={canRetry} onRetry={retry} />
+          <span className="flex gap-2">
+            <AgainButton op={op} can={canRetry} onRetry={retry} />
+            {op.strategyMove ? (
+              <button type="button" className="chipbtn" onClick={() => closeMove(op.opId)}>
+                {lostCopy.close}
+              </button>
+            ) : null}
+          </span>
         </span>,
         'retry-note',
       ),

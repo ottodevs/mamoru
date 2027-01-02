@@ -296,13 +296,16 @@ const watchRow = (page: Page) =>
     look()
   })
 const rowSaid = (page: Page) => page.evaluate(() => (window as unknown as { rowSaid: string[] }).rowSaid)
-const signed = async (page: Page, query: string, s: 'vault' | 'mix') => {
-  await open(page, query)
+const signedHere = async (page: Page, s: 'vault' | 'mix') => {
   await tab(page, 'Positions')
   await page.getByTestId('strategy-change').click()
   await pick(page, s)
   await hold(page)
   await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+}
+const signed = async (page: Page, query: string, s: 'vault' | 'mix') => {
+  await open(page, query)
+  await signedHere(page, s)
 }
 const approved = async (page: Page, query: string, s: 'vault' | 'mix') => {
   await signed(page, query, s)
@@ -435,7 +438,7 @@ test('taken and then not gone through, with the stage closed: one line says so, 
   await expect(refused(page)).toHaveCount(0)
   await expect(page.locator('.sign-band')).toHaveCount(0)
   await tab(page, 'History')
-  await expect(page.getByTestId('history')).toContainText('70 / 30 needs another approval')
+  await expect(page.getByTestId('history')).toContainText('70 / 30 did not go through')
   await tab(page, 'Portfolio')
   await line.getByRole('button', { name: 'Approve again' }).click()
   await expect(stage(page)).toHaveAttribute('data-scene', 'review')
@@ -443,6 +446,80 @@ test('taken and then not gone through, with the stage closed: one line says so, 
   await hold(page)
   await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
   expect(await prompts(page)).toHaveLength(2)
+})
+
+/** Why the first approval is refused with `slowno`. */
+const WHY = 'USDC is on its way between your networks. Choose once it lands.'
+/** The `70 / 30` of an hour ago, in the history of the account. */
+const gone = async (page: Page) => {
+  const line = page.getByTestId('retry-note')
+  await expect(line).toContainText('Your new strategy did not go through.')
+  await expect(page.locator('.sign-band')).toHaveCount(0)
+  return line
+}
+const itsRow = (page: Page) => page.locator('.hist-row', { hasText: '70 / 30 did not go through' })
+
+test('a 70 / 30 that did not go through, and then 100% vault: it is not offered again over that choice', async ({ page }) => {
+  await open(page, 'failed&late=approval:4000')
+  const line = await gone(page)
+  await tab(page, 'History')
+  await expect(itsRow(page).getByRole('button', { name: 'Approve again' })).toBeEnabled()
+  await signedHere(page, 'vault')
+  await page.getByTestId('strategies-finish').click()
+  // Not while that one is being sent either.
+  await expect(line).toHaveCount(0, { timeout: 1_000 })
+  await tab(page, 'History')
+  await expect(itsRow(page).getByRole('button', { name: 'Approve again' })).toBeDisabled()
+  await tab(page, 'Positions')
+  await expect(row(page)).toContainText('100% vault')
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 10_000 })
+  await expect(line).toHaveCount(0)
+  await tab(page, 'History')
+  await expect(itsRow(page)).toHaveCount(1)
+  await expect(itsRow(page).getByRole('button', { name: 'Approve again' })).toHaveCount(0)
+  await tab(page, 'Portfolio')
+  await expect(page.getByTestId('security-note')).toBeVisible()
+})
+
+test('a 70 / 30 that did not go through is closed for good, and its row in History stays', async ({ page }) => {
+  await open(page, 'failed')
+  const line = await gone(page)
+  await expect(line.getByRole('button')).toHaveText(['Approve again', 'Close'])
+  await line.getByRole('button', { name: 'Close' }).click()
+  for (const again of [false, true]) {
+    if (again) await page.goto('/?strategies=failed')
+    await expect(page.getByTestId('security-note')).toBeVisible()
+    await expect(line).toHaveCount(0)
+    await tab(page, 'History')
+    await expect(itsRow(page).getByRole('button', { name: 'Approve again' })).toBeVisible()
+  }
+})
+
+test('a page that opens with one that did not go through says one thing from the first, whatever is read first', async ({ page }) => {
+  await page.addInitScript(() => {
+    const seen = ((window as unknown as { seen: Set<string> }).seen = new Set<string>())
+    new MutationObserver(() => {
+      for (const id of ['retry-note', 'security-note']) if (document.querySelector(`[data-testid="${id}"]`)) seen.add(id)
+    }).observe(document, { childList: true, subtree: true })
+  })
+  for (const [query, only] of [['failed', 'retry-note'], ['later', 'security-note']] as const) {
+    await open(page, query)
+    await expect(page.getByTestId(only)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled()
+    await page.waitForTimeout(1_500)
+    expect([query, await page.evaluate(() => [...(window as unknown as { seen: Set<string> }).seen])]).toEqual([query, [only]])
+  }
+})
+
+test('a 70 / 30 that did not go through, and then a refusal of 100% vault: one line, and the first one is back once that is read', async ({ page }) => {
+  await open(page, 'failedno&late=approval:1500')
+  await gone(page)
+  await signedHere(page, 'vault')
+  await page.getByTestId('strategies-finish').click()
+  await expect(refused(page)).toContainText(WHY)
+  await expect(page.getByTestId('retry-note')).toHaveCount(0)
+  await refused(page).getByRole('button', { name: 'Close' }).click()
+  await expect(page.getByTestId('retry-note')).toHaveCount(1)
 })
 
 test('its turn went to a Stop, with the stage closed: one line says so once Mamoru runs again, and it goes when it is closed', async ({ page }) => {
@@ -459,7 +536,6 @@ test('its turn went to a Stop, with the stage closed: one line says so once Mamo
 })
 
 // Whoever approved it may be looking at something else: it stays until it is read.
-const WHY = 'USDC is on its way between your networks. Choose once it lands.'
 test('100% vault, refused with the stage closed: it stays on every tab as the one notice, and the stage opened again says it', async ({ page }) => {
   await approved(page, 'slowno', 'vault')
   await page.getByTestId('strategies-finish').click()

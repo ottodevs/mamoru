@@ -9,6 +9,7 @@
 //   slow      an approval takes five seconds to be answered (&late=approval:<ms> for another time); slowno: it is refused then (the first one; `70 / 30` with &lost=never)
 //   never     the first approval is cut with no answer, after five seconds here and the client's own limit in the app (&late=approval:<ms>)
 //   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first, and Mamoru runs again some seconds after that
+//   failed    a `70 / 30` approved an hour ago did not go through (an approval takes as long as with `slow`); failedno: and the next approval is refused; later: and `100% vault` was chosen after it
 //   stops     the account stops while its approval is on its way, which takes as long as with `slow`
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
@@ -19,7 +20,7 @@ import type { StrategyId } from '../lib/strategies.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
 
-export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'never', 'fails', 'beaten', 'stops', 'paused'] as const
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'never', 'fails', 'beaten', 'failed', 'failedno', 'later', 'stops', 'paused'] as const
 export type StrategyCase = (typeof STRATEGY_CASES)[number]
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -51,16 +52,16 @@ const lost = () => Promise.reject(new TypeError('Failed to fetch'))
 type Methods = Pick<ApiClient, 'strategy' | 'strategyKeep' | 'strategyChallenge' | 'strategyChoose' | 'strategyMovePrepare' | 'strategyMove'>
 
 /** As the operator makes them: the time first, so a later one is greater. */
-export const fixtureApprovalId = (n: number): string => Date.now().toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
+export const fixtureApprovalId = (n: number, at: number = Date.now()): string => at.toString(16).padStart(12, '0') + n.toString(16).padStart(32, '5a7e')
 
 export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promise<T>, lateMs = 5_000): { methods: Methods; funding: () => FundingView; ops: () => OpView[] } {
   const row = (id: number, s: StrategyId, min: number): StrategyChoiceView => {
     const c = choiceOf(s)
     return { id, strategy: c.strategy, policyId: c.strategy === 'policy' ? c.policyId : null, approvedAt: ago(min) }
   }
-  let mix: 'pools' | StrategyId = start === 'vault' ? 'vault' : start === 'mix' ? 'mix' : 'pools'
+  let mix: 'pools' | StrategyId = start === 'vault' || start === 'later' ? 'vault' : start === 'mix' ? 'mix' : 'pools'
   let ops: OpView[] = start === 'vault' ? [...strategyOps('done'), ...v23Ops()] : start === 'mix' ? heldOps() : start === 'nocost' ? v23Ops().map((o) => ({ ...o, facts: undefined })) : paid()
-  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : []
+  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : start === 'failed' || start === 'failedno' ? [row(19, 'mix', 60)] : start === 'later' ? [row(20, 'vault', 30), row(19, 'mix', 60)] : []
   let kept = start === 'kept'
   let first = true
   /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
@@ -76,6 +77,8 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   if (typeof window !== 'undefined') (window as { strategyCalls?: string[] }).strategyCalls = calls
   let unread = 0
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
+  // Its choice was kept, as the Worker keeps it once the operator has the transaction.
+  if (start === 'failed' || start === 'failedno' || start === 'later') ops = [{ opId: 'own-98-renew', prepareId: fixtureApprovalId(98, Date.now() - 61 * 60_000), kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: ago(59) }, ...ops]
   const base = ops
 
   const take = (s: StrategyId) => {
@@ -133,7 +136,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(lost)
       }
-      if (first && start === 'slowno') return refusedLate()
+      if (first && (start === 'slowno' || start === 'failedno')) return refusedLate()
       if (first && start === 'never') {
         first = false
         return late(() => Promise.reject(new DOMException('signal timed out', 'TimeoutError')))
@@ -141,7 +144,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       const c = take(s)
       if (start === 'stops') stopped = true
       // The engine begins once it was answered.
-      run(c, start === 'slow' ? lateMs : 0)
+      run(c, start === 'slow' || start === 'failed' ? lateMs : 0)
       if (first && start === 'unsure') {
         first = false
         return delay(null).then(lost)
@@ -150,7 +153,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         unread = 3
       }
-      return start === 'slow' || start === 'stops' ? late(view) : delay(view())
+      return ['slow', 'stops', 'failed'].includes(start) ? late(view) : delay(view())
     },
     strategyMovePrepare: () => {
       calls.push('move-prepare')
@@ -184,7 +187,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         first = false
         return delay(null).then(unknown)
       }
-      if (first && start === 'slowno') return refusedLate()
+      if (first && (start === 'slowno' || start === 'failedno')) return refusedLate()
       const c = take('mix')
       if (first && (start === 'fails' || start === 'beaten')) {
         first = false

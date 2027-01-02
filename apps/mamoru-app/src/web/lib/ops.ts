@@ -73,7 +73,7 @@ export function opLine(op: OpView): string {
       return op.code === 'ARMED' || op.state === 'proposed' ? 'Start approved' : 'Starting Mamoru'
     case 'renew':
       // otto/mamoru#618: the transaction of a strategy is one too. While it goes on, the change is the line.
-      if (op.strategyMove && failed) return '70 / 30 needs another approval'
+      if (op.strategyMove && failed) return '70 / 30 did not go through'
       if (op.extend) {
         if (failed) return 'Approval needs another try'
         return done ? 'Approval extended' : 'Extending approval'
