@@ -50,6 +50,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
+import { stopOffered } from '../lib/stop.ts'
 import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
@@ -667,7 +668,7 @@ function HeldRow({ h, i, share }: { h: Holding; i: number; share: number | null 
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price = null, onStop = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; /** otto/mamoru#693: Stop, under the positions; where it is given, Start is not. */ onStop?: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -805,18 +806,24 @@ export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price 
         </>
       )}
       <IdleNote s={s} monad={monad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(f, rejoin)} />
-      {onStart ? (
-        <div className="flex justify-end pt-4">
-          <button type="button" className="act" onClick={() => onStart()}>
-            {homeCopy.startAllocation}
-          </button>
-        </div>
-      ) : null}
+      <AllocationAct onStop={onStop} onStart={onStart} />
       <PositionSheet info={sheet} apy={apy} pools={poolReads} onClose={() => setSheet(null)} />
         </div>
       </div>
     </section>
   )
+}
+
+/** otto/mamoru#693: under the positions, Stop where Mamoru runs or Start where it was stopped. */
+function AllocationAct({ onStop, onStart }: { onStop: (() => void) | null; onStart: (() => void) | null }) {
+  const act = onStop ?? onStart
+  return act ? (
+    <div className="flex justify-end pt-4">
+      <button type="button" className={onStop ? 'act quiet' : 'act'} onClick={act}>
+        {onStop ? homeCopy.stop : homeCopy.startAllocation}
+      </button>
+    </div>
+  ) : null
 }
 
 /** Base units to a short amount: registry decimals, capped at 6 fraction digits (8 for cbBTC). */
@@ -2250,13 +2257,17 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     void refreshFunding()
     setDialog('start')
   }
+  const stop = () => {
+    void refreshFunding()
+    setDialog('stop')
+  }
   const withdraw = (seed = '') => {
     void refreshFunding()
     setWithdrawSeed(seed)
     setDialog('withdraw')
   }
   // A renewal is retried from its own row at the top, which is back as soon as the failed one settles.
-  const retry = (kind: OpView['kind']) => (kind === 'renew' ? window.scrollTo({ top: 0, behavior: 'smooth' }) : kind === 'transfer' ? withdraw() : kind === 'exit' ? setDialog('stop') : start())
+  const retry = (kind: OpView['kind']) => (kind === 'renew' ? window.scrollTo({ top: 0, behavior: 'smooth' }) : kind === 'transfer' ? withdraw() : kind === 'exit' ? stop() : start())
   // #226: pull down (home-screen app) or tap the live pill: every read on the page again, the balance at most 2 s old.
   const refreshAll = useCallback(
     () =>
@@ -2570,6 +2581,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // buttons it had on the last visit. Withdraw is off until there is something it can act on, as with a past reading.
   const wrap = useRef<HTMLDivElement>(null)
   const settled = !!sessionData && fundsRead && strategyRead && !ownersPending && !ops.isPending
+  // otto/mamoru#693: what is under the positions. The restart only while the band has it: the frame's note has this same button.
+  const allocation = {
+    onStop: stopOffered({ f, readOnly: !sessionData || sessionData.readOnly === true, ops: ops.isPending ? null : opList }) ? stop : null,
+    onStart: canRestart && signs && signFirst === 'stopped' && !sessionData?.readOnly ? start : null,
+  }
   const readActions = headActions({ tab, example, empty, noWithdraw })
   const look = useLastLook({ accountKey, tab, settled, live: !liveDown && !security.failed && !recoveries.isError && !strategy.isError, head: readActions, wrap })
   const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
@@ -2684,14 +2700,17 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         ) : example ? (
           <ExampleAccount stats={exampleStats.data} view="positions" />
         ) : empty ? (
-          <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
+          <>
+            <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
+            <AllocationAct onStop={allocation.onStop} onStart={null} />
+          </>
         ) : (
           <>
             {strategyRow}
             {noPositions ? (
               <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} />
             ) : (
-              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+              <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame {...allocation} />
             )}
           </>
         )
