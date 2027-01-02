@@ -7,7 +7,7 @@ import type { StrategyRead } from '../api/queries.ts'
 import type { LostSend } from './lost-answer.ts'
 import { ownSeq, preparedAt } from './ops.ts'
 import { strategiesCopy as copy, type StrategyId } from './strategies.ts'
-import { idOf, strategyNow } from './strategy-choice.ts'
+import { canChoose, idOf, needsMove, strategyNow } from './strategy-choice.ts'
 
 /**
  * What tells an approval's own choice from the others of the account. `op`: its transaction, by the id of its approval, which says when it was prepared.
@@ -16,7 +16,8 @@ import { idOf, strategyNow } from './strategy-choice.ts'
 export type Which = { strategy: StrategyId } & ({ op: string; before?: undefined } | { op?: undefined; before: number })
 /**
  * On its way, done, refused, or with an answer nobody could read (`since`: when that was known; `why`: it was a refusal, and the strategy could not be
- * read after it). `at`: when it left, by this device's clock, which tells one approval from another. `newestWhenSigned`: of a transaction, the newest choice
+ * read after it; `ran`: of a transaction, when this page knew that it ran). `at`: when it left, by this device's clock, which tells one approval from another.
+ * `newestWhenSigned`: of a transaction, the newest choice
  * that the page had when it was signed (0: none), which says what an answer that refused it is over by, and never which choice is its own.
  * A refusal with `line` is one that the history says on Home by itself, with the way to approve it again.
  */
@@ -24,7 +25,7 @@ export type Pending = Which & { at: number; newestWhenSigned?: number } & (
   | { state: 'sending' }
   | { state: 'done' }
   | { state: 'refused'; message: string; line?: string }
-  | { state: 'unsure'; message: string; since: number; why?: string }
+  | { state: 'unsure'; message: string; since: number; why?: string; ran?: number }
 )
 const pending = new Map<string, Pending>()
 /** Each sign-out and each lock. */
@@ -78,7 +79,7 @@ const approvedAfter = (op: Partial<OpView>, c: StrategyChoiceView): boolean => D
 /** Whether the newest choice that `v` has is the one of this approval: an older one of the same strategy is not. */
 export const taken = (v: StrategyView | null | undefined, p: Which): boolean => !!v?.choice && idOf(v.choice) === p.strategy && (p.op === undefined ? v.choice.id > p.before : approvedAfter({ prepareId: p.op }, v.choice))
 
-/** A choice that the strategy does not have this long after its answer was lost did not arrive. */
+/** A choice that the strategy does not have this long after its answer was lost, or after its transaction ran, did not arrive: the Worker tries for some twenty seconds. */
 const LEFT_MS = 60_000
 
 /** What the operator says of a transaction whose place in the Safe went to another one. */
@@ -125,7 +126,9 @@ function choiceEnd(p: Extract<Left, { before: number }>, view: Read['view']): Pe
 
 /**
  * Of a transaction the history says whether it ran, and nothing else calls it off: one that was sent is waited for until the strategy has it. Another
- * strategy chosen after it leaves nothing to say: the Worker keeps no choice of a transaction after that one.
+ * strategy chosen after it leaves nothing to say: the Worker keeps no choice of a transaction after that one. One that ran without its choice, which a
+ * strategy that was asked for a minute after that does not have, left the account as it was: 70 / 30 is approved again, and by then that is a choice alone
+ * (spec 019 ST-02). Stored later still, it is done all the same.
  */
 function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: number): Pending | null {
   const op = ops.find((o) => o.prepareId === p.op)
@@ -139,19 +142,23 @@ function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: 
   const its = { strategy: p.strategy, at: p.at, op: p.op, ...(p.newestWhenSigned === undefined ? {} : { newestWhenSigned: p.newestWhenSigned }) }
   const at = strategyNow(view, f, ops, now)
   const there = (at.strategy ?? at.next) === p.strategy
+  const ran = op?.state === 'confirmed'
   // This one did not run, and 70 / 30 is in force or on its way all the same: by another one.
-  if (there && (failed || p.state === 'refused' || why !== undefined)) return null
+  if (there && (failed || (p.state === 'refused' && !ran) || why !== undefined)) return null
   if (failed) {
     const no = notThrough(op, ops)
     return p.state === 'refused' && p.message === no.message && p.line === no.line ? p : { state: 'refused', ...its, ...no }
   }
-  if (p.state !== 'unsure') return p
-  if (why !== undefined) return view && view.askedAt > p.since ? { state: 'refused', ...its, message: why } : p
+  if (p.state === 'done' || (p.state === 'refused' && !ran)) return p
+  if (p.state === 'unsure' && why !== undefined) return view && view.askedAt > p.since ? { state: 'refused', ...its, message: why } : p
   // One that ran is over. One that is still on its way ran before that Stop, or lost its turn to it: the history says which.
-  if (op && stoppedAfter(op, ops)) return op.state === 'confirmed' ? null : p
+  if (op && stoppedAfter(op, ops)) return ran ? null : p
   // Its choice alone does not say that it left: the Worker keeps it also when nobody could say so. One that ran is done as well when an older 70 / 30 is what is in force.
-  const ran = op?.state === 'confirmed' && at.strategy === p.strategy
-  return ran || (taken(view, p) && (op !== undefined || there)) ? { state: 'done', ...its } : p
+  if ((ran && at.strategy === p.strategy) || (taken(view, p) && (op !== undefined || there))) return { state: 'done', ...its }
+  if (!ran || p.state === 'refused') return p
+  if (p.ran === undefined) return { ...p, ran: now }
+  // Not before the account is read on its policy: until then it would be a transaction again.
+  return view && view.askedAt >= p.ran + LEFT_MS && canChoose(f) && !needsMove(p.strategy, f) ? { state: 'refused', ...its, message: copy.unchanged } : p
 }
 /** `read` null: someone else says how it ended, or nothing was read. */
 export function useSettle(accountKey: string, read: Read | null): void {

@@ -16,7 +16,8 @@
 //   stops     the account stops while its approval is on its way, which takes as long as with `slow`
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
-// `window.strategyWorld`: `elsewhere(s)` is a choice of another device; `deaf`: the strategy cannot be read; `turnsUp(id)`: the history has an earlier `70 / 30`.
+// `window.strategyWorld`: `elsewhere(s)` is a choice of another device; `deaf`: the strategy cannot be read; `turnsUp(id)`: the history has an earlier `70 / 30`, and the account runs on its policy
+// if it is confirmed, while its choice is not stored.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { choiceOf, idOf, MIX_POLICY } from '../lib/strategy-choice.ts'
@@ -114,6 +115,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       const op: OpView = { opId: 'own-97-renew', prepareId: id, kind: 'renew', state: state ?? 'confirmed', ...(state === 'failed' ? { code: 'OWNER_TX_REVERTS' } : {}), strategyMove: true, updatedAt: ago(state ? 0 : 9) }
       base = [op, ...base]
       ops = [op, ...ops]
+      if (!state) signed = true
     },
     deaf: false,
   }

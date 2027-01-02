@@ -107,11 +107,26 @@ describe('how an approval ended, by what was read after it', () => {
     expect(ended(p, {})).toEqual({ state: 'refused', ...its, message: 'because' })
     expect(ended(p, { view: chose(4, 'vault') })).toEqual({ state: 'done', ...its })
   })
-  test('a transaction that was taken is not called off, however long the strategy takes to have it, nor while the history does not have it', () => {
+  test('a transaction that was taken is not called off before the history says that it ran, however long the strategy takes to have it', () => {
     const p = move
-    for (const asked of [T + 90_000, T + 3_600_000]) for (const ops of [[op('confirmed')], [op('submitted')], []]) expect(ended(p, { asked, ops })).toBe(p)
+    for (const asked of [T + 90_000, T + 3_600_000]) for (const ops of [[op('submitted')], []]) expect(ended(p, { asked, ops })).toBe(p)
     expect(ended({ ...p, why: 'because' }, { asked: T + 90_000, ops: [op('submitted')] })).toMatchObject({ state: 'unsure' })
     expect(ended(p, { ops: [op('failed')] })).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.review.failed, line: 'own-7-renew' })
+  })
+  test('one that ran and whose choice does not come is over a minute after the page knew that it ran, by a strategy that was asked for after that', () => {
+    const f = strategyFunding('mix')
+    const ops = [op('confirmed')]
+    // However old the last reading is: the minute begins when the history says it.
+    const ran = ended(move, { asked: T + 3_600_000, ops, f })!
+    expect(ran).toEqual({ ...move, ran: T + 3_600_000 })
+    expect([T + 3_600_000, T + 3_659_999].map((asked) => ended(ran, { asked, ops, f }))).toEqual([ran, ran])
+    // The account is not read on its policy yet: 70 / 30 would be another transaction.
+    expect(ended(ran, { asked: T + 3_660_000, ops })).toBe(ran)
+    expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...f, source: 'chain' } })).toBe(ran)
+    const over = ended(ran, { asked: T + 3_660_000, ops, f })!
+    expect(over).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.unchanged })
+    // Its own choice, stored after all, and another one that was made meanwhile.
+    expect([ended(over, { view: chose(4, 'policy'), ops, f }), ended(over, { view: chose(4, 'vault'), ops, f })]).toEqual([done, null])
   })
   test('another strategy that was chosen after it leaves nothing to say of it: of one that may still arrive, only after its minute', () => {
     const mix = chose(4, 'policy')

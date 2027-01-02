@@ -1060,6 +1060,70 @@ for (const deaf of [false, true])
     expect([(await calls(page)).filter((c) => c.startsWith('move')), await prompts(page)]).toEqual([[], []])
   })
 
+/** A 70 / 30 that ran, and whose choice the Worker has not stored; its stage is open, with the time in the hand of the test. */
+const ranAlone = async (page: Page) => {
+  await page.clock.install()
+  await open(page, 'vault')
+  const id = await lostElsewhere(page, 50_000)
+  await tab(page, 'Positions')
+  await page.getByTestId('strategy-change').click()
+  await pick(page, 'mix')
+  await expect(stage(page).getByRole('alert')).toContainText('Mamoru is checking your new strategy.')
+  await found(page, id)
+  await expect(stage(page).getByRole('alert')).toHaveText('Your approval went through, but your choice does not show yet.', { timeout: 20_000 })
+}
+/** The strategy is read each 15 s, so one that was asked for after the minute is there by then. */
+const aMinute = async (page: Page) => {
+  for (let i = 0; i < 6; i++) {
+    await page.clock.fastForward(15_000)
+    await page.waitForTimeout(400)
+  }
+}
+const GOT_NONE = 'Mamoru did not get your choice, so your strategy did not change.'
+test('a 70 / 30 that ran and whose choice never comes: after its minute one notice says so, and it is approved again with no other transaction', async ({ page }) => {
+  test.setTimeout(60_000)
+  await ranAlone(page)
+  await page.keyboard.press('Escape')
+  await expect(line(page)).toHaveText(LOOKS)
+  // Not before its minute.
+  await page.clock.fastForward(30_000)
+  await expect(refused(page)).toHaveCount(0)
+  await aMinute(page)
+  await expect(refused(page)).toContainText(GOT_NONE)
+  await expect(line(page)).toHaveText('')
+  await expect(row(page)).toContainText('100% vault')
+  await refused(page).getByRole('button', { name: 'Approve again' }).click()
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+  await expect(stage(page)).toHaveAttribute('data-pick', 'mix')
+  await hold(page)
+  await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+  await expect.poll(async () => (await calls(page)).filter((c) => /^(move|choose)/.test(c))).toEqual(['choose:policy'])
+  await page.getByTestId('strategies-finish').click()
+  await expect(row(page)).toContainText('70 / 30')
+  await expect(refused(page)).toHaveCount(0)
+  expect(await prompts(page)).toHaveLength(1)
+})
+test('the same with the stage open: the review says so, and a choice that is stored after that ends it as done', async ({ page }) => {
+  test.setTimeout(60_000)
+  await ranAlone(page)
+  await aMinute(page)
+  await expect(stage(page).getByRole('alert')).toHaveText(GOT_NONE)
+  await page.evaluate(() => (window as unknown as World).strategyWorld.elsewhere('mix'))
+  await aMinute(page)
+  await expect(page.getByRole('heading', { name: 'Done.' })).toBeVisible()
+  expect([(await calls(page)).filter((c) => /^(move|choose)/.test(c)), await prompts(page)]).toEqual([[], []])
+})
+test('and where another strategy was chosen meanwhile, that one stays and nothing is said', async ({ page }) => {
+  test.setTimeout(60_000)
+  await ranAlone(page)
+  await page.keyboard.press('Escape')
+  await page.evaluate(() => (window as unknown as World).strategyWorld.elsewhere('vault'))
+  await aMinute(page)
+  await expect(line(page)).toHaveText('')
+  await expect(refused(page)).toHaveCount(0)
+  await expect(row(page)).toContainText('100% vault')
+})
+
 // Stop is there while a strategy is being sent. That one got there first, so the Stop has to be approved again: Mamoru runs, and the page says so.
 for (const [how, query, says] of [
   ['failed', 'slow&late=approval:8000&sent=fails', 'Mamoru did not stop.'],
