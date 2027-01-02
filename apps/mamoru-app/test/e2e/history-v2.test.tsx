@@ -143,7 +143,7 @@ describe('a change of strategy (otto/mamoru#617, spec 019 ST-15)', () => {
     expect(head.title).toBe('Changing strategy to 100% vault')
     expect(text).toContain('Status In progress')
     expect(text).toContain('0.014 USDC Paid from this account so far')
-    expect(text).toContain('Not on chain yet')
+    expect(text).toContain('No link yet')
     expect(text).not.toMatch(/ of \d|Done in/)
   })
   test('left before its end: it says so, and what it cost until then', () => {

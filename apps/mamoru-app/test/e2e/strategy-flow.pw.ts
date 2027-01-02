@@ -1052,7 +1052,7 @@ for (const deaf of [false, true])
 // Stop is there while a strategy is being sent. That one got there first, so the Stop has to be approved again: Mamoru runs, and the page says so.
 for (const [how, query, says] of [
   ['failed', 'slow&late=approval:8000&sent=fails', 'Mamoru did not stop.'],
-  ['was refused', 'slow&late=approval:8000&sent=refused&lost=never', 'Mamoru did not get your approval to stop. Another operation of this account is still being settled from the chain: try again in a minute.'],
+  ['was refused', 'slow&late=approval:8000&sent=refused&lost=never', 'Mamoru did not get your approval to stop. An earlier approval is still going through. Try again in a minute.'],
 ] as const)
   test(`a Stop over a strategy that is being sent, and it ${how}: Mamoru did not stop, and Stop can be approved again`, async ({ page }) => {
     // Home offers Stop again after one that was not sent.

@@ -153,7 +153,7 @@ export const securityCopy = {
   approve: 'Approve with passkey',
   waitingPasskey: 'Waiting for passkey',
   // Unknown.
-  notDeployed: 'Your account is not on chain yet. Its security shows after your first deposit.',
+  notDeployed: "Your account's security shows after your first deposit.",
   notRead: 'Could not read your account just now.',
   retry: 'Try again',
   reload: 'Reload',

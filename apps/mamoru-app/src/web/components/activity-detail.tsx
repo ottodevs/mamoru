@@ -87,7 +87,7 @@ function Fact({ label, value, note, money = false }: { label: string; value: str
 }
 
 function TxLink({ op }: { op: OpView }) {
-  if (!op.txHash) return <span className="text-[0.8rem] text-stone">Not on chain yet</span>
+  if (!op.txHash) return <span className="text-[0.8rem] text-stone">No link yet</span>
   return (
     <span className="flex items-center gap-1 font-mono text-[0.8rem] text-emerald">
       {shortHex(op.txHash)}

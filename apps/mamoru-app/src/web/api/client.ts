@@ -224,6 +224,9 @@ export type SignerNetworks = {
   networks: { chainId: number; state: 'in-sync' | 'behind' | 'behind-remove' | 'pending' | 'diverged' | 'unread'; adds?: string; removes?: string }[]
 }
 
+/** Answers of the operator that the app says in words of its own. */
+const SAID = new Map([['OWNER_OP_SETTLING', 'An earlier approval is still going through. Try again in a minute.']])
+
 export class ApiRequestError extends Error {
   readonly status: number
   readonly code?: string
@@ -231,7 +234,7 @@ export class ApiRequestError extends Error {
   readonly unsure: boolean
 
   constructor(status: number, body: (ApiError & { unsure?: boolean }) | null) {
-    super(body?.error ?? `HTTP ${status}`)
+    super(SAID.get(body?.code ?? '') ?? body?.error ?? `HTTP ${status}`)
     this.status = status
     this.code = body?.code
     this.unsure = !!body?.unsure

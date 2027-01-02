@@ -83,10 +83,10 @@ export const homeCopy = {
   pastTitle: 'Mamoru cannot read your account right now.',
   pastBody: 'Your money stays in your account. The balance above is the last reading; actions return when the live read does. Retrying.',
   // otto/mamoru#238: the operator does not answer, so the Worker read the account on-chain. Nothing about the engine is known.
-  chainTitle: 'Engine unreachable: balance read from chain, actions paused.',
-  chainBodyListed: (ago: string) => `Your money stays in your account. The total is read on-chain now: your idle money and the positions Mamoru recorded ${ago} ago. Fees not yet settled are left out. Retrying.`,
+  chainTitle: 'Mamoru is not answering: actions are paused until it does.',
+  chainBodyListed: (ago: string) => `Your money stays in your account. The total is read from your account now: your idle money and the positions Mamoru recorded ${ago} ago. Fees not yet settled are left out. Retrying.`,
   chainBodyUnknown: 'Your money stays in your account. Positions could not be read, so the total shows only the money sitting idle and may be less than your account holds. Retrying.',
-  chainReading: 'Read from chain',
+  chainReading: 'Read from your account',
   chainIdleOnly: 'Idle money only, positions not read',
   noReading: 'Could not load your balance. Your money stays in your account. Retrying.',
   // otto/mamoru#682: in the sheet of a withdrawal that was opened before this visit had read the account.
@@ -264,7 +264,7 @@ export const homeCopy = {
   extendTitle: 'Mamoru is missing part of its approval: in some pools it cannot re-range or collect fees until you add it.',
   extend: 'Approve',
   // Spec 007 T7: the move of a running v2/v3 approval to the on-chain action policy.
-  upgradeTitle: 'Mamoru can now be limited on chain: it would trade only near the market price, and only the positions it opened. Renew its approval to turn this on.',
+  upgradeTitle: 'Mamoru can now have tighter limits: it would trade only near the market price, and only the positions it opened. Renew its approval to turn this on.',
   // otto/mamoru#151, #171: the move to MamoruActionPolicyV2 (conservador-live-v5), from v2/v3 or from v4.
   // otto/mamoru#151: the guardian paused the account; the owner's renewal would end the pause.
   pausedTitle: 'A guardian key has paused Mamoru on this account, so it is not acting. Renewing its approval ends that pause: renew only if you know why it was paused.',
@@ -274,7 +274,7 @@ export const homeCopy = {
   upgradeMonad: 'See what changes',
   // otto/mamoru#210: the move of a running v6 account to conservador-live-v7 (Stable in lending vaults).
   upgradeVaultsTitle: "Mamoru can now lend your Stable share instead of keeping it in a USDC/USDT pool: USDC supplied to Morpho, then Aave, always to and from your Safe. Your USDC/USDT positions stay as they are. Renew its approval to turn this on.",
-  upgradeV5Title: "Mamoru's on-chain limits have a new version: it trades only near the market price and only the positions it opened, adds to a position it already holds instead of opening another, and a guardian key can pause it but never move funds. Renew its approval to turn this on.",
+  upgradeV5Title: "Mamoru's limits have a new version: it trades only near the market price and only the positions it opened, adds to a position it already holds instead of opening another, and a guardian key can pause it but never move funds. Renew its approval to turn this on.",
   // otto/mamoru#149: a grant that has used 80% or all of what the approval allows.
   usageSoon: (what: string, pair: string) => `Mamoru has used most of what this approval allows for ${what} in ${pair}. Renew it now so that does not stop.`,
   usageSpent: (what: string, pair: string) => `Mamoru has used all that this approval allows for ${what} in ${pair}, so it has stopped doing that. Renew it to start again.`,
@@ -1942,8 +1942,8 @@ const headingCopy = {
     due: (day: string) => `Termina el ${day}. Renovarla mantiene a Mamoru trabajando para ti.`,
     near: (what: string, where: string) => ({ title: 'Renueva antes de que se agote un límite', lead: `Mamoru ha usado casi todo lo que esta aprobación permite para ${what} ${where}. Renueva ahora para que no se detenga.` }),
     capRaise: (cap: string, signed: string) => `Tu límite ahora es ${cap} USDC. Mamoru se mantiene en los ${signed} USDC que aprobaste hasta que renueves su aprobación.`,
-    upgradeV5: 'Los límites on-chain de Mamoru tienen una versión nueva: solo opera cerca del precio de mercado y solo con las posiciones que abrió, amplía una posición que ya tiene en vez de abrir otra, y una clave guardiana puede pausarlo pero nunca mover fondos. Renueva su aprobación para activarlo.',
-    upgrade: 'Ahora puedes limitar a Mamoru on-chain: solo operaría cerca del precio de mercado y solo con las posiciones que abrió. Renueva su aprobación para activarlo.',
+    upgradeV5: 'Los límites de Mamoru tienen una versión nueva: solo opera cerca del precio de mercado y solo con las posiciones que abrió, amplía una posición que ya tiene en vez de abrir otra, y una clave guardiana puede pausarlo pero nunca mover fondos. Renueva su aprobación para activarlo.',
+    upgrade: 'Ahora puedes poner límites más estrictos a Mamoru: solo operaría cerca del precio de mercado y solo con las posiciones que abrió. Renueva su aprobación para activarlo.',
     missing: { title: 'Deja que Mamoru trabaje en todos los pools', lead: 'Falta parte de la aprobación: en algunos pools Mamoru no puede recentrar ni cobrar comisiones hasta que la añadas.' },
   },
   ja: {
@@ -1956,8 +1956,8 @@ const headingCopy = {
     due: (day: string) => `${day}に終了します。更新すると Mamoru は引き続き働きます。`,
     near: (what: string, where: string) => ({ title: '上限に達する前に更新', lead: `Mamoru は${where}${what}について、この承認で許される分の大半を使いました。止まらないよう、今すぐ更新してください。` }),
     capRaise: (cap: string, signed: string) => `上限が ${cap} USDC になりました。承認を更新するまで、Mamoru は承認済みの ${signed} USDC の上限内にとどまります。`,
-    upgradeV5: 'Mamoru のオンチェーン上限に新しいバージョンがあります。市場価格の近くでのみ取引し、取引できるのは Mamoru が開いたポジションだけです。新しく開く代わりに Mamoru がすでに保有しているポジションに追加します。ガーディアン鍵は一時停止できますが、資金を動かすことはできません。承認を更新すると有効になります。',
-    upgrade: 'Mamoru をオンチェーンで制限できるようになりました。市場価格の近くでのみ取引し、取引できるのは Mamoru が開いたポジションだけになります。承認を更新すると有効になります。',
+    upgradeV5: 'Mamoru の上限に新しいバージョンがあります。市場価格の近くでのみ取引し、取引できるのは Mamoru が開いたポジションだけです。新しく開く代わりに Mamoru がすでに保有しているポジションに追加します。ガーディアン鍵は一時停止できますが、資金を動かすことはできません。承認を更新すると有効になります。',
+    upgrade: 'Mamoru の上限をより厳しくできるようになりました。市場価格の近くでのみ取引し、取引できるのは Mamoru が開いたポジションだけになります。承認を更新すると有効になります。',
     missing: { title: 'すべてのプールで Mamoru を動かす', lead: '承認の一部が不足しています。一部のプールでは、追加するまで Mamoru はレンジの再調整や手数料の回収ができません。' },
   },
 }

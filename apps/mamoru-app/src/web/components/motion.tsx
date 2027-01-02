@@ -220,7 +220,7 @@ export function LiveSync({ updatedAt, intervalMs, fetching, down, chain = false,
     return () => clearInterval(t)
   }, [])
   const age = updatedAt ? now - updatedAt : 0
-  const label = down ? 'Offline, retrying' : fetching || !updatedAt ? 'Updating' : `${chain ? 'Read on-chain' : 'Live'}, updated ${since(age)} ago`
+  const label = down ? 'Offline, retrying' : fetching || !updatedAt ? 'Updating' : `${chain ? 'Read from your account' : 'Live'}, updated ${since(age)} ago`
   const shown = down ? 'Offline' : note
   return (
     <button type="button" className={`live${down ? ' is-down' : ''}${fetching ? ' is-fetching' : ''}`} onClick={onRefresh} aria-label={`${label}. Refresh now`} title={label} data-testid="live-sync">

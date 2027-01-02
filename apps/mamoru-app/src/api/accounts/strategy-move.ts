@@ -91,7 +91,7 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
     const read = await readMoveChain(c.var.chainFetch, fundingRpcUrls(c.env, BASE), registryFor(BASE), row.address as Address)
     if (read) return read
     console.error(`strategy-move for ${row.account_key} not checked: no chain read`)
-    return apiError(c, 503, 'Mamoru could not check this approval against the chain just now. Nothing was sent. Try again in a minute.', 'STRATEGY_CHECK_UNAVAILABLE')
+    return apiError(c, 503, 'Mamoru could not check this approval just now. Nothing was sent. Try again in a minute.', 'STRATEGY_CHECK_UNAVAILABLE')
   }
 
   const prepare: ForwardGuard = async (c, row, body) => {
