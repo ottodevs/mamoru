@@ -279,6 +279,16 @@ test('where Mamoru can move nothing from, it says so and offers nothing; before 
   expect((await seen(page)).boxes).toBe(1)
 })
 
+test('another network that takes long to answer: what comes after its notice does not wait for it, and its own takes the place once it does', async ({ page }) => {
+  await open(page, `/?wrongchain&${V23}&awayafter=12000`)
+  await expect(page.getByTestId('security-note')).toBeVisible({ timeout: 8_000 })
+  await expect(asks(page)).toHaveCount(0)
+  await expect(total(page)).toHaveCount(0)
+  await expect(asks(page)).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('security-note')).toHaveCount(0)
+  expect((await seen(page)).boxes).toBe(1)
+})
+
 test('with Mamoru set up on Ethereum by one approval, what is there is on its way, and its sheet says what is done', async ({ page }) => {
   await open(page, `/?wrongchaineth&sibling&${V23}`)
   await asks(page).getByRole('button', { name: 'Approve' }).click()

@@ -2132,6 +2132,8 @@ function AgainButton({ on, onAgain, className = '' }: { on: boolean | null; onAg
 const READ_AGAIN_MS = 5_000
 /** An approval of the last visit holds the row that asks for the next one this long, where this visit's history does not come (otto/mamoru#682). */
 const HOLD_ROW_MS = 5_000
+/** otto/mamoru#692: other networks may take many seconds to answer. Once the account is read, the notices that come after theirs wait this much for them. */
+const AWAY_MS = 2_000
 
 /**
  * The signed-in app (otto/mamoru#510): one view for the four tabs, so the account's reads, an open dialog and a prepared
@@ -2416,7 +2418,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // seen before a check that failed is not claimed to be there now; a move on its way stays so while one read of it fails.
   const startPending = unstarted || oneOpen
   const away = elsewhereNow({ view: otherChains.isError ? undefined : otherChains.data, move: bridgeOut.data, canMove: !bridgeOut.isError && bridgeOut.data?.enabled === true, sibling: sibling.data, startPending, lost: lostMoves })
-  const awayRead = !otherChains.isLoading && (fundsElsewhere(otherChains.data).length === 0 || !(bridgeOut.isLoading || sibling.isLoading))
   // otto/mamoru#135 review: whether this card offers Stop or a restart turns on f.positions, part of the
   // operator's cache (up to 60 s behind) — never invalidated by an engine move this client did not just submit
   // itself (another tab's stop, say). The moment the account looks idle, ask for a fresh (<=2 s) read instead
@@ -2608,6 +2609,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choosable = !!strategyView && !past && canChoose(read)
   // otto/mamoru#634: neither is known before its own reads are in (or gave up).
   const fundsRead = !!read || liveDown
+  const awayIn = !otherChains.isLoading && (fundsElsewhere(otherChains.data).length === 0 || !(bridgeOut.isLoading || sibling.isLoading))
+  const [awayLate, setAwayLate] = useState<string | null>(null)
+  const awayWaits = fundsRead && !awayIn
+  useEffect(() => {
+    if (!awayWaits) return
+    const t = setTimeout(() => setAwayLate(accountKey), AWAY_MS)
+    return () => clearTimeout(t)
+  }, [awayWaits, accountKey])
+  const awayRead = awayIn || awayLate === accountKey
   const strategyRead = sessionRead && (!strategiesOn || (fundsRead && !strategy.isPending && !opsPending))
   const canChooseNow = choosable && !mine?.readOnly
   /** One of an earlier visit did not go through: what comes after it waits for this visit's history, and not for long. */

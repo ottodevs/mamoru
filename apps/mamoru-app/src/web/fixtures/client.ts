@@ -259,6 +259,8 @@ const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidlefailafter=<n> (otto/mamoru#633): its first n reads answer, every later one fails (503), as a read does when the phone
 // comes back to the page with its network still waking.
 const vsIdleDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidledelay') ?? 0) || 0 : 0
+/** ?awayafter=<ms> (dev only, otto/mamoru#692): how long the other networks take to answer. */
+const awayDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('awayafter') ?? 0) || 0 : 0
 let vsIdleFailsLeft = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefail') ?? 0) || 0 : 0
 let vsIdleAnswers = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailafter') ?? 0) || 0 : 0
 const vsIdleFailAfter = vsIdleAnswers > 0
@@ -834,7 +836,7 @@ export const fixtureClient: ApiClient = {
         : read('funding', () => (isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding))),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>
-    delay({
+    later({
       address: FIXTURE_ADDRESS,
       accountChainId: 8453,
       chains: onArbitrum
@@ -845,7 +847,7 @@ export const fixtureClient: ApiClient = {
           ? // ?depositfirst: Ethereum read and empty, so the deposit card shows (a chain not observed keeps the dashboard).
             [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: '0', eth: '0', observedAt: new Date().toISOString() }]
           : [{ chainId: 1, name: 'Ethereum', status: 'not_observed' as const, observedAt: new Date().toISOString() }],
-    }),
+    }, awayDelayMs),
   // otto/mamoru#129: a few cents of uncollected fees, nothing collected yet (true of every live account on 15 Oct).
   // ?stalestats (otto/mamoru#518): the 30-day APR withheld now, its last published value from yesterday.
   // &aprgap (otto/mamoru#518): one incomplete day inside the series; &aprshort: too few days for the 30-day APR.
