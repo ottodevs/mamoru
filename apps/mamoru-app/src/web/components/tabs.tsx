@@ -179,12 +179,14 @@ function BottomBarNav({ tabs, dots, inert, header }: { tabs: Tab[]; dots: TabDot
  * The header of a tab: its title and line on the left, ADD CAPITAL · WITHDRAW on the right (under it on a phone). The row
  * keeps one height on every tab, actions or not, so switching tabs moves nothing.
  */
-export function TabHead({ tab, actions = null, title, sub, end = null }: {
+export function TabHead({ tab, actions = null, title, sub, doing, end = null }: {
   tab: Tab
   actions?: { onAdd: () => void; onWithdraw: (() => void) | null; addOff: boolean; withdrawOff: boolean; report?: ReactNode } | null
   /** otto/mamoru#520: the visitor's Portfolio greets instead of naming the tab. */
   title?: string
   sub?: string
+  /** otto/mamoru#682: what is on its way, in the place of `sub`: one line for the other, so nothing under it moves. Null: nothing now; left out where nothing ever is. */
+  doing?: string | null
   /** otto/mamoru#520: the visitor's one action (OPEN ACCOUNT), where ADD CAPITAL · WITHDRAW sit for an owner. */
   end?: ReactNode
 }) {
@@ -192,7 +194,20 @@ export function TabHead({ tab, actions = null, title, sub, end = null }: {
     <header className="tab-head" data-testid="tab-head" data-tab={tab}>
       <div className="tab-title">
         <h1>{title ?? tabCopy[tab].title}</h1>
-        <p>{sub ?? tabCopy[tab].sub}</p>
+        <p>
+          {/* There from the start, or a screen reader would not say what comes into it. */}
+          {doing === undefined ? null : (
+            <span className="tab-doing" role="status" data-testid="tab-doing">
+              {doing ? (
+                <>
+                  <i className="progress-dot" aria-hidden="true" />
+                  {doing}
+                </>
+              ) : null}
+            </span>
+          )}
+          {doing ? null : (sub ?? tabCopy[tab].sub)}
+        </p>
       </div>
       {actions ? <TopActions {...actions} /> : end}
     </header>
@@ -214,19 +229,17 @@ export function TabSkeleton() {
   )
 }
 
-/** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. `top`: on a phone, over the tab and on all of them, where the way is not needed. */
-export function EngineLine({ line, tier = 'acting', top, onTop = false }: { /** otto/mamoru#682 */ top?: true; /** Said there: not here too. */ onTop?: boolean; line: ReactNode; /** otto/mamoru#549: the dot pulses only while Mamoru acts. */ tier?: 'acting' | 'waiting' | 'working' }) {
+/** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. */
+export function EngineLine({ line, tier = 'acting', hush = false }: { /** otto/mamoru#682: what is being done is said under the title; this says nothing meanwhile, and keeps its room. */ hush?: boolean; line: ReactNode; /** otto/mamoru#549: the dot pulses only while Mamoru acts. */ tier?: 'acting' | 'waiting' | 'working' }) {
   return (
-    <div className={`pf-pulse is-${tier}${onTop ? ' off-phone' : ''}`} data-testid={top ? 'engine-line-top' : 'engine-line'} data-tier={tier} role="status">
+    <div className={`pf-pulse is-${tier}${hush ? ' hush' : ''}`} data-testid="engine-line" data-tier={tier} role="status">
       <span className="pf-pulse-line">
         <span className="pf-pulse-dot" aria-hidden="true" />
         <span>{line}</span>
       </span>
-      {top ? null : (
-        <Link to={TAB_PATH.positions} className="pf-pulse-go">
-          {tabCopy.positions.label} →
-        </Link>
-      )}
+      <Link to={TAB_PATH.positions} className="pf-pulse-go">
+        {tabCopy.positions.label} →
+      </Link>
     </div>
   )
 }

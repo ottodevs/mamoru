@@ -87,7 +87,7 @@ function Fact({ label, value, note, money = false }: { label: string; value: str
 }
 
 function TxLink({ op }: { op: OpView }) {
-  if (!op.txHash) return <span className="text-[0.8rem] text-stone">Not on chain yet</span>
+  if (!op.txHash) return <span className="text-[0.8rem] text-stone">No link yet</span>
   return (
     <span className="flex items-center gap-1 font-mono text-[0.8rem] text-emerald">
       {shortHex(op.txHash)}
@@ -210,7 +210,7 @@ export function OpDetail({ op }: { op: OpView }) {
   const range = rangeLabel(op.pool, op.tickLower, op.tickUpper)
   const maskText = useMaskText()
   // otto/mamoru#202: a withdrawal that named a tier lists its steps first, each with the one transaction they share.
-  const steps = op.kind === 'transfer' && op.tier && op.state !== 'failed' && (op.unwind?.length || op.swapBack?.length) ? withdrawSteps(op) : null
+  const steps = op.kind === 'transfer' && op.tier && op.state !== 'failed' && (op.vaultOut?.length || op.unwind?.length || op.swapBack?.length) ? withdrawSteps(op) : null
   return (
     <div className="grid gap-5">
       {steps ? (

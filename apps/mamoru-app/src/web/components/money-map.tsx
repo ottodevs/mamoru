@@ -11,12 +11,13 @@ import { isMultichainTarget } from './monad-consent.tsx'
 // balance is left here. The app ships its Home copy in English only.
 export const moneyCopy = {
   incomplete: (chains: string) => `${chains} could not be read yet, so it is not in this total.`,
-  baseOnly: 'Showing Base only. Your other chains are not in this total yet.',
-  confirming: 'The total is being confirmed.',
+  baseOnly: 'Showing Base only. The rest of your account is not in this total yet.',
+  unread: 'Part of your account could not be read yet, so this total may be short.',
+  confirming: 'The total is being checked.',
   // Rowan, 3 Nov (literal): a bridge in progress is part of the total and says so under it.
   moving: (amount: string, from: string, to: string) => `${amount} USDC moving from ${from} to ${to}`,
   partial: (chains: string) => `Some positions on ${chains} could not be listed, so the total may be short.`,
-  pastScope: 'May not include other chains.',
+  pastScope: 'May not include all your money.',
   // otto/mamoru#245: a burn past its deadline. One sentence per group of reason codes, never an amount; the second
   // sentence says the money is safe, still retried, and that we know. An unknown code gets generic words.
   stuck: {
@@ -64,7 +65,7 @@ export function totalScopeNote(f: FundingView | undefined, otherChain: boolean, 
   if (partial.length) notes.push(moneyCopy.partial(names(partial, f.money.chains)))
   if (f.money.inFlight.some((t) => t.unsure)) notes.push(moneyCopy.confirming)
   // Incomplete for a reason none of the above names: still never presented as the whole money.
-  if (!f.money.complete && notes.length === 0) notes.push(moneyCopy.incomplete('A chain'))
+  if (!f.money.complete && notes.length === 0) notes.push(moneyCopy.unread)
   return notes.length ? notes.join(' ') : null
 }
 

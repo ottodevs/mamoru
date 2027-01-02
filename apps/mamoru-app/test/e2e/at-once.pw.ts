@@ -34,18 +34,20 @@ const total = (page: Page) => page.getByTestId('total')
 const button = (page: Page) => page.getByRole('button', { name: 'Withdraw', exact: true }).locator('visible=true').first()
 const sheet = (page: Page) => page.locator('dialog[open]')
 const tab = (page: Page, name: string) => page.getByRole('link', { name: new RegExp(`^${name}`) }).locator('visible=true').first()
-const notes = (page: Page) => page.getByTestId(/^(sending|lost|retry|withdraw)-note$/)
-async function review(page: Page) {
+/** What needs the person, and what is on its way: a box, and the line under the title. */
+const notes = (page: Page) => page.getByTestId(/^(lost|retry)-note$/)
+const way = (page: Page) => page.getByTestId('tab-doing')
+async function review(page: Page, usdc = '10') {
   await button(page).click()
-  await page.getByPlaceholder('0.00').fill('10')
+  await page.getByPlaceholder('0.00').fill(usdc)
   await page.getByPlaceholder('0x… or name.eth').fill(TO)
   await expect(async () => {
     if (!(await page.getByTestId('review').isVisible())) await page.locator('form button[type=submit]').click({ timeout: 1_000 })
     await expect(page.getByTestId('review')).toBeVisible({ timeout: 2_000 })
   }).toPass()
 }
-async function withdraw(page: Page) {
-  await review(page)
+async function withdraw(page: Page, usdc?: string) {
+  await review(page, usdc)
   await page.getByTestId('review').getByRole('button', { name: 'Withdraw with passkey' }).click()
 }
 const done = (page: Page) => sheet(page).getByRole('button', { name: 'Done' }).click()
@@ -59,8 +61,8 @@ test('a withdrawal is on its way as it is signed, and its answer changes nothing
   await done(page)
   await expect(total(page)).toContainText(AFTER, { timeout: 1_000 })
   // Why there is no other one yet, in one line.
-  await expect(notes(page)).toHaveCount(1)
-  await expect(notes(page)).toHaveText('On its way10.00 USDC')
+  await expect(way(page)).toHaveText(WAY)
+  await expect(page.getByTestId('frame-notes')).toHaveCount(0)
   await expect(button(page)).toBeDisabled()
   await tab(page, 'History').click()
   const row = page.locator('.hist-row').first()
@@ -71,9 +73,9 @@ test('a withdrawal is on its way as it is signed, and its answer changes nothing
   // The answer, and then the reading that has it: the line and the row say the same, and until then not that it is done.
   await expect(row).toContainText('Withdrew 10.00 USDC', { timeout: 18_000 })
   await expect(row).not.toContainText('On its way')
-  await expect(notes(page)).toHaveCount(0)
   expect([await page.locator('.hist-row').count(), await row.evaluate((el) => (el as HTMLElement & { same?: true }).same)]).toEqual([rows, true])
   await tab(page, 'Portfolio').click()
+  await expect(way(page)).toHaveText('')
   await expect(button(page)).toBeEnabled()
   await expect(total(page)).toContainText(AFTER)
   await page.waitForTimeout(3_000)
@@ -121,7 +123,7 @@ test('with two Max, both wait, and nothing of the sheet moves when they are back
     await expect(m).toBeDisabled()
     await expect(m).toContainText(MAX_BACK)
   }
-  const tall = () => sheet(page).getByTestId('withdraw-maxes').evaluate((e) => e.getBoundingClientRect().height)
+  const tall = () => sheet(page).getByTestId('withdraw-maxes').evaluate((e) => Math.round(e.getBoundingClientRect().height))
   const at = await tall()
   for (const m of await maxes.all()) await expect(m).toBeEnabled({ timeout: 25_000 })
   await expect(sheet(page)).not.toContainText(MAX_BACK)
@@ -151,16 +153,16 @@ test('another tab keeps it once it was answered, whatever it reads of the histor
   await done(page)
   for (const p of [other, deaf]) {
     await expect(total(p)).toContainText(AFTER)
-    await expect(notes(p)).toHaveText('On its way10.00 USDC')
+    await expect(way(p)).toHaveText(WAY)
   }
   // Answered, and read or not. The one that can read the history does so without being asked.
   await expect(button(page)).toBeEnabled({ timeout: 5_000 })
-  await expect(notes(other)).toHaveCount(0, { timeout: 15_000 })
+  await expect(way(other)).toHaveText('', { timeout: 15_000 })
   await tab(other, 'History').click()
   await expect(other.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC')
   await expect(other.locator('.hist-row').filter({ hasText: '10.00 USDC' })).toHaveCount(1)
   for (const p of [other, deaf]) expect(await totals(p)).toEqual([BEFORE, AFTER])
-  await expect(notes(deaf)).toHaveText('On its way10.00 USDC')
+  await expect(way(deaf)).toHaveText(WAY)
 })
 
 test('with no history read yet, its answer changes nothing either', async ({ page }) => {
@@ -170,7 +172,7 @@ test('with no history read yet, its answer changes nothing either', async ({ pag
   await done(page)
   await expect(button(page)).toBeDisabled()
   await expect(button(page)).toBeEnabled({ timeout: 5_000 })
-  await expect(notes(page)).toHaveText('On its way10.00 USDC')
+  await expect(way(page)).toHaveText(WAY)
   await tab(page, 'History').click()
   await expect(page.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC', { timeout: 25_000 })
   expect(await totals(page)).toEqual([BEFORE, AFTER])
@@ -181,8 +183,8 @@ test('a history that could not be read after the answer is read again until it h
   await expect(total(page)).toContainText(BEFORE)
   await withdraw(page)
   await done(page)
-  await expect(notes(page)).toHaveText('On its way10.00 USDC')
-  await expect(notes(page)).toHaveCount(0, { timeout: 25_000 })
+  await expect(way(page)).toHaveText(WAY)
+  await expect(way(page)).toHaveText('', { timeout: 25_000 })
   await tab(page, 'History').click()
   await expect(page.locator('.hist-row').filter({ hasText: 'Withdrew 10.00 USDC' })).toHaveCount(1)
   expect(await totals(page)).toEqual([BEFORE, AFTER])
@@ -196,7 +198,7 @@ test('the first one fails and the second goes through: the first one says that i
   await withdraw(page)
   await done(page)
   await expect(total(page)).toContainText('1,019.16')
-  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./, { timeout: 25_000 })
+  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal of 10\.00 USDC did not go through\. The money stayed in your account\./, { timeout: 25_000 })
   await expect(notes(page)).toHaveCount(1)
   await expect(total(page)).toContainText(AFTER)
   await tab(page, 'History').click()
@@ -214,9 +216,9 @@ test('the first one fails and this page hears of it after the next one was appro
   await page.clock.fastForward(15_000)
   await withdraw(page)
   await done(page)
-  await expect(notes(page)).toHaveText('On its way20.00 USDC')
+  await expect(way(page)).toHaveText('20.00 USDC on its way.')
   await page.clock.fastForward(50_000)
-  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./)
+  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal of 10\.00 USDC did not go through\. The money stayed in your account\./)
 })
 
 test('a page loaded again and another tab show the same', async ({ page, context }) => {
@@ -236,7 +238,8 @@ test('a page loaded again and another tab show the same', async ({ page, context
     // The tabs took the demo out of the address.
     if (p === page) await page.goto(demo)
     await expect(total(p)).toContainText(AFTER)
-    await expect(notes(p)).toHaveCount(1)
+    // The page that sent it is gone in the second one, and whoever looks after that is the one that asks about it.
+    await expect(way(p)).toHaveText(/^(10\.00 USDC on its way|Mamoru is checking your withdrawal)\.$/)
     await expect(button(p)).toBeDisabled()
     await tab(p, 'History').click()
     await expect(p.locator('.hist-row').first()).toContainText('Withdrawal of 10.00 USDC')
@@ -277,7 +280,7 @@ test('it did not go through, with the sheet closed: one line says where the mone
   await open(page, `${V7}&sent=failed&slowsend=2500`)
   await withdraw(page)
   await done(page)
-  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal did not go through. Your 10.00 USDC are still in your account.')
+  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal of 10.00 USDC did not go through. The money stayed in your account.')
   await expect(notes(page)).toHaveCount(1)
   await expect(total(page)).toContainText(BEFORE)
 })
@@ -288,7 +291,7 @@ test('its answer is lost: the sheet says that it is being checked, and so does i
   await expect(page.getByTestId('checking')).toContainText('Mamoru is checking your withdrawal.')
   await expect(sheet(page)).not.toContainText(/withdrew|on its way/i)
   await page.getByTestId('checking').getByRole('button', { name: 'Close' }).click()
-  await expect(notes(page)).toHaveCount(1)
+  await expect(way(page)).toHaveText('Mamoru is checking your withdrawal.')
   await tab(page, 'History').click()
   const row = page.locator('.hist-row').first()
   await expect(row).toContainText('Checking')
@@ -332,85 +335,266 @@ test('another tab: what the account still asks for once the renewal ended is the
   await expect(other.getByTestId('renew')).toBeVisible({ timeout: 30_000 })
   await other.close()
 })
-test('a renewal that is refused: its band is back, and one line says why', async ({ page }) => {
+test('a renewal that is refused: one notice says so and offers it again, and its band is back once that is closed', async ({ page }) => {
   await renew(page, '&sent=refused')
-  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 6_000 })
-  await expect(page.getByTestId('renew-dialog')).toHaveCount(0)
+  await expect(notes(page)).toContainText('Your renewal was not sent. The approval changed since this renewal was prepared: prepare it again.', { timeout: 6_000 })
   await expect(notes(page)).toHaveCount(1)
-  await expect(notes(page)).toContainText('Your renewal was not sent.')
+  for (const id of ['renew', 'renew-dialog']) await expect(page.getByTestId(id)).toHaveCount(0)
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toHaveCount(0)
+  await expect(page.getByTestId('renew')).toBeVisible()
+})
+test('and it is approved again from there', async ({ page }) => {
+  await renew(page, '&sent=refused')
+  await notes(page).getByRole('button', { name: 'Approve again' }).click({ timeout: 6_000 })
+  await expect(page.getByTestId('renew-dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  // What it was about is said by the band from then on.
+  await expect(notes(page)).toHaveCount(0)
+  await expect(page.getByTestId('renew')).toBeVisible()
 })
 
-/** Once, and in view as it is approved: on a phone the status line is on top, on every tab; on a wide page it is where it always is. */
+/** Once, in view as it is approved, and the same on Portfolio and Positions. */
 async function said(page: Page, text: string) {
   const line = page.getByText(text).locator('visible=true')
   await expect(line).toHaveCount(1, { timeout: 1_000 })
   await expect(line).toBeInViewport({ timeout: 1_000 })
-  const top = page.getByTestId('engine-line-top')
-  if (page.viewportSize()!.width >= 760) return expect(top).toBeHidden()
-  await expect(top).toHaveText(text)
+  await expect(way(page)).toHaveText(text)
   for (const name of ['Positions', 'Portfolio']) {
     await tab(page, name).click()
     await expect(line).toHaveCount(1)
-    await expect(top).toBeInViewport()
+    await expect(way(page)).toHaveText(text)
   }
 }
 
-/**
- * What the line on top does as `act` closes the sheet, with its time in the hand of the test: a busy machine draws few frames, so none is counted.
- * `steps`: how far the buttons of the page are from where they were as it begins, half way and at its end, and `after`, once it is over. `ms`: how
- * long it takes. `sheet`: how long the sheet takes that is leaving in that moment; null where none is.
- */
-async function lineComes(page: Page, act: () => Promise<void>): Promise<{ steps: [number, number, number]; ms: number; sheet: number | null; after: number }> {
-  await page.evaluate(() => {
-    const at = () => new Map([...document.querySelectorAll('main button, main a, nav a')].filter((e) => !e.closest('dialog')).map((e) => [e, e.getBoundingClientRect()] as const).filter(([, r]) => r.width > 0))
-    let first = at()
-    document.addEventListener('click', () => void (first = at()), { capture: true, once: true })
-    const moved = () => Math.max(...[...at()].map(([e, r]) => Math.abs((first.get(e) ?? r).top - r.top)))
-    const took = (a: Animation | undefined) => Number(a?.effect?.getComputedTiming().duration ?? 0)
-    new MutationObserver((_, o) => {
-      const line = document.querySelector('.soft')
-      if (!line) return
-      o.disconnect()
-      const leaves = document.querySelector('dialog[popover]')
-      const a = line.getAnimations()[0]
-      const ms = took(a)
-      a?.pause()
-      const steps = [0, 0.5, 1].map((part) => {
-        if (a) a.currentTime = part * ms
-        return moved()
-      })
-      if (a) a.currentTime = 0
-      a?.play()
-      const sheet = leaves && took(leaves.getAnimations().find((x) => (x as CSSAnimation).animationName === 'sheet-leave'))
-      Object.assign(window, { came: Promise.resolve(a?.finished).then(() => ({ steps, ms, sheet, after: moved() })) })
-    }).observe(document.body, { childList: true, subtree: true })
+/** From now on, how far from its place the title, or any button of the page, has been. */
+const watch = (page: Page) =>
+  page.evaluate(() => {
+    const at = () => new Map([...document.querySelectorAll('h1, main button, main a')].filter((e) => !e.closest('dialog')).map((e) => [e, e.getBoundingClientRect()] as const).filter(([, r]) => r.width > 0))
+    const first = at()
+    const w = window as unknown as { moved: number }
+    w.moved = 0
+    const look = () => {
+      for (const [e, r] of at()) w.moved = Math.max(w.moved, Math.abs(r.top - (first.get(e) ?? r).top))
+      requestAnimationFrame(look)
+    }
+    look()
   })
-  await act()
-  await page.waitForFunction(() => 'came' in window)
-  return page.evaluate(() => (window as unknown as { came: ReturnType<typeof lineComes> }).came)
-}
-test('the line on top comes with the sheet that leaves: no button moves after it', async ({ page }) => {
-  await open(page, `${V7}&slowsend=6000`)
+const moved = (page: Page) => page.evaluate(() => (window as unknown as { moved: number }).moved)
+test('nothing moves when a withdrawal is on its way, nor when it is there', async ({ page }) => {
+  await open(page, `/?strategies=vault&slowsend=3000`)
+  await expect(page.getByTestId('security-note')).toBeVisible()
+  await expect(button(page)).toBeEnabled()
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  await watch(page)
   await withdraw(page)
-  await expect(sheet(page)).toContainText(WAY)
-  const m = await lineComes(page, () => done(page))
-  await expect(notes(page)).toHaveCount(1)
-  const [begins, half, ends] = m.steps
-  expect(ends).toBeGreaterThan(10)
-  expect(begins).toBeLessThan(1)
-  expect([half > 1, half < ends]).toEqual([true, true])
-  // As long as the sheet takes to leave, which is 260 ms on a phone and 160 on a wide page, and nothing moves once it is over.
-  expect([m.ms, m.sheet]).toEqual(page.viewportSize()!.width >= 760 ? [160, 160] : [260, 260])
-  expect(Math.abs(m.after - ends)).toBeLessThan(1)
+  await done(page)
+  await expect(way(page)).toHaveText(WAY)
+  await expect(way(page)).toHaveText('', { timeout: 20_000 })
+  await page.waitForTimeout(1_000)
+  expect(await moved(page)).toBeLessThan(1)
+  await expect(page.getByTestId('security-note')).toBeVisible()
 })
-test('with reduced motion the line is there at once', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await open(page, `${V7}&slowsend=6000`)
+test('with the amounts hidden, the line does not say how much', async ({ page }) => {
+  await open(page, `/?strategies=vault&slowsend=6000`)
   await withdraw(page)
-  await expect(sheet(page)).toContainText(WAY)
-  const m = await lineComes(page, () => done(page))
-  expect(m.after).toBeGreaterThan(10)
-  expect(m.ms).toBeLessThanOrEqual(1)
+  await done(page)
+  await expect(way(page)).toHaveText(WAY)
+  await page.getByTestId('mask-toggle').locator('visible=true').first().click()
+  await expect(way(page)).toHaveText(/^\D+\.\D+ USDC on its way\.$/)
+})
+test('it did not go through: that is the one notice, and the page moves once for it', async ({ page }) => {
+  await open(page, `/?strategies=vault&sent=failed&slowsend=2500`)
+  const backup = page.getByTestId('security-note')
+  await expect(backup).toBeVisible()
+  await withdraw(page)
+  await done(page)
+  await expect(way(page)).toHaveText(WAY)
+  await expect(backup).toBeVisible()
+  await expect(page.getByTestId('frame-notes')).toHaveCount(0)
+  await page.evaluate(() => {
+    const tops = ((window as unknown as { tops: number[] }).tops = [] as number[])
+    const look = () => {
+      const top = document.querySelector<HTMLElement>('.tab-head')!.offsetTop
+      if (tops.at(-1) !== top) tops.push(top)
+      requestAnimationFrame(look)
+    }
+    look()
+  })
+  await expect(notes(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.', { timeout: 15_000 })
+  await expect(backup).toHaveCount(0)
+  await expect(way(page)).toHaveText('')
+  await page.waitForTimeout(1_000)
+  expect(await page.evaluate(() => (window as unknown as { tops: number[] }).tops.length)).toBe(2)
+  // Opened again: it is there, and the one that waits behind it was never shown first.
+  for (const name of ['Positions', 'History', 'Portfolio']) {
+    await tab(page, name).click()
+    await expect(notes(page)).toHaveCount(1)
+    await expect(backup).toHaveCount(0)
+  }
+})
+/** A Stop that was not sent, as the browser kept it: Home offers Stop again. */
+const stopNotSent = (page: Page) =>
+  page.addInitScript(() => {
+    if (sessionStorage.getItem('once')) return
+    sessionStorage.setItem('once', '1')
+    localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'exit', at: Date.now() - 60_000, state: 'never', overAt: Date.now() - 50_000 }))
+  })
+test('two that did not go through: one at a time, first the one that History does not have, and then what waited behind them', async ({ page }) => {
+  await stopNotSent(page)
+  await open(page, `/?strategies=vault&sent=failed`)
+  const backup = page.getByTestId('security-note')
+  const close = () => notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toContainText('Mamoru did not get your approval to stop.')
+  await withdraw(page)
+  await expect(sheet(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.')
+  await page.keyboard.press('Escape')
+  for (const says of ['Mamoru did not get your approval to stop.', 'Your withdrawal of 10.00 USDC did not go through.']) {
+    await expect(notes(page)).toContainText(says)
+    await expect(notes(page)).toHaveCount(1)
+    await expect(backup).toHaveCount(0)
+    await close()
+  }
+  await expect(notes(page)).toHaveCount(0)
+  await expect(backup).toBeVisible()
+})
+test('one that failed under an open dialog, and then waited behind another one, is still said after the next one', async ({ page }) => {
+  await stopNotSent(page)
+  await open(page, `${V7}&sent=fails`)
+  await withdraw(page)
+  await done(page)
+  await notes(page).getByRole('button', { name: 'Approve again' }).click()
+  // It fails with the sheet of Stop over the page.
+  await expect(total(page)).toContainText(BEFORE, { timeout: 15_000 })
+  await expect(notes(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.')
+  await sheet(page).locator('button.cta').click()
+  await sheet(page).getByRole('button', { name: /passkey/i }).click()
+  await expect(sheet(page)).toContainText('Mamoru did not stop.', { timeout: 15_000 })
+  await page.keyboard.press('Escape')
+  await expect(notes(page)).toContainText('Mamoru did not stop.')
+  await withdraw(page, '12')
+  await done(page)
+  for (const says of ['Your withdrawal of 12.00 USDC did not go through.', 'Mamoru did not stop.', 'Your withdrawal of 10.00 USDC did not go through.']) {
+    await expect(notes(page)).toContainText(says, { timeout: 15_000 })
+    await expect(notes(page)).toHaveCount(1)
+    await notes(page).getByRole('button', { name: 'Close' }).click()
+  }
+  await expect(notes(page)).toHaveCount(0)
+})
+/** What ended `over` ms ago without being sent, as another tab writes it down; `seen`: how long ago it was first on the screen. */
+const ended = (page: Page, id: string, kind: 'exit' | 'renew', over: number, seen?: number) =>
+  page.evaluate(
+    ([id, kind, over, seen]) => {
+      const now = Date.now()
+      localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: 'acct_fixture_01', kind, at: now - over - 60_000, state: 'never', overAt: now - over, ...(seen === null ? {} : { seenAt: now - seen }) }))
+      dispatchEvent(new StorageEvent('storage', { key: `mamoru:lost:${id}` }))
+    },
+    [id, kind, over, seen ?? null] as const,
+  )
+const seenAt = (page: Page, id: string) => page.evaluate((id) => (JSON.parse(localStorage.getItem(`mamoru:lost:${id}`) ?? '{}') as { seenAt?: number }).seenAt ?? null, id)
+const STOP = 'Mamoru did not get your approval to stop.'
+const RENEWAL = 'Your renewal was not sent.'
+test('one that waited behind another one for its whole day is said after it, in every tab, and its own day begins then', async ({ page, context }) => {
+  const day = 24 * 60 * 60_000
+  await open(page, V7)
+  await expect(total(page)).toContainText(BEFORE)
+  // Both ended over a day ago, a minute apart. The first one has been on the screen since, and its day is over in some seconds.
+  await ended(page, 'p_5a7e', 'exit', day + 3_600_000, day - 12_000)
+  await ended(page, 'q_5a7e', 'renew', day + 3_540_000)
+  await expect(notes(page)).toContainText(STOP)
+  await expect(notes(page)).toHaveCount(1)
+  await page.reload()
+  await expect(notes(page)).toContainText(STOP)
+  expect(await seenAt(page, 'q_5a7e')).toBeNull()
+  await page.waitForTimeout(12_000)
+  await page.reload()
+  await expect(notes(page)).toContainText(RENEWAL)
+  await expect(notes(page)).toHaveCount(1)
+  const first = await seenAt(page, 'q_5a7e')
+  expect(Date.now() - first!).toBeLessThan(15_000)
+  const other = await context.newPage()
+  await open(other, V7)
+  await expect(notes(other)).toContainText(RENEWAL)
+  await page.reload()
+  await expect(notes(page)).toContainText(RENEWAL)
+  expect([await seenAt(other, 'q_5a7e'), await seenAt(page, 'q_5a7e')]).toEqual([first, first])
+  await other.close()
+})
+test('two that nobody read, in the last of their seven days: the second one is still said after the first', async ({ page }) => {
+  const week = 7 * 24 * 60 * 60_000
+  await open(page, V7)
+  await expect(total(page)).toContainText(BEFORE)
+  await ended(page, 'p_5a7e', 'exit', week - 8_000)
+  await ended(page, 'q_5a7e', 'renew', week - 9_000)
+  await expect(notes(page)).toContainText(STOP)
+  // Their seven days are over by now, and the page that opens then has both.
+  await page.waitForTimeout(10_000)
+  await page.reload()
+  await expect(notes(page)).toContainText(STOP)
+  await expect(notes(page)).toHaveCount(1)
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toContainText(RENEWAL)
+})
+test('one under an open sheet, or that ended while Stats was open, was not on the screen yet', async ({ page }) => {
+  await open(page, V7)
+  await expect(total(page)).toContainText(BEFORE)
+  await button(page).click()
+  await expect(sheet(page)).toBeVisible()
+  await ended(page, 'p_5a7e', 'exit', 60_000)
+  await expect(notes(page)).toContainText(STOP)
+  await page.waitForTimeout(1_000)
+  expect(await seenAt(page, 'p_5a7e')).toBeNull()
+  await page.keyboard.press('Escape')
+  await expect.poll(() => seenAt(page, 'p_5a7e'), { timeout: 2_000 }).not.toBeNull()
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await tab(page, 'Stats').click()
+  await expect(way(page)).toHaveCount(0)
+  await ended(page, 'q_5a7e', 'renew', 60_000)
+  await page.waitForTimeout(1_000)
+  expect(await seenAt(page, 'q_5a7e')).toBeNull()
+  await tab(page, 'Portfolio').click()
+  await expect(notes(page)).toContainText(RENEWAL)
+  await expect.poll(() => seenAt(page, 'q_5a7e'), { timeout: 2_000 }).not.toBeNull()
+})
+test('one that failed while Stats was open, which has no notices, is still said after another one', async ({ page, context }) => {
+  await open(page, `${V7}&sent=fails`)
+  await withdraw(page)
+  await done(page)
+  await tab(page, 'Stats').click()
+  await expect(way(page)).toHaveCount(0)
+  await page.waitForTimeout(5_000)
+  // Two are approved in another tab once this one had failed, so it would be over if it had been said. (The demo of that tab counts from one, as this one did.)
+  const other = await context.newPage()
+  await open(other, V7)
+  for (const usdc of ['12', '13']) {
+    await withdraw(other, usdc)
+    await done(other)
+  }
+  await tab(page, 'Portfolio').click()
+  await expect(way(page)).toHaveText(/USDC on its way\.$/)
+  await expect(notes(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.')
+  await other.close()
+})
+test('a withdrawal is approved again only when the Withdraw button is on', async ({ page }) => {
+  await open(page, `${V7}&sent=failed&lost=unchecked`)
+  await withdraw(page)
+  await expect(sheet(page)).toContainText('did not go through')
+  await page.keyboard.press('Escape')
+  const again = notes(page).getByRole('button', { name: 'Approve again' })
+  await expect(again).toBeEnabled()
+  // Another tab had sent one before it, and nobody has said yet what came of that one.
+  await page.evaluate(() => {
+    const at = Date.now() - 60_000
+    const id = at.toString(16).padStart(12, '0') + '5a7e'.repeat(8)
+    localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '20000000', at, state: 'lost' }))
+    dispatchEvent(new StorageEvent('storage', { key: `mamoru:lost:${id}` }))
+  })
+  await expect(button(page)).toBeDisabled()
+  await expect(again).toBeDisabled()
+  await tab(page, 'History').click()
+  const all = page.getByRole('button', { name: 'Approve again' }).locator('visible=true')
+  await expect(all).toHaveCount(2)
+  for (const one of await all.all()) await expect(one).toBeDisabled()
 })
 // Each is taken, and fails with its sheet open.
 for (const [what, query, doing, failed] of [
@@ -447,21 +631,23 @@ async function start(page: Page, query: string) {
 test('Start: Mamoru is starting from the signature on, until it runs', async ({ page }) => {
   await start(page, 'slowsend=5000')
   await said(page, 'Mamoru is starting.')
-  const title = () => page.locator('h1').first().evaluate((e) => e.getBoundingClientRect().top)
-  const top = await title()
+  await watch(page)
   for (let i = 0; i < 30; i++) {
     await expect(page.getByTestId('start')).toHaveCount(0, { timeout: 1 })
     await page.waitForTimeout(300)
   }
   await expect(page.getByText('Mamoru is starting.')).toHaveCount(0)
-  // A wide page has no line on top, and no place for it either.
-  if (page.viewportSize()!.width >= 760) expect(await title()).toBe(top)
+  expect(await moved(page)).toBeLessThan(1)
 })
-test('Start that is refused: its band is back, and one line says why', async ({ page }) => {
+test('Start that is refused: one notice says why and offers it again, and its band is back once that is closed', async ({ page }) => {
   await start(page, 'slowsend=2000&sent=refused')
-  await expect(page.getByTestId('start')).toBeVisible({ timeout: 6_000 })
-  await expect(notes(page)).toHaveCount(1)
+  await expect(notes(page)).toHaveCount(1, { timeout: 6_000 })
+  await expect(notes(page).getByRole('button')).toHaveText(['Approve again', 'Close'])
+  await expect(page.getByTestId('start')).toHaveCount(0)
   await expect(page.getByText('Mamoru is starting.')).toHaveCount(0)
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toHaveCount(0)
+  await expect(page.getByTestId('start')).toBeVisible()
 })
 
 test('Stop: it is stopping, and never said to have stopped before the account says so', async ({ page }) => {
@@ -476,7 +662,14 @@ test('Stop: it is stopping, and never said to have stopped before the account sa
   await sheet(page).locator('button.cta').click()
   await sheet(page).getByRole('button', { name: /passkey/i }).click()
   await expect(sheet(page).getByRole('status')).toHaveText('Mamoru is stopping.', { timeout: 1_000 })
+  await watch(page)
   await done(page)
+  await expect(way(page)).toHaveText('Mamoru is stopping.')
+  expect(await moved(page)).toBeLessThan(1)
+  // What the page says at its end of a running account is not read meanwhile, and keeps its room.
+  const status = page.getByTestId('engine-line')
+  await expect(status).toHaveCSS('visibility', 'hidden')
+  expect((await status.boundingBox())!.height).toBeGreaterThan(10)
   await said(page, 'Mamoru is stopping.')
   await expect(page.locator('main')).not.toContainText(/Mamoru (has )?stopped|is stopped/i)
   // The money stays in the total meanwhile.

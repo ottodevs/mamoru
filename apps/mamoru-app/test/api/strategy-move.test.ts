@@ -393,13 +393,25 @@ describe('what the operator says decides whether it is a choice', () => {
       expect(rows()).toHaveLength(1)
       expect((await view()).choice).toMatchObject({ strategy: 'vault' })
     })
-    test('for good leaves the strategy there was', async () => {
-      const tx = await asked()
-      w.fail(/INSERT INTO account_strategies/)
-      expect((await send(signed(K1, tx))).status).toBe(200)
-      await Bun.sleep(400)
-      w.fail(null)
-      expect([rows(), (await view()).choice]).toEqual([[], null])
-    })
+    // otto/mamoru#682: the account runs the policy of that transaction by then, so the owner chooses again with an assertion, whichever it is.
+    for (const [before, next] of [[null, { strategy: 'policy', policyId: V9 }], [null, { strategy: 'vault' }], ['vault', { strategy: 'policy', policyId: V9 }]] as const)
+      test(`for good leaves the strategy there was (${before ?? 'none'}), and ${next.strategy === 'vault' ? '`100% vault`' : '`70 / 30`'} is then a choice with no other transaction`, async () => {
+        if (before) expect((await vault()).status).toBe(200)
+        w.pass(1_000)
+        const had = [rows().length, (await view()).choice?.strategy ?? null]
+        const tx = await asked()
+        w.fail(/INSERT INTO account_strategies/)
+        expect((await send(signed(K1, tx))).status).toBe(200)
+        await Bun.sleep(400)
+        w.fail(null)
+        expect([rows().length, (await view()).choice?.strategy ?? null]).toEqual(had)
+        runs = V9
+        const again = await ask()
+        expect([again.status, again.body.code]).toEqual([409, 'STRATEGY_NOT_OFFERED'])
+        const c = (await w.post('/strategy/challenge', next)).body as unknown as { challenge: string; token: string }
+        expect((await w.post('/strategy', { ...next, token: c.token, ...assertion(K1, c.challenge) })).status).toBe(200)
+        expect((await view()).choice).toMatchObject(next)
+        expect([rows().length, rows().at(-1)!.proof_kind, forwarded.length]).toEqual([Number(had[0]) + 1, 'assertion', 1])
+      })
   })
 })

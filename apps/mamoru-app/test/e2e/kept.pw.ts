@@ -315,6 +315,32 @@ test('nor for longer than a few seconds where the history never comes', async ({
   await expect(page.locator('dialog[open]')).toHaveCount(1)
 })
 
+for (const [ops, wait] of [['3500', 'the history is in'], ['600000', 'some seconds, where it never comes']] as const)
+  test(`what did not go through in the last visit comes before a signature, so that one waits until ${wait}`, async ({ page }) => {
+    await visit(page, '/?renewdue&kept')
+    await failedYesterday(page)
+    await page.evaluate(() => sessionStorage.clear())
+    await page.goto(`/?renewdue&kept&late=funding:800,ops:${ops}`)
+    await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+    await page.waitForTimeout(1_000)
+    await expect(page.getByTestId('renew')).toHaveCount(0)
+    await expect(page.getByTestId('renew')).toBeVisible({ timeout: 7_000 })
+  })
+
+test('and one that was approved again in that visit holds nothing back', async ({ page }) => {
+  await visit(page, '/?renewdue&kept')
+  await failedYesterday(page)
+  await page.evaluate((k) => {
+    const v = JSON.parse(localStorage.getItem(k)!)
+    v.ops.data.ops.push({ opId: 'own-91-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '12000000', to: '0x5a7e…5a7e', updatedAt: new Date(Date.now() - 19 * 3_600_000).toISOString() })
+    localStorage.setItem(k, JSON.stringify(v))
+    sessionStorage.clear()
+  }, KEPT)
+  await page.goto('/?renewdue&kept&late=funding:800,ops:600000')
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 1_500 })
+})
+
 test('and one of long before holds nothing back', async ({ page }) => {
   await visit(page, '/?renewdue&kept')
   await renewalOnItsWay(page, 20 * 60)
@@ -385,9 +411,19 @@ test('an approval that is still looked for holds Withdraw from the first paint',
   const sent = { id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '10000000', at, state: 'lost' }
   await page.evaluate((l) => localStorage.setItem(`mamoru:lost:${l.id}`, JSON.stringify(l)), sent)
   await page.goto(`/?dashboard=v7&kept${SLOW}`)
-  await expect(page.getByTestId('lost-note')).toContainText('Mamoru is checking your withdrawal.', { timeout: 5_000 })
+  await expect(page.getByTestId('tab-doing')).toHaveText('Mamoru is checking your withdrawal.', { timeout: 5_000 })
   await expect(page.getByTestId('withdraw-button').locator('visible=true').first()).toBeDisabled()
   await expect(total(page)).toContainText('1,039.16')
+})
+
+test('how old the figures are comes before what is being checked, as nothing else says it', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept', AGO)
+  await page.evaluate(() => localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '10000000', at: Date.now() - 30_000, state: 'lost' })))
+  await page.goto(`/?dashboard=v7&kept&lost=unchecked${SLOW}`)
+  await expect(head(page)).toContainText(OLD, { timeout: 5_000 })
+  await expect(page.getByTestId('tab-doing')).toHaveText('')
+  await expect(page.getByTestId('tab-doing')).toHaveText(/^(Mamoru is checking|Checking) your withdrawal\./, { timeout: 12_000 })
+  await expect(head(page)).not.toContainText(OLD)
 })
 
 test('a session that ended takes it away', async ({ page }) => {

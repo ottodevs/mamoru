@@ -29,24 +29,24 @@ export const needsMove = (s: StrategyId, f: FundingView): boolean => s === 'mix'
 /**
  * What the account does for its newest choice (ST-02, ST-14). `strategy` null: none is in force. A stopped account has none
  * until it runs again, and `70 / 30` is in force only while the account runs its policy: until then it is `next` while its
- * transaction is on its way (`signing`), and `lapsed` when there is none. `moving`: the engine is on its way there.
+ * transaction is on its way, and `lapsed` when there is none. `moving`: that transaction, or the engine, is on its way there.
  * `sent`: the one whose approval is being sent, which is `next` from its signature (ST-03) with what is said of it once it is taken.
  */
-export type StrategyNow = { strategy: StrategyId | null; state: 'moving' | 'signing' | 'set'; next?: StrategyId; lapsed?: true }
+export type StrategyNow = { strategy: StrategyId | null; state: 'moving' | 'set'; next?: StrategyId; lapsed?: true }
 export function strategyNow(view: StrategyView | undefined, f: FundingView, ops: readonly OpView[], now: number = Date.now(), sent: Pick<Sent, 'strategy'> | null = null): StrategyNow {
   const choice = view?.choice
   if (!canChoose(f)) return { strategy: null, state: 'set' }
   /** Whether the engine has anything to do for it. */
   const moves = (s: StrategyId): boolean => f.positions.some((p) => leaves(p, feeOf(ops).floor)) || (s === 'vault' ? mixNow(f).bitcoin > 0 : mixNow(f).bitcoin === 0)
-  if (sent) return { strategy: null, next: sent.strategy, state: needsMove(sent.strategy, f) ? 'signing' : moves(sent.strategy) ? 'moving' : 'set' }
+  if (sent) return { strategy: null, next: sent.strategy, state: needsMove(sent.strategy, f) || moves(sent.strategy) ? 'moving' : 'set' }
   if (!choice) return { strategy: null, state: 'set' }
   const strategy = idOf(choice)
   if (needsMove(strategy, f)) {
     // The operator names the choice of its transaction once it has pulled it; until then it is the one sent after the choice.
     const its = (o: OpView) => (o.choice ? o.choice.id === choice.id : Date.parse(o.updatedAt) > Date.parse(choice.approvedAt) - CLOCKS_MS)
     // Confirmed a moment ago counts too: the account's own read can be a poll behind it.
-    const signing = ops.some((o) => o.strategyMove && its(o) && (!TERMINAL.has(o.state) || (o.state === 'confirmed' && now - Date.parse(o.updatedAt) < JUST_MS)))
-    return signing ? { strategy: null, next: strategy, state: 'signing' } : { strategy: null, state: 'set', lapsed: true }
+    const sending = ops.some((o) => o.strategyMove && its(o) && (!TERMINAL.has(o.state) || (o.state === 'confirmed' && now - Date.parse(o.updatedAt) < JUST_MS)))
+    return sending ? { strategy: null, next: strategy, state: 'moving' } : { strategy: null, state: 'set', lapsed: true }
   }
   const steps = ops.filter((o) => o.choice?.id === choice.id)
   // The engine starts on its next review: until its first step, a new choice with something to move is on its way too.

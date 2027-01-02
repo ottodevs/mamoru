@@ -4,7 +4,7 @@ import { strategyFunding } from '../../src/web/fixtures/strategies.ts'
 import type { LostSend } from '../../src/web/lib/lost-answer.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
-import { chosenSince, closedMove, notThrough, pendingApproval, sentNow, settle, stoppedFirst, type Pending, type Sent } from '../../src/web/lib/strategy-sent.ts'
+import { chosenSince, notThrough, pendingApproval, sentNow, settle, stoppedFirst, type Pending, type Sent } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#682, spec 019 ST-03: which strategy is being sent, for this page and for another tab.
 const record = (state: LostSend['state'], at = 1_000): LostSend => ({ id: '5a7e', accountKey: 'k', kind: 'strategy', at, state })
@@ -107,11 +107,49 @@ describe('how an approval ended, by what was read after it', () => {
     expect(ended(p, {})).toEqual({ state: 'refused', ...its, message: 'because' })
     expect(ended(p, { view: chose(4, 'vault') })).toEqual({ state: 'done', ...its })
   })
-  test('a transaction that was taken is not called off, however long the strategy takes to have it, nor while the history does not have it', () => {
+  test('a transaction that was taken is not called off before the history says that it ran, however long the strategy takes to have it', () => {
     const p = move
-    for (const asked of [T + 90_000, T + 3_600_000]) for (const ops of [[op('confirmed')], [op('submitted')], []]) expect(ended(p, { asked, ops })).toBe(p)
+    for (const asked of [T + 90_000, T + 3_600_000]) for (const ops of [[op('submitted')], []]) expect(ended(p, { asked, ops })).toBe(p)
     expect(ended({ ...p, why: 'because' }, { asked: T + 90_000, ops: [op('submitted')] })).toMatchObject({ state: 'unsure' })
     expect(ended(p, { ops: [op('failed')] })).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.review.failed, line: 'own-7-renew' })
+  })
+  test('one that ran and whose choice does not come is over a minute after the page knew that it ran, by a strategy that was asked for after that', () => {
+    const f = strategyFunding('mix')
+    const ops = [op('confirmed')]
+    // However old the last reading is: the minute begins when the history says it.
+    const ran = ended(move, { asked: T + 3_600_000, ops, f })!
+    expect(ran).toEqual({ ...move, ran: T + 3_600_000 })
+    expect([T + 3_600_000, T + 3_659_999].map((asked) => ended(ran, { asked, ops, f }))).toEqual([ran, ran])
+    // Nor one that was read before, however late it is by now.
+    expect(settle(ran, { view: { ...NONE, askedAt: T + 3_659_999 }, f, ops }, T + 9_000_000)).toBe(ran)
+    // The account is not read on its policy yet: 70 / 30 would be another transaction.
+    expect(ended(ran, { asked: T + 3_660_000, ops })).toBe(ran)
+    const over = ended(ran, { asked: T + 3_660_000, ops, f })!
+    expect(over).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.unchanged })
+    // A pause, or an approval that ended, leaves it on its policy, so there 70 / 30 is an assertion too.
+    for (const off of [{ paused: true }, { expired: true }]) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...f, approval: { ...f.approval!, ...off } } })).toEqual(over)
+    // One that does not run has nothing to approve: it is over all the same.
+    for (const off of [{ active: false }, { active: false, approval: null }] as const) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...strategyFunding('pools'), ...off } })).toEqual(over)
+    // Its own choice, stored after all, and another one that was made meanwhile.
+    expect([ended(over, { view: chose(4, 'policy'), ops, f }), ended(over, { view: chose(4, 'vault'), ops, f })]).toEqual([done, null])
+  })
+  test('one that ran, with the account read without its operator when its minute ends: it is still checked, and the next reading of the operator says it', () => {
+    const ran: Pending = { ...move, ran: T + 10_000 }
+    const ops = [op('confirmed')]
+    const older = { id: 2, strategy: 'policy' as const, policyId: MIX_POLICY, approvedAt: new Date(T - 3_600_000).toISOString() }
+    const over = { state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.unchanged }
+    // As the Worker answers then: it runs, or not, is not known.
+    const chain = { ...strategyFunding('mix'), active: false, approval: undefined, source: 'chain' } as FundingView
+    for (const [view, then] of [
+      // An older 70 / 30 is stored, and by then it is what the account does; or it is stopped.
+      [{ choice: older, keptPools: false, choices: [older] }, [[strategyFunding('mix'), { ...done }], [{ ...strategyFunding('mix'), active: false }, over]]],
+      // None is stored. On its old policy 70 / 30 would be a second transaction, so nothing is offered; on its own it is a choice alone.
+      [NONE, [[strategyFunding('pools'), ran], [strategyFunding('mix'), over]]],
+    ] as [StrategyView, [FundingView, Pending][]][]) {
+      // At the minute, and however long its operator does not answer.
+      for (const asked of [T + 70_000, T + 900_000, T + 9_000_000]) expect(ended(ran, { asked, view, ops, f: chain })).toBe(ran)
+      for (const [f, says] of then) expect(ended(ended(ran, { asked: T + 70_000, view, ops, f: chain })!, { asked: T + 900_000, view, ops, f })).toEqual(says)
+    }
   })
   test('another strategy that was chosen after it leaves nothing to say of it: of one that may still arrive, only after its minute', () => {
     const mix = chose(4, 'policy')
@@ -172,27 +210,6 @@ test('an approval on its way is there for whoever opens the stage again', () => 
   pendingApproval.set('k', null)
   expect([pendingApproval.get('k'), told]).toEqual([null, 2])
 })
-
-test('the one that was closed is known at the next visit, by account; a browser that keeps nothing asks again', () => {
-  const was = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-  const store = new Map<string, string>()
-  const give = (value: unknown) => Object.defineProperty(globalThis, 'localStorage', { configurable: true, value })
-  try {
-    give({ getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) })
-    closedMove.set('k', 'own-7-renew')
-    expect([closedMove.get('k'), closedMove.get('other')]).toEqual(['own-7-renew', null])
-    const no = () => {
-      throw new Error('blocked')
-    }
-    give({ getItem: no, setItem: no })
-    closedMove.set('k', 'own-8-renew')
-    expect(closedMove.get('k')).toBeNull()
-  } finally {
-    if (was) Object.defineProperty(globalThis, 'localStorage', was)
-    else delete (globalThis as { localStorage?: unknown }).localStorage
-  }
-})
-
 test('signed out or locked: nothing is said of it to who signs in next', () => {
   pendingApproval.set('k', { state: 'refused', ...its, message: 'why' })
   pendingApproval.forget()

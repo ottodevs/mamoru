@@ -111,6 +111,16 @@ test('the choice of a strategy that nobody answers is cut after three minutes, a
   expect(limits).toEqual([180_000, 20_000])
 })
 
+test('refused because an earlier approval has not ended: it says so in the words of the app, whatever the operator wrote', async () => {
+  const no = (code: string) => answer(() => Response.json({ error: 'still being settled from the chain', code }, { status: 409 }))
+  no('OWNER_OP_SETTLING')
+  const e = await errorOf(httpClient.stop(K, SIG))
+  expect([errorText(e), e.code, e.status]).toEqual(['An earlier approval is still going through. Try again in a minute.', 'OWNER_OP_SETTLING', 409])
+  // Any other refusal keeps its own words.
+  no('OTHER')
+  expect(errorText(await errorOf(httpClient.stop(K, SIG)))).toBe('still being settled from the chain')
+})
+
 test('a prepare or a read that fails is not a lost send', async () => {
   answer(() => Promise.reject(new TypeError('Failed to fetch')))
   for (const p of [() => httpClient.stopPrepare(K), () => httpClient.ops(K)]) expect((await errorOf(p())).code).not.toBe('SEND_UNKNOWN')

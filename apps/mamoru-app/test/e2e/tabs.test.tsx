@@ -12,6 +12,7 @@ import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/emp
 import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
+import { setAmountsHidden } from '../../src/web/lib/mask.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { guardianStatus } from './guardian-status.ts'
 import { render } from './render.ts'
@@ -309,6 +310,16 @@ describe('notices about funds, a signature or a pending action are in the frame,
     // A running account: no band for it, flag or not.
     expect((await page('/', { ...saved, stoppedInBand: true }, still())).html).not.toContain('data-testid="stopped"')
   })
+  test('whoever only looks at the account reads what did not go through, and is offered nothing to approve again, in the notice or in History', async () => {
+    const at = new Date(Date.now() - 3_600_000).toISOString()
+    for (const kind of ['transfer', 'exit', 'activate', 'renew'] as const) {
+      const failed = { opId: `own-20-${kind}`, kind, state: 'failed', ...(kind === 'transfer' ? { amountUsdc: '5000000' } : {}), updatedAt: at } as OpView
+      for (const path of TABS) {
+        const { html, text } = await page(path, { ...saved, readOnly: true }, still(), [failed, ...v23Ops()])
+        expect([kind, path, inFrame(html, 'retry-note'), text.includes('Approve again')]).toEqual([kind, path, true, false])
+      }
+    }
+  })
   test('an operation to approve again: on every tab while it is the last of its kind the owner sent, for a week', async () => {
     const failed = { opId: 'own-20-transfer', kind: 'transfer', state: 'failed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 3_600_000).toISOString() } as OpView
     for (const path of TABS) expect(inFrame((await page(path, saved, still(), [failed, ...v23Ops()])).html, 'retry-note')).toBe(true)
@@ -323,11 +334,65 @@ describe('notices about funds, a signature or a pending action are in the frame,
     const both = [{ ...later, prepareId: id(130_000) }, { ...failed, prepareId: id(200_000), updatedAt: new Date(Date.now() - 100_000).toISOString() }]
     const said = await page('/', saved, still(), both)
     expect(inFrame(said.html, 'retry-note')).toBe(true)
-    expect(said.text).toContain('Your withdrawal did not go through. Your 5.00 USDC are still in your account.')
+    expect(said.text).toContain('Your withdrawal of 5.00 USDC did not go through. The money stayed in your account.')
     expect((await page('/', saved, still(), [{ ...both[0]!, prepareId: id(90_000) }, both[1]!])).html).not.toContain('data-testid="retry-note"')
     // Older than a week: a row of History only.
     const old = { ...failed, updatedAt: new Date(Date.now() - 8 * 86_400_000).toISOString() }
     expect((await page('/', saved, still(), [old])).html).not.toContain('data-testid="retry-note"')
+  })
+})
+
+describe('what is on its way is no notice, and what did not go through is the one (otto/mamoru#682)', () => {
+  const own = (n: number, kind: OpView['kind'], p: Partial<OpView> = {}) => ({ opId: `own-${n}-${kind}`, kind, state: 'submitted', updatedAt: new Date().toISOString(), ...p }) as OpView
+  const money = (n: number, p: Partial<OpView> = {}) => own(n, 'transfer', { amountUsdc: '50000000', ...p })
+  /** The line under the title, and how many boxes are over the page. */
+  const look = async (path: string, ops: OpView[], funding = still()) => {
+    const { html } = await page(path, unsaved, funding, [...ops, ...v23Ops()])
+    const over = html.slice(0, html.indexOf('data-testid="tab-head"'))
+    return { line: between(html, '<h1>', '</div>').replace(/^.*<\/h1>/, '').replace(/<[^>]+>/g, ''), bands: over.match(/class="sign-band"/g)?.length ?? 0, notes: over.match(/class="wc-note"/g)?.length ?? 0, hushed: /class="[^"]* hush"/.test(html) }
+  }
+  test('a withdrawal, a Stop, a Start: in the place of the line under the title, and the notice that was there stays', async () => {
+    const stopped = { ...still(), active: false }
+    for (const [ops, line, funding] of [
+      [[money(20)], '50.00 USDC on its way.'],
+      [[money(21), money(20)], '100.00 USDC on its way.'],
+      [[own(20, 'exit')], 'Mamoru is stopping.'],
+      [[own(20, 'activate')], 'Mamoru is starting.', stopped],
+      // The money first.
+      [[own(21, 'exit'), money(20)], '50.00 USDC on its way.'],
+    ] as const)
+      for (const path of ['/', '/positions']) expect(await look(path, [...ops], funding)).toMatchObject({ line, bands: 1, notes: 0 })
+  })
+  test('History has it in a row of its own, and Stats is the same page for everyone: their line is the one of always', async () => {
+    for (const tab of ['history', 'stats'] as const) expect((await look(`/${tab}`, [money(20)])).line).toBe(tabCopy[tab].sub)
+  })
+  test('the status line says nothing while the same is said under the title, and keeps its room; of anything else it goes on', async () => {
+    for (const path of ['/', '/positions']) {
+      expect((await look(path, [own(20, 'exit')])).hushed).toBe(true)
+      expect((await look(path, [money(20)])).hushed).toBe(false)
+      expect((await page(path, unsaved, still(), [own(21, 'exit'), money(20), ...v23Ops()])).text).toContain('Mamoru is stopping.')
+    }
+  })
+  test('it did not go through: that is the notice, with the security behind it', async () => {
+    const failed = { state: 'failed' } as const
+    for (const ops of [[money(20, failed)], [own(20, 'exit', failed)]]) for (const path of ['/', '/positions', '/history']) expect(await look(path, ops)).toMatchObject({ bands: 0, notes: 1 })
+    // Approved again: on its way, and the notice that waited is back.
+    expect(await look('/', [own(21, 'exit'), own(20, 'exit', failed)])).toMatchObject({ line: 'Mamoru is stopping.', bands: 1, notes: 0 })
+  })
+  test('with the figures hidden, how much is on its way is hidden too', async () => {
+    setAmountsHidden(true)
+    try {
+      expect((await look('/', [money(20)])).line).toMatch(/^[^\d]+ USDC on its way\.$/)
+    } finally {
+      setAmountsHidden(false)
+    }
+  })
+  test('until the history is read nobody knows whether one did: the notice that would wait for it waits', async () => {
+    const qc = client(unsaved)
+    qc.removeQueries({ queryKey: queryKeys.ops(FIXTURE_ACCOUNT_KEY) })
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+    await router.load()
+    expect(paint(qc, router).html).not.toContain('class="sign-band"')
   })
 })
 

@@ -28,7 +28,7 @@ export const topRowCopy = {
   since: 'since',
   apr30: '30-day avg',
   apr24: 'last 24h',
-  aprTip: 'Your own figures, read from the blockchain: fees collected, vault growth, deposits and withdrawals. First 30 days: Mamoru average.',
+  aprTip: 'Your own figures: fees collected, vault growth, deposits and withdrawals. First 30 days: Mamoru average.',
   breakdown: 'Breakdown',
   yield: 'Yield',
   price: 'Price movement',

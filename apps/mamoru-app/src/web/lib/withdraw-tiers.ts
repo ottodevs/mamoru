@@ -20,7 +20,6 @@ export const tierCopy = {
   savingsShort: (amount: string) => `Savings can pay $${amount} right now. Take this amount from everything (Mamoru unwinds part of your positions), or enter a smaller amount.`,
   takeFromEverything: 'Take it from everything',
   unexpectedUnwind: 'This withdrawal would unwind positions, so it is not the savings path. Nothing was signed. Close and try again.',
-  noteKicker: (done: boolean) => (done ? 'Done' : 'On its way'),
   together: 'All of it happens together, or nothing moves.',
 }
 
@@ -118,27 +117,4 @@ export function withdrawSteps(op: OpView): WithdrawStep[] {
   else texts.push(`${done ? 'Sent' : 'Send'} ${amount} to ${to}`)
   if (op.feeUsdc && BigInt(op.feeUsdc) > 0n) texts.push(`${done ? 'Paid' : 'Pay'} Mamoru's fee, ${usd(op.feeUsdc)} USDC`)
   return texts.map((text) => ({ text, state }))
-}
-
-/** How long a settled withdrawal stays in the notice area before it lives only in History. */
-export const WITHDRAW_NOTE_MS = 2 * 60_000
-
-/**
- * The withdrawal the notice area shows: the newest owner withdrawal that named a tier, while it is in flight or for
- * WITHDRAW_NOTE_MS after it confirmed. A failed one is the retry note's (today's), not this one's.
- */
-export function withdrawInFlight(ops: readonly OpView[], now: number = Date.now()): OpView | null {
-  const mine = ops.filter((o) => o.kind === 'transfer' && o.opId.startsWith('own-') && o.tier !== undefined)
-  const seq = (o: OpView) => Number(/^own-(\d+)-/.exec(o.opId)?.[1] ?? -1)
-  const last = mine.reduce<OpView | null>((a, o) => (!a || seq(o) > seq(a) ? o : a), null)
-  if (!last || last.state === 'failed') return null
-  if (last.state === 'confirmed') return now - Date.parse(last.updatedAt) < WITHDRAW_NOTE_MS ? last : null
-  return last
-}
-
-/** The note's closed line, after the word that says whether it is on its way: "120.00 USDC to 0x12…ab · 4 steps". */
-export function withdrawNoteLine(op: OpView): string {
-  const n = withdrawSteps(op).length
-  const amount = op.amountUsdc ? `${usd(op.amountUsdc)} USDC` : 'USDC'
-  return `${op.state === 'confirmed' ? 'Withdrew ' : ''}${amount} to ${op.to ? shortHex(op.to) : 'your address'} · ${n} step${n === 1 ? '' : 's'}`
 }

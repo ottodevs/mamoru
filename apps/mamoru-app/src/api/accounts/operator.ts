@@ -371,7 +371,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const read = chain ? await readReturnHomeChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address) : null
     if (!read) {
       console.error(`return-home prepare for ${row.account_key} not checked: no chain read`)
-      return apiError(c, 503, 'Mamoru could not check this transfer against the chain just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
+      return apiError(c, 503, 'Mamoru could not check this transfer just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
     }
     // Equality at the block read: a balance that moved since the prepare is a stale prepare, built again on the next try.
     if (!/^[0-9]+$/.test(input.amountUsdc) || BigInt(input.amountUsdc) !== read.usdc) return refusedBuild(c, row, 'amount is not the Safe\'s USDC balance')
@@ -421,7 +421,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const read = chain ? await readMonadSellChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, amountIn) : null
     if (!read) {
       console.error(`monad-sell prepare for ${row.account_key} not checked: no chain read`)
-      return apiError(c, 503, 'Mamoru could not check this sale against the chain just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
+      return apiError(c, 503, 'Mamoru could not check this sale just now. Nothing was signed. Try again in a minute.', 'RETURN_HOME_CHECK_UNAVAILABLE')
     }
     if (read.wmon !== amountIn) return refusedBuild(c, row, 'amount is not the Safe\'s WMON balance')
     const price = monadSellPrice({ amountIn, amountOutMinimum: BigInt(input.amountOutMinimum), quote: read.quote, twapTick: read.twapTick }, registryOf(row.chain_id))
@@ -470,7 +470,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const read = chain ? await readStopChain(chain.fetch, fundingRpcUrls(c.env, row.chain_id), registryOf(row.chain_id), row.address as Address, swaps) : null
     if (!read) {
       console.error(`stop prepare for ${row.account_key} not checked: no chain read`)
-      return apiError(c, 503, 'Mamoru could not check this Stop against the chain just now. Nothing was signed. Try again in a minute.', 'STOP_CHECK_UNAVAILABLE')
+      return apiError(c, 503, 'Mamoru could not check this Stop just now. Nothing was signed. Try again in a minute.', 'STOP_CHECK_UNAVAILABLE')
     }
     const why = uncoveredSessions(input, read.enabled) ?? quoteFloorMismatch(swaps, read.quotes)
     return why ? refusedBuild(c, row, why) : null
