@@ -116,7 +116,7 @@ export function settle(p: Pending, { view, f, ops }: Read, now: number = Date.no
   if (taken(view, p.strategy, before)) {
     // The Worker keeps the choice of a transaction also when that one did not go through, or nobody could say whether it left: the account says it too.
     const at = strategyNow(view, f, ops, now)
-    if (!p.op || (p.state === 'unsure' && (at.strategy ?? at.next) === p.strategy)) return { state: 'done', ...its }
+    if (!p.op || (at.strategy ?? at.next) === p.strategy) return { state: 'done', ...its }
   } else if (view.choice && view.choice.id > before && (p.op || late || view.choices.some((c) => c.id > before && idOf(c) === p.strategy))) return null
   if (p.state === 'refused') return p
   if (p.why !== undefined && !op && view.askedAt > p.since) return { state: 'refused', ...its, message: p.why, before }

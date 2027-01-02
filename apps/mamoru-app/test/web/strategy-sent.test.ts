@@ -125,7 +125,9 @@ describe('how an approval ended, by what was read after it', () => {
     const no: Pending = { state: 'refused', ...its, message: '', before: 3 }
     expect([ended(no, { view: mix }), ended(no, { view: chose(3, 'policy') })]).toEqual([null, no])
     const failed: Pending = { ...no, strategy: 'mix', op: id(T) }
-    expect([ended(failed, { view: mix }), ended(failed, { view: chose(4, 'vault') })]).toEqual([failed, null])
+    expect([ended(failed, { view: mix, ops: [op('failed')] }), ended(failed, { view: chose(4, 'vault') })]).toEqual([failed, null])
+    // Another one, of another device, that is on its way.
+    expect(ended(failed, { view: mix, ops: [op('failed'), op('submitted', { prepareId: id(T + 9_000), choice: { id: 4, strategy: 'policy' } })] })).toMatchObject({ state: 'done' })
   })
   test('what is known of one is not written over another one, nor after a sign-out', () => {
     pendingApproval.set('k', sending)
