@@ -483,6 +483,10 @@ export function elsewhereNow(
   return { there, asks, going, checking: checked !== null }
 }
 
+/** Where there is nothing to ask about any more, as it was seen there or it is on its way. What could not be read says nothing of it. */
+export const goneFrom = (view: OtherChainsView | undefined, away: Pick<Elsewhere, 'there' | 'going'>): number[] =>
+  (view?.chains ?? []).filter((c) => (c.status === 'observed' && !away.there.some((x) => x.chainId === c.chainId)) || (c.chainId === BRIDGE_CHAIN_ID && away.going !== null)).map((c) => c.chainId)
+
 /** Opens what there is to know of it, and to do. */
 export function ElsewhereRow({ name, text, onOpen }: { name: string; text: string; onOpen: () => void }) {
   return (
@@ -515,7 +519,7 @@ export function ElsewhereSheet({ accountKey, chainId, startPending, act, begin }
         <Place
           c={c}
           plain
-          canMove={!status.isError && status.data?.enabled === true}
+          canMove={status.data?.enabled === true}
           ethereum={ethereum && !act && !ethereum.underway ? { ...ethereum, action: null } : ethereum}
           action={act ? (c) => (movable(c) ? <BridgeOutAction accountKey={accountKey} begin={begin} /> : <EthConvertAction accountKey={accountKey} begin={begin} />) : undefined}
         />

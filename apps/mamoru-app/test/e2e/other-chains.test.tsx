@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { BridgeStatus, elsewhereCopy, elsewhereNow, exact, fundsElsewhere, movable, convertible, OtherChainNotice, otherChainCopy, startsFromEthereum, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
+import { BridgeStatus, elsewhereCopy, elsewhereNow, ElsewhereSheet, exact, fundsElsewhere, goneFrom, movable, convertible, OtherChainNotice, otherChainCopy, startsFromEthereum, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
 import { ethereumCopy } from '../../src/web/components/one-approval.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
@@ -173,6 +173,8 @@ describe('what is said of the money on another network (otto/mamoru#692)', () =>
     expect(say({ view: one, move: converted('sending') })).toMatchObject({ asks: [], going: 'Converting your ETH to USDC.' })
     expect(say({ view: one, move: converted('unconfirmed') }).going).toBe('Checking your ETH conversion.')
     expect(say({ view: one, move: converted('done') })).toMatchObject({ there: [], asks: [], going: null })
+    // Seen there after that one was done: it is another.
+    expect(text(say({ view: one, move: converted('done', 6 * MIN) })).asks).toEqual([['0.055378 ETH at your address on Ethereum, not on Base.', 'convert']])
   })
   test('once Mamoru is set up there, what it brings is on its way; less than it brings is said as it is', () => {
     for (const state of ['sending', 'done'] as const) {
@@ -184,12 +186,40 @@ describe('what is said of the money on another network (otto/mamoru#692)', () =>
   })
   test('while Start is to be approved, and covers it, nothing is asked by itself; what it does not cover is', () => {
     expect(text(say({ startPending: true, sibling: { state: 'none', offered: true } }))).toEqual({ asks: [], going: null, total: TOTAL })
-    expect(text(say({ startPending: true, sibling: { state: 'none', offered: true }, view: view([...onEthereum.chains, arbitrum]) })).asks).toHaveLength(1)
+    expect(text(say({ startPending: true, sibling: { state: 'none', offered: true }, view: view([...onEthereum.chains, arbitrum]) })).asks).toEqual([['4.00 USDC at your address on Arbitrum, not on Base. Do not send more there.', null]])
     expect(text(say({ startPending: true })).asks).toEqual([[AT, 'bridge']])
   })
   test('a move that arrived after the money was seen there took it: it is not said to be there, and what came later is', () => {
     expect(say({ move: route('filled', 4 * MIN) })).toMatchObject({ there: [], asks: [], going: null })
     expect(text(say({ move: route('filled', 6 * MIN) })).asks).toEqual([[AT, 'bridge']])
+  })
+  test('one that was closed is asked again once it left: seen there no more, or on its way; what could not be read says nothing', () => {
+    const gone = (o: Partial<Input>) => goneFrom(o.view ?? onEthereum, say(o))
+    expect([gone({}), gone({ view: eth('0') }), gone({ move: route('deposited') })]).toEqual([[], [1], [1]])
+    // Mamoru brings it by itself: it is still there, and on its way.
+    expect(gone({ sibling: { state: 'done', offered: false } })).toEqual([1])
+    expect(gone({ view: view([{ chainId: 1, name: 'Ethereum', status: 'not_observed', observedAt: at }, arbitrum]) })).toEqual([])
+  })
+  test('in its sheet nothing is taken away by a reading that fails while it is open, as an approval may be under way', () => {
+    const qc = client(fixtureFunding, onEthereum)
+    qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+    const sheet = (act = true) =>
+      render(
+        <ApiContext.Provider value={fixtureClient}>
+          <QueryClientProvider client={qc}>
+            <ElsewhereSheet accountKey={FIXTURE_ACCOUNT_KEY} chainId={1} startPending={false} act={act} begin={{ current: null }} />
+          </QueryClientProvider>
+        </ApiContext.Provider>,
+      ).text
+    expect(sheet()).toContain('Move to Base')
+    for (const key of [queryKeys.bridgeOut, queryKeys.otherChains]) {
+      qc.setQueryDefaults(key(FIXTURE_ACCOUNT_KEY), { retryOnMount: false })
+      qc.getQueryCache().find({ queryKey: key(FIXTURE_ACCOUNT_KEY) })!.setState({ status: 'error', error: new Error('x') })
+    }
+    expect(sheet()).toContain('Move to Base')
+    // Who only looks is told where it is.
+    expect(sheet(false)).toContain('150.00 USDC at your address on Ethereum')
+    expect(sheet(false)).not.toContain('Move to Base')
   })
   test('one that came to nothing says so in its place, for a week', () => {
     const day = 24 * 60 * MIN

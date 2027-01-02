@@ -3,7 +3,7 @@ import type { FundingView, OpView } from '@mamoru/domain'
 import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient, type VsIdleView } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { arrivedAfter, askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, leftAfter, lessIdle, outs, owedTo, rowKey, sentId, signedNow, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../../src/web/lib/at-once.ts'
+import { arrivedAfter, askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, leftAfter, lessIdle, outs, owedTo, rowKey, sentId, signedNow, stillComing, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../../src/web/lib/at-once.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
 import { approveOnce, lostLine, lostSends, type LostSend } from '../../src/web/lib/lost-answer.ts'
@@ -282,6 +282,9 @@ describe('what the owner asked for', () => {
     expect([came({ state: 'submitted', block: 101 }), came({ block: 101 }), came({ block: 100 }), came({ block: undefined }), came({ kind: 'transfer', block: 101 })]).toEqual([true, true, false, false, false])
     // A reading that does not say at which block it was made has all that ended.
     expect([left({ block: 101 }, 0), left({ state: 'submitted' }, 0), came({ block: 101 }, 0)]).toEqual([false, true, false])
+  })
+  test('sent from a wallet on this page: until the account is read with it, and no longer', () => {
+    expect([stillComing(null, { block: 100 }), stillComing({}, { block: 100 }), stillComing({ block: 101 }, { block: 100 }), stillComing({ block: 101 }, { block: 101 }), stillComing({ block: 101 }, undefined)]).toEqual([false, true, true, false, true])
   })
   test('not one that failed, that nobody signed or that is being checked', () => {
     expect([at({ state: 'failed' }), at({ state: 'proposed', prepareId: undefined }), at({ state: 'proposed', prepareId: null as never }), askedFor(withSent([], [send({ kind: 'exit', state: 'lost' })]), 'exit', { block: 100 }, T + 10_000)]).toEqual([false, false, false, false])

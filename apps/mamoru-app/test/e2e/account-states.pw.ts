@@ -37,12 +37,16 @@ const line = (page: Page) => page.locator('.tab-title p')
 const sheet = (page: Page) => page.locator('dialog[open]')
 const tab = (page: Page, name: string) => page.getByRole('link', { name: new RegExp(`^${name}`) }).locator('visible=true').first()
 const close = (page: Page, testid: string) => page.getByTestId(testid).getByRole('button', { name: 'Close' }).click()
+/** What this browser keeps of the notices that were closed. */
+const closed = (page: Page) => page.evaluate(() => localStorage.getItem('mamoru:closed:acct_fixture_01') ?? '')
 const TITLE = 'Your money with Mamoru'
 
 test('over the limit: one notice, with its withdrawal filled in, and Start is back once the account is read under it', async ({ page }) => {
   await open(page, '/?overcap&security=l0&slowsend=1500')
   const over = page.getByTestId('over-cap')
   await expect(over).toContainText('This account is over the 25 USDC limit, so Mamoru has not started.')
+  // Said once: by the notice, and not by the line too.
+  await expect(line(page)).toHaveText(TITLE)
   await expect(page.getByTestId('security-note')).toHaveCount(0)
   await over.getByRole('button', { name: 'Withdraw 1.92 USDC' }).click()
   await expect(page.getByPlaceholder('0.00')).toHaveValue('1.92')
@@ -79,7 +83,12 @@ test('over the limit, closed: what comes after it has its place, the line says w
   await all()
   expect(await seen(page)).toMatchObject({ boxes: 1, start: false })
   // Nothing of the amounts is kept with it.
-  expect(await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('mamoru:closed:')).map(([, v]) => v))).toEqual(['over'])
+  expect(await closed(page)).toBe('over')
+  // Read under it: the next time that it is over, it is said again.
+  await page.goto('/?security=l0')
+  await expect.poll(() => closed(page)).toBe('')
+  await page.goto('/?overcap&security=l0')
+  await expect(page.getByTestId('over-cap')).toBeVisible()
 })
 
 test('under the minimum: the line says how much more it takes, and a deposit that arrives brings Start', async ({ page }) => {
@@ -208,7 +217,6 @@ const V23 = 'braismoney=v23&security=l0'
 const total = (page: Page) => page.getByTestId('total-scope')
 const asks = (page: Page) => page.getByTestId('elsewhere')
 const row = (page: Page) => page.getByTestId('elsewhere-row')
-const closed = (page: Page) => page.evaluate(() => localStorage.getItem('mamoru:closed:acct_fixture_01') ?? '')
 
 test('money on Ethereum: one notice, its button and the passkey take it, and then it is a line until it is in the total', async ({ page }) => {
   await open(page, `/?wrongchain&${V23}`)

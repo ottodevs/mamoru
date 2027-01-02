@@ -68,6 +68,9 @@ export function nextPart(parts: PreparedPart[] | null): PreparedPart | null {
   return parts?.find((p) => !p.signed) ?? null
 }
 
+/** otto/mamoru#692: prepared, and not approved whole. Where Start is not offered (`heldBack`), only one that is half approved goes on. */
+export const halfWay = (flow: { parts: PreparedPart[] | null; finished: boolean }, heldBack: boolean): boolean => !!flow.parts && !flow.finished && (!heldBack || flow.parts.some((p) => p.signed))
+
 /**
  * `withEthereum`: the operator offers the Ethereum part (EthereumSiblingView.offered) and the account holds something
  * there. Without it this is the plain Start (`activate`) with one prompt.

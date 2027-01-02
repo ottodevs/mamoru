@@ -6,12 +6,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext, ApiRequestError } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { ethereumCopy } from '../../src/web/components/one-approval.tsx'
+import { ethereumCopy, OneApprovalStart } from '../../src/web/components/one-approval.tsx'
 import { ethereumTakeover, otherChainCopy, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
-import { ethereumNote, nextPart, oneApprovalCopy, type PreparedPart } from '../../src/web/lib/one-approval.ts'
+import { ethereumNote, halfWay, nextPart, oneApprovalCopy, type OneApproval, type PreparedPart } from '../../src/web/lib/one-approval.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
@@ -147,5 +147,18 @@ describe('Start as the one approval (#311)', () => {
     expect(nextPart([{ ...parts[0]!, signed: true }, parts[1]!])?.part).toBe('ethereum')
     expect(nextPart(parts.map((p) => ({ ...p, signed: true })))).toBeNull()
     expect(oneApprovalCopy.approveOn('ethereum')).toBe('Approve on Ethereum')
+    // otto/mamoru#692: where Start is not offered, one that is half approved can still be finished, and nothing else goes on.
+    const half = [{ ...parts[0]!, signed: true }, parts[1]!]
+    const open = (p: PreparedPart[] | null, heldBack: boolean, finished = false) => halfWay({ parts: p, finished }, heldBack)
+    expect([open(parts, false), open(parts, true), open(half, true), open(half, true, true), open(null, false)]).toEqual([true, false, true, false, false])
+  })
+
+  test('approved whole, and asked for again as it did not start: it is prepared anew', () => {
+    const tx = { safe: FIXTURE_ADDRESS, chainId: 8453, safeTxHash: `0x${'a'.repeat(64)}` as const, summary: [], expiresAt: at, prepareId: 'p' }
+    const flow = (finished: boolean) => ({ parts: [{ part: 'base', tx, signed: finished }], busy: null, error: null, note: null, finished, failed: null, result: null, prepare: async () => null, approve: async () => undefined }) as unknown as OneApproval
+    const shown = (finished: boolean) => render(<OneApprovalStart flow={flow(finished)} title="t" startLabel="Start" />).html
+    expect(shown(false)).toContain('data-testid="approve-part"')
+    expect(shown(true)).not.toContain('data-testid="approve-part"')
+    expect(shown(true)).not.toContain('disabled=""')
   })
 })

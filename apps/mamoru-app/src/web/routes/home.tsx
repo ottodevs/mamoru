@@ -25,7 +25,7 @@ import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
-import { arrivedAfter, askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, leftAfter, less, lessIdle, outs, owedTo, rowKey, signedNow, splitLess, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../lib/at-once.ts'
+import { arrivedAfter, askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, leftAfter, less, lessIdle, outs, owedTo, rowKey, signedNow, splitLess, stillComing, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../lib/at-once.ts'
 import { clearOf, fromKept, keepAccount, keptShown, SAY_AGE_MS, setClear } from '../lib/kept.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
 import { inHistory, isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend, type MoveKind } from '../lib/lost-answer.ts'
@@ -52,13 +52,13 @@ import { BASE_SLEEVE, explorerAddress, explorerTx, knownChain, sleeveChain, useC
 import { JPYT_CAPTION, receiveLine, withdrawOptions } from '../lib/withdraw-assets.ts'
 import { DepositDetails, hasMoney } from './add-money.tsx'
 import type { Landed } from '../components/connect-wallet.tsx'
-import { askLabel, BRIDGE_CHAIN_ID, elsewhereCopy, elsewhereNow, ElsewhereRow, ElsewhereSheet, fundsElsewhere, moveUnderway, startsFromEthereum } from '../components/other-chain-notice.tsx'
+import { askLabel, BRIDGE_CHAIN_ID, elsewhereCopy, elsewhereNow, ElsewhereRow, ElsewhereSheet, fundsElsewhere, goneFrom, moveUnderway, startsFromEthereum } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
 import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
-import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
+import { halfWay, useOneApproval, type OneApproval } from '../lib/one-approval.ts'
 import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, RollPct, RollUsd, useArrival } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
@@ -2406,12 +2406,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const heldBack = !!overNow || !!shortNow
   // Nothing is said of it while the money that changes it is on its way, nor until the account is read with it. Start waits for that reading.
   const over = withdrawing ? null : overNow
-  const below = withdrawing || (coming !== null && !(coming.block !== undefined && !!read && read.block >= coming.block)) || (!!read && arrivedAfter(opList, read)) ? null : shortNow
+  const below = withdrawing || stillComing(coming, read) || (!!read && arrivedAfter(opList, read)) ? null : shortNow
   const canRestart = stopped && !heldBack
   const unstarted = !!read && !fromChain && !read.active && !inFlight && !armed && !stopped
   const canStart = unstarted && !heldBack
   const one = useOneApproval(accountKey, true)
-  const oneOpen = !!one.parts && !one.finished && (!heldBack || one.parts.some((p) => p.signed))
+  const oneOpen = halfWay(one, heldBack)
   // otto/mamoru#692: the money on other networks: what is asked about it, the line of what goes from there, and the words beside the total. An amount
   // seen before a check that failed is not claimed to be there now; a move on its way stays so while one read of it fails.
   const startPending = unstarted || oneOpen
@@ -2553,8 +2553,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [routeUnknown, funding.dataUpdatedAt, qc, accountKey])
   // otto/mamoru#692: an account that was over the limit, or had money on another network, and not any more, as it was seen there or it left: if it is so
   // again, it is said again.
-  const awayGone = otherChains.isError ? [] : (otherChains.data?.chains ?? []).filter((c) => (c.status === 'observed' && !away.there.some((x) => x.chainId === c.chainId)) || (c.chainId === BRIDGE_CHAIN_ID && away.going !== null)).map((c) => elsewhereId(c.chainId))
-  const notSo = [...(!!read && !fromChain && !overNow ? [OVER] : []), ...awayGone].filter((id) => closed.includes(id)).join(' ')
+  const notSo = [...(!!read && !fromChain && !overNow ? [OVER] : []), ...goneFrom(otherChains.isError ? undefined : otherChains.data, away).map(elsewhereId)].filter((id) => closed.includes(id)).join(' ')
   useEffect(() => {
     if (!notSo) return
     for (const id of notSo.split(' ')) closedNotices.forget(accountKey, id)
@@ -2562,7 +2561,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [notSo, accountKey])
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
   const asked = read?.active ? read.approval : null
-  const approvalAsk = !!asked && !heldBack && approvalOpen && (asked.renewDue || !!asked.paused || !!asked.expired || (asked.missing ?? 0) > 0 || !!asked.usage || !!asked.upgrade || !!asked.capRaise) && !renewing && !leaveRenews
+  const approvalAsk = !!asked && approvalOpen && (asked.renewDue || !!asked.paused || !!asked.expired || (asked.missing ?? 0) > 0 || !!asked.usage || !!asked.upgrade || !!asked.capRaise) && !renewing && !leaveRenews
   // otto/mamoru#680: not while one of its steps is looked for. Its screen, when it is open, says it itself.
   const leaveAsk = !!read && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !isOver(l))
   // otto/mamoru#692: closed, it is the line under the title, and Start is under the positions.

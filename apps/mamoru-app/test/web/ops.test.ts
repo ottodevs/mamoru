@@ -133,6 +133,8 @@ describe('the last Stop, and a Start that waits for money', () => {
   })
   test('it waits for money only while it is approved and for that', () => {
     const armed = at(3, 'activate', { state: 'proposed', code: 'ARMED' })
+    // One that runs now waits for nothing.
+    expect(waitsForMoney([at(3, 'activate', { state: 'submitted', txHash: `0x${'5a7e'.repeat(16)}`, updatedAt: new Date().toISOString() })])).toBe(false)
     expect([waitsForMoney([armed]), waitsForMoney([{ ...armed, state: 'confirmed' }]), waitsForMoney([{ ...armed, state: 'failed' }]), waitsForMoney([{ ...armed, code: undefined, prepareId: 'p1' }]), waitsForMoney([])]).toEqual([true, false, false, false, false])
   })
 })

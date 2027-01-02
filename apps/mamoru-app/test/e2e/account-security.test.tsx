@@ -110,6 +110,9 @@ describe('one notice at a time (#616)', () => {
     // #682: nor is it known yet whether an approval did not go through.
     for (const level of [0, 2] as const) expect(at(accountSecurity(status(level), false), { failed: null })).toBeNull()
     expect(at(accountSecurity(status(0), false), { failed: null, signature: true })).toBe('signature')
+    // #692: nor whether the account is over the limit, or has money on another network.
+    for (const level of [0, 2] as const) expect([at(accountSecurity(status(level), false), { over: null }), at(accountSecurity(status(level), false), { elsewhere: null })]).toEqual([null, null])
+    expect(at(accountSecurity(status(0), false), { over: null, elsewhere: null, signature: true })).toBe('signature')
     expect(at(accountSecurity(status('waiting'), true), { failed: null, signature: true })).toBe('security')
     expect(at(accountSecurity({ ...status(2), foundGuardians: [FILE] } as GuardianStatusJson, true), { failed: null })).toBe('security')
     expect(at(accountSecurity(status(0), false), { signature: true, strategies: null })).toBe('signature')

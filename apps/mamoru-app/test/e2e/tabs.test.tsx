@@ -418,6 +418,7 @@ describe('the move from Ethereum that the account counts (otto/mamoru#692)', () 
     expect(said((await home('/', route('deposited', 60_000))).html)).toBe('150.00 USDC on its way from Ethereum.')
     const { html } = await home('/positions', route('deposited', 60_000))
     expect([html.match(/data-testid="elsewhere-row"/g)?.length, html.includes('data-testid="transfer"')]).toEqual([1, false])
+    expect(said(html)).toBe(tabCopy.positions.sub)
     // It arrived, and the account was read before that.
     expect(said((await home('/', route('filled', 1_000))).html)).not.toContain('Ethereum')
   })
@@ -458,6 +459,29 @@ describe('whatever the account has to say of itself, there is never a second box
     'money on another network and the security': { session: unsaved, other: [{ chainId: 42161, name: 'Arbitrum', status: 'observed', block: 1, usdc: '4000000', eth: '0', observedAt: '2026-11-01T00:00:00.000Z' }] },
     'the security and a renewal': { session: unsaved, f: (f) => (f.active ? { ...f, approval: dueApproval as FundingView['approval'] } : f) },
   }
+  test('until the other networks are read nobody knows whether there is money there: the notice that would wait for it waits', async () => {
+    const qc = client(unsaved)
+    const shown = async () => {
+      const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+      await router.load()
+      return paint(qc, router).html.includes('class="sign-band"')
+    }
+    expect(await shown()).toBe(true)
+    qc.removeQueries({ queryKey: queryKeys.otherChains(FIXTURE_ACCOUNT_KEY) })
+    expect(await shown()).toBe(false)
+  })
+  test('who only looks is told of the money on another network, and is offered nothing but Close', async () => {
+    const buttons = async (readOnly: boolean) => {
+      const qc = client({ ...unsaved, ...(readOnly ? { readOnly } : {}) })
+      qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+      qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [{ chainId: 1, name: 'Ethereum', status: 'observed', block: 1, usdc: '150000000', eth: '0', observedAt: '2026-11-01T00:00:00.000Z' }] })
+      const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+      await router.load()
+      const { html } = paint(qc, router)
+      return [...between(html, 'data-testid="elsewhere"', 'data-testid="tab-head"').matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map((m) => m[1])
+    }
+    expect([await buttons(false), await buttons(true)]).toEqual([['Move to Base', 'Close'], ['Close']])
+  })
   for (const [state, s] of Object.entries(STATES))
     test(state, async () => {
       for (const [name, n] of Object.entries(NOTICES))
