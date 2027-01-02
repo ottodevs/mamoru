@@ -2262,7 +2262,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     void read()
     return () => void (on = false)
   }, [answeredAway, qc, accountKey])
-  /** `at`: the strategy that it opens on, when it was approved already and has to be again. */
+  // otto/mamoru#682: the strategy that did not go through whose notice was closed.
   const [moveClosed, setMoveClosed] = useState(() => closedMove.get(accountKey))
   const closeMove = (opId: string) => {
     closedMove.set(accountKey, opId)
@@ -2270,6 +2270,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     // The stage has nothing more to say of it either.
     if (strategyHere?.state === 'refused') pendingApproval.set(accountKey, null)
   }
+  /** `at`: the strategy that it opens on, when it was approved already and has to be again. */
   const [stage, setStage] = useState<null | { from: StageFrom; at?: StrategyId }>(null)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   // What a dialog is about is said there while it is open, and here once it is closed: never in both.

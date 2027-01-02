@@ -66,9 +66,10 @@ const TURN_LOST: readonly unknown[] = ['SAFE_NONCE_MOVED', 'SUPERSEDED', 'RENEWA
 /** A Stop of the owner got there first. There is nothing to approve again: the account has no strategy until Mamoru runs. */
 export const stoppedFirst = (op: OpView, ops: readonly OpView[]): boolean =>
   TURN_LOST.includes(op.code) && ops.some((o) => o.kind === 'exit' && ownSeq(o.opId) !== null && o.state !== 'failed' && Date.parse(o.updatedAt) >= (preparedAt(op.prepareId) ?? Infinity))
+
 /**
- * Another strategy was chosen after this one was prepared: there is nothing to approve again. By the time of that choice, as it has no transaction, and
- * the operator names the choice of a transaction only once it is confirmed. Its own is in the list too, where the Worker kept it.
+ * Another strategy was chosen after this one was prepared: there is nothing to approve again. By the time of that choice: it has no transaction, and the
+ * operator names the choice of a transaction only once it is confirmed. Its own is in the list too, where the Worker kept it.
  */
 export const chosenSince = (op: OpView, choices: readonly StrategyChoiceView[]): boolean =>
   choices.some((c) => idOf(c) !== 'mix' && Date.parse(c.approvedAt) > (preparedAt(op.prepareId) ?? Date.parse(op.updatedAt)))

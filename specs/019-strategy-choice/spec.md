@@ -139,8 +139,9 @@ owner picks another.
   that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
   says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
   owner closes it, approves again or reads it in the stage. A transaction that failed is not offered again once another strategy was
-  chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and
-  History one line has the name of the new strategy, so that it is plain why. Stop does not wait.
+  chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
+  waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History one
+  line has the name of the new strategy, so that it is plain why. Stop does not wait.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy
   in force and shows none; started again, `100% vault` is back and `70 / 30` waits for its policy to be signed again.
