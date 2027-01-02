@@ -54,7 +54,8 @@ describe('how an approval ended, by what was read after it', () => {
     return { choice: c, keptPools: false, choices: [c] }
   }
   const NONE: StrategyView = { choice: null, keptPools: false, choices: [] }
-  const ended = (p: Pending, read: { view?: StrategyView; viewAt?: number; f?: FundingView; ops?: OpView[] }, now = T + 1) => settle(p, { view: NONE, viewAt: T, f: strategyFunding('pools'), ops: [], ...read }, now)
+  /** `asked`: when the strategy was asked for. */
+  const ended = (p: Pending, { asked = T + 1, view = NONE, ...read }: { view?: StrategyView; asked?: number; f?: FundingView; ops?: OpView[] }) => settle(p, { view: { ...view, askedAt: asked }, f: strategyFunding('pools'), ops: [], ...read }, Math.max(asked, T + 1))
   const done: Pending = { state: 'done', strategy: 'mix', at: 900, op: id(T) }
   const unsure: Pending & { state: 'unsure' } = { state: 'unsure', ...its, before: 3, message: copy.unsure, since: T }
 
@@ -63,7 +64,7 @@ describe('how an approval ended, by what was read after it', () => {
     expect(ended(done, { ops: [op('failed')] })).toEqual({ ...done, state: 'refused', message: copy.review.failed, line: 'own-7-renew' })
     // An assertion has none, and while it is being sent nothing is read of it.
     expect(ended({ state: 'done', ...its }, { ops: [op('failed', { prepareId: undefined })] })).toEqual({ state: 'done', ...its })
-    expect(ended(sending, { view: chose(4, 'vault'), viewAt: T + 1 })).toBe(sending)
+    expect(ended(sending, { view: chose(4, 'vault') })).toBe(sending)
   })
   test('one that lost its turn to a Stop says so, and there is nothing to approve again', () => {
     const lost = op('failed', { code: 'SAFE_NONCE_MOVED' })
@@ -84,25 +85,62 @@ describe('how an approval ended, by what was read after it', () => {
     const old = op('failed', { prepareId: '5a7e'.repeat(8) })
     expect([chosenSince(old, [c('vault', T + 2_000)]), chosenSince(old, [c('vault', T + 60_000)])]).toEqual([false, true])
   })
-  test('one that nobody answered for is done when its choice is there, and did not arrive when it is not a minute later', () => {
-    expect(ended(unsure, { view: chose(4, 'vault'), viewAt: T + 1 })).toEqual({ state: 'done', ...its })
-    // Not by a reading from before it, nor before the minute.
-    expect(ended(unsure, { view: chose(4, 'vault'), viewAt: T })).toBe(unsure)
-    expect(ended(unsure, { viewAt: T }, T + 90_000)).toBe(unsure)
-    expect(ended(unsure, { viewAt: T + 59_999 }, T + 59_999)).toBe(unsure)
-    const gone = ended(unsure, { viewAt: T + 60_000 }, T + 60_000)
+  test('one that nobody answered for is done when its choice is there, and did not arrive when a strategy asked for a minute later does not have it', () => {
+    expect(ended(unsure, { view: chose(4, 'vault') })).toEqual({ state: 'done', ...its })
+    expect(ended(unsure, { view: chose(3, 'vault') })).toBe(unsure)
+    expect(ended(unsure, { asked: T + 59_999 })).toBe(unsure)
+    const gone = ended(unsure, { asked: T + 60_000 })!
     expect(gone).toEqual({ state: 'refused', ...its, message: copy.unchanged, before: 3 })
     // It arrives after all.
     expect(ended(gone, { view: chose(3, 'vault') })).toBe(gone)
     expect(ended(gone, { view: chose(4, 'vault') })).toEqual({ state: 'done', ...its })
-    // Refused, with nobody able to read the account after it: the reason is what is said.
-    expect(ended({ ...unsure, why: 'because' }, { viewAt: T + 60_000 }, T + 60_000)).toMatchObject({ message: 'because' })
   })
-  test('a transaction that is still on its way is not called off', () => {
+  test('"not received" is said only by a strategy asked for after the minute, however late it is now', () => {
+    // Absent at 15 s, and every reading after that one failed.
+    for (const asked of [T + 15_000, T + 59_999]) expect(settle(unsure, { view: { ...NONE, askedAt: asked }, f: strategyFunding('pools'), ops: [] }, T + 600_000)).toBe(unsure)
+    expect(settle(unsure, { view: undefined, f: strategyFunding('pools'), ops: [] }, T + 600_000)).toBe(unsure)
+  })
+  test('a refusal whose strategy could not be read says why as soon as it is, and not by one asked for before it', () => {
+    const p: Pending = { ...unsure, why: 'because' }
+    expect(ended(p, { asked: T })).toBe(p)
+    expect(ended(p, {})).toEqual({ state: 'refused', ...its, message: 'because', before: 3 })
+    expect(ended(p, { view: chose(4, 'vault') })).toEqual({ state: 'done', ...its })
+  })
+  test('a transaction that was taken is not called off, however long the strategy takes to have it, nor while the history does not have it', () => {
+    const p: Pending = { ...unsure, strategy: 'mix', op: id(T), message: copy.unsaved }
+    for (const asked of [T + 90_000, T + 3_600_000]) for (const ops of [[op('confirmed')], [op('submitted')], []]) expect(ended(p, { asked, ops })).toBe(p)
+    expect(ended({ ...p, why: 'because' }, { asked: T + 90_000, ops: [op('submitted')] })).toMatchObject({ state: 'unsure' })
+    expect(ended(p, { ops: [op('failed')] })).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.review.failed, line: 'own-7-renew', before: 3 })
+  })
+  test('another strategy that was chosen after it leaves nothing to say of it: of one that may still arrive, only after its minute', () => {
+    const mix = chose(4, 'policy')
+    expect(ended(unsure, { view: mix })).toBe(unsure)
+    expect(ended(unsure, { view: mix, asked: T + 60_000 })).toBeNull()
+    // It arrived, and that one came after it.
+    expect(ended(unsure, { view: { ...chose(5, 'policy'), choices: [...chose(5, 'policy').choices, ...chose(4, 'vault').choices] } })).toBeNull()
+    // A transaction adds no choice after another one.
     const p: Pending = { ...unsure, strategy: 'mix', op: id(T) }
-    expect(ended(p, { viewAt: T + 90_000, ops: [op('submitted')] }, T + 90_000)).toBe(p)
-    expect(ended(p, { viewAt: T + 90_000 }, T + 90_000)).toMatchObject({ state: 'refused', message: copy.unchanged })
-    expect(ended(p, { viewAt: T + 1, view: chose(4, 'policy'), ops: [op('submitted', { choice: { id: 4, strategy: 'policy' } })] })).toMatchObject({ state: 'done', op: id(T) })
+    expect(ended(p, { view: chose(4, 'vault'), ops: [op('confirmed')] })).toBeNull()
+    // So does a refusal that nobody has read yet, and not for the choice that the Worker kept of the same transaction.
+    const no: Pending = { state: 'refused', ...its, message: '', before: 3 }
+    expect([ended(no, { view: mix }), ended(no, { view: chose(3, 'policy') })]).toEqual([null, no])
+    const failed: Pending = { ...no, strategy: 'mix', op: id(T) }
+    expect([ended(failed, { view: mix }), ended(failed, { view: chose(4, 'vault') })]).toEqual([failed, null])
+  })
+  test('what is known of one is not written over another one, nor after a sign-out', () => {
+    pendingApproval.set('k', sending)
+    pendingApproval.end('k', { ...sending }, null)
+    expect(pendingApproval.get('k')).toBe(sending)
+    pendingApproval.end('k', sending, unsure)
+    expect(pendingApproval.get('k')).toBe(unsure)
+    pendingApproval.forget()
+    pendingApproval.end('k', unsure, done)
+    expect(pendingApproval.get('k')).toBeNull()
+  })
+  test('a transaction is done when the strategy has its choice and the account is on its way to it: the choice alone is not enough', () => {
+    const p: Pending = { ...unsure, strategy: 'mix', op: id(T) }
+    expect(ended(p, { view: chose(4, 'policy'), ops: [op('submitted', { choice: { id: 4, strategy: 'policy' } })] })).toEqual({ state: 'done', strategy: 'mix', at: 900, op: id(T) })
+    expect(ended(p, { view: chose(4, 'policy'), asked: T + 90_000 })).toBe(p)
   })
 })
 

@@ -2,11 +2,11 @@
 // what it does is one passkey: an assertion over the Worker's challenge, or, for the first `70 / 30`, the signature of the
 // transaction that puts the account on its policy. Either is asked for as soon as a strategy is picked, so it is there when
 // the review opens (otto/mamoru#634), and nothing is requested between the hold and the passkey prompt.
-import type { FundingView, OpView, StrategyView } from '@mamoru/domain'
+import type { FundingView, OpView } from '@mamoru/domain'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys, readNow } from '../api/queries.ts'
+import { queryKeys, readNow, readStrategy, type StrategyRead } from '../api/queries.ts'
 import { askNow, beforeNext, isOver, lostLine, lostSends, useLostSends, useSaidHere, type LostSend } from '../lib/lost-answer.ts'
 import { usd } from '../lib/money.ts'
 import { errorText } from '../lib/owner-flow.ts'
@@ -14,7 +14,7 @@ import { usePasskeyReporter } from '../lib/passkey-problem.ts'
 import { strategiesCopy as copy, type StageFrom, type StrategyCheck, type StrategyCost, type StrategyId } from '../lib/strategies.ts'
 import { approveStrategy, askToSign, RENEW_MS, signWithPasskey, stillGood, type Approval, type Asked } from '../lib/strategy-approve.ts'
 import { canChoose, mixAfter, mixNow, needsMove, strategyCost, strategyNow, vaultOf } from '../lib/strategy-choice.ts'
-import { notThrough, outcomeOf, pendingApproval, taken, useSettle, type Pending, type Sent } from '../lib/strategy-sent.ts'
+import { notThrough, pendingApproval, settle, taken, undecided, useSettle, type Pending, type Sent } from '../lib/strategy-sent.ts'
 import { Strategies } from './strategies.tsx'
 
 /** What is noted of an approval once it was answered. A refusal is kept for who closed the stage over it: one that is open has it. */
@@ -23,7 +23,7 @@ function endOf({ strategy, at, op }: Pending, done: Approval, before: number, cl
   if (done.ok) return { state: 'done', ...its }
   if (!done.sent || done.lost) return null
   if (done.unsure) return { state: 'unsure', ...its, before, message: done.message, since: Date.now(), ...(done.why ? { why: done.why } : {}) }
-  return closed ? { state: 'refused', ...its, message: done.message, ...(done.line ? { line: done.line } : {}) } : null
+  return closed ? { state: 'refused', ...its, before, message: done.message, ...(done.line ? { line: done.line } : {}) } : null
 }
 
 const cents = (raw: bigint): string => (raw === 0n ? '0' : usd(((raw + 9_999n) / 10_000n) * 10_000n))
@@ -35,7 +35,7 @@ export type StrategyFlowProps = {
   /** Its history; null while it was not read. */
   ops: readonly OpView[] | null
   byPool: { pool: string; monthlyPct: number | null }[] | undefined
-  view: StrategyView
+  view: StrategyRead
   /** The one whose approval is being sent, from here or from another tab. */
   sent: Sent | null
   from: StageFrom
@@ -63,7 +63,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
       if (back === title) title?.setAttribute('tabindex', '-1')
       back?.focus({ preventScroll: true })
       // A refusal that was read here is not said again on Home.
-      if (read.current && pendingApproval.get(accountKey) === read.current) pendingApproval.set(accountKey, null)
+      if (read.current) pendingApproval.end(accountKey, read.current, null)
       // What was asked for goes with the stage.
       qc.removeQueries({ queryKey: ['strategy-check', accountKey] })
     },
@@ -77,15 +77,16 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
   const left = useSyncExternalStore(pendingApproval.subscribe, () => pendingApproval.get(accountKey), () => null)
   const pending = (left?.state === 'done' || left?.state === 'refused') && review !== null && left.strategy !== review ? null : left
   useEffect(() => {
-    read.current = reviewing && pending?.state === 'refused' ? pending : null
-  }, [reviewing, pending])
-  useSettle(accountKey, reading || !ops ? null : { view, viewAt: qc.getQueryState(queryKeys.strategy(accountKey))?.dataUpdatedAt ?? 0, f, ops })
+    // On the close no strategy is looked at: what was on screen until then is what was read.
+    if (review !== null) read.current = reviewing && pending?.state === 'refused' ? pending : null
+  }, [review, reviewing, pending])
+  useSettle(accountKey, reading || !ops ? null : { view, f, ops })
   /** The strategy as the Worker has it now: what the app shows once an approval was answered, whatever it signed (ST-03). Null: it could not be read. */
-  const readAgain = useCallback(async (): Promise<StrategyView | null> => {
+  const readAgain = useCallback(async (): Promise<StrategyRead | null> => {
     const queryKey = queryKeys.strategy(accountKey)
     // One on its way may have left before the approval did: its answer is dropped.
     await qc.cancelQueries({ queryKey })
-    return qc.fetchQuery({ queryKey, queryFn: () => api.strategy(accountKey), staleTime: 0, retry: 2, retryDelay: 600, networkMode: 'always' }).catch(() => null)
+    return qc.fetchQuery({ queryKey, queryFn: () => readStrategy(api, accountKey), staleTime: 0, retry: 2, retryDelay: 600, networkMode: 'always' }).catch(() => null)
   }, [qc, api, accountKey])
   // otto/mamoru#680: the answer to a transaction was lost, in this page or in one before it. Nothing is signed while it is looked for,
   // and the stage says what came of it. One that did not arrive is of no matter to a choice that takes no transaction.
@@ -99,14 +100,17 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     if (!was || found) return
     const all = qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? []
     const op = all.find((o) => o.prepareId === was.id)
-    if (!op) return
+    // Another one that left since, or a refusal that nobody has read yet, is not written over: of this one the history and the strategy say the rest.
+    const now = pendingApproval.get(accountKey)
+    if (!op || (now && now.state !== 'done' && now.op !== was.id)) return
     const its = { strategy: 'mix', at: was.at, op: was.id } as const
     if (op.state === 'failed') return pendingApproval.set(accountKey, { state: 'refused', ...its, ...notThrough(op, all) })
     // It was sent. What it became is what the Worker says, as after any other answer (ST-03).
     const before = (op.choice?.id ?? 1) - 1
-    pendingApproval.set(accountKey, { state: 'sending', ...its })
+    const sending: Pending = { state: 'sending', ...its }
+    pendingApproval.set(accountKey, sending)
     void readAgain().then((v) =>
-      pendingApproval.set(accountKey, taken(v, 'mix', before) ? { state: 'done', ...its } : { state: 'unsure', ...its, before, message: copy.unsaved, since: Date.now() }),
+      pendingApproval.end(accountKey, sending, taken(v, 'mix', before) ? { state: 'done', ...its } : { state: 'unsure', ...its, before, message: copy.unsaved, since: Date.now() }),
     )
   }, [found, accountKey, qc, readAgain])
   const runs = canChoose(f)
@@ -156,7 +160,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
   }
 
   const retry = async () => {
-    if (pending?.state === 'refused') return pendingApproval.set(accountKey, null)
+    if (pending?.state === 'refused') return pendingApproval.end(accountKey, pending, null)
     if (lost && isOver(lost)) {
       lostSends.close(lost.id)
       // What was prepared before it ended did not ask about it.
@@ -174,17 +178,13 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     if (!pending && runs && raw !== null) return
     setReading(true)
     const [v, read] = await Promise.all([pending ? readAgain() : null, readAccount()])
-    if (pending && v && read) {
-      const account = qc.getQueryData<FundingView>(queryKeys.funding(accountKey)) ?? f
-      const at = strategyNow(v, account, qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? [])
-      const outcome = outcomeOf(pending, v, at.strategy ?? at.next ?? null)
-      if (outcome !== 'unsure') pendingApproval.set(accountKey, outcome === 'done' ? { state: 'done', strategy: pending.strategy, at: pending.at, ...(pending.op ? { op: pending.op } : {}) } : null)
-    }
+    if (pending && v && read)
+      pendingApproval.end(accountKey, pending, settle(pending, { view: v, f: qc.getQueryData<FundingView>(queryKeys.funding(accountKey)) ?? f, ops: qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? [] }))
     setReading(false)
   }
 
   const approve = async (s: StrategyId, signal: AbortSignal): Promise<{ ok: true } | { ok: false; message: string | null }> => {
-    if (asked?.strategy !== s || pending || (found && !isOver(found))) return { ok: false, message: copy.review.expired }
+    if (asked?.strategy !== s || pending || undecided(pendingApproval.get(accountKey)) || (found && !isOver(found))) return { ok: false, message: copy.review.expired }
     const before = view.choice?.id ?? 0
     const left: { now: Pending | null } = { now: null }
     setSigning(asked)
@@ -198,7 +198,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     if (done.sent) {
       for (const queryKey of [queryKeys.funding(accountKey), queryKeys.ops(accountKey)]) void qc.invalidateQueries({ queryKey })
       // Only what this one left: signed out meanwhile, there is nothing to say; found meanwhile, it is said already.
-      if (left.now && pendingApproval.get(accountKey) === left.now) pendingApproval.set(accountKey, endOf(left.now, done, before, signal.aborted))
+      if (left.now) pendingApproval.end(accountKey, left.now, endOf(left.now, done, before, signal.aborted))
     }
     setSigning(null)
     return done.ok ? { ok: true } : { ok: false, message: done.message }
@@ -207,7 +207,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
   const keep = () =>
     void api.strategyKeep(accountKey).then(
       // Only that: a choice made meanwhile is newer than this answer.
-      (v) => qc.setQueryData<StrategyView>(queryKeys.strategy(accountKey), (old) => (old ? { ...old, keptPools: v.keptPools } : v)),
+      (v) => qc.setQueryData<StrategyRead>(queryKeys.strategy(accountKey), (old) => old && { ...old, keptPools: v.keptPools }),
       // Not stored: the notice stays, and asks again.
       () => undefined,
     )
@@ -235,7 +235,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
         setReviewing(now)
         // Seen: another review of it starts from what the Worker says. Its close is not one.
         const had = pendingApproval.get(accountKey)
-        if (s && had?.state === 'done' && had.strategy === s) pendingApproval.set(accountKey, null)
+        if (s && had?.state === 'done' && had.strategy === s) pendingApproval.end(accountKey, had, null)
       }}
       onApprove={approve}
       from={from}

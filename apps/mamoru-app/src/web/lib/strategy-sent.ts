@@ -3,14 +3,15 @@
 // with the stage.
 import type { FundingView, OpView, StrategyChoiceView, StrategyView } from '@mamoru/domain'
 import { useEffect } from 'react'
+import type { StrategyRead } from '../api/queries.ts'
 import type { LostSend } from './lost-answer.ts'
-import { ownSeq, preparedAt, TERMINAL } from './ops.ts'
+import { ownSeq, preparedAt } from './ops.ts'
 import { strategiesCopy as copy, type StrategyId } from './strategies.ts'
 import { idOf, strategyNow } from './strategy-choice.ts'
 
 /**
  * On its way, done, refused, or with an answer nobody could read (`since`: when that was known; `before`: the newest choice until then;
- * `why`: it was a refusal, and the account could not be read after it).
+ * `why`: it was a refusal, and the strategy could not be read after it).
  * `at`: when it left, by this device's clock, which tells one approval from another. `op`: its transaction, by the id of its approval.
  * A refusal with `line` is one that the history says on Home by itself, with the way to approve it again.
  */
@@ -33,6 +34,10 @@ export const pendingApproval = {
     else pending.delete(accountKey)
     tell()
   },
+  /** `was` ended so. Nothing is written over another one, nor after a sign-out or a lock: what was asked about `was` may be answered after them. */
+  end: (accountKey: string, was: Pending, next: Pending | null): void => {
+    if (next !== was && pending.get(accountKey) === was) pendingApproval.set(accountKey, next)
+  },
   /** Signed out or locked. */
   forget: (): void => {
     pending.clear()
@@ -44,22 +49,16 @@ export const pendingApproval = {
   },
 }
 
+/** It may still arrive, so nothing else is approved. */
+export const undecided = (p: Pending | null): boolean => p?.state === 'sending' || p?.state === 'unsure'
+
 // ---- how it ended ----------------------------------------------------------------------------------------------------
 
 /** Whether `v` has this choice, made after `before`, as the newest one. */
 export const taken = (v: StrategyView | null | undefined, strategy: StrategyId, before: number): boolean => !!v?.choice && v.choice.id > before && idOf(v.choice) === strategy
 
-/** An approval that nobody saw in this long did not arrive. Whatever comes after a transaction takes its place in the Safe. */
+/** A choice that the strategy does not have this long after its answer was lost did not arrive. */
 const LEFT_MS = 60_000
-/**
- * What became of an unsure one, once the strategy, the account and its history were read again. `runs`: what the account
- * runs, or is on its way to. The choice of a transaction is kept also when nobody could say whether it left, so it takes
- * the account or its history to call that one done, and a minute without either to call it off.
- */
-export function outcomeOf(p: Extract<Pending, { state: 'unsure' }>, v: StrategyView, runs: StrategyId | null, now: number = Date.now()): 'done' | 'unsure' | 'none' {
-  if (taken(v, p.strategy, p.before) && (!p.op || runs === p.strategy)) return 'done'
-  return p.op && now - p.since < LEFT_MS ? 'unsure' : 'none'
-}
 
 /** What the operator says of a transaction whose place in the Safe went to another one. */
 const TURN_LOST: readonly unknown[] = ['SAFE_NONCE_MOVED', 'SUPERSEDED', 'RENEWAL_SUPERSEDED']
@@ -96,31 +95,38 @@ export const closedMove = {
 /** Why the transaction of a strategy did not go through, and the line of the history that says it once the stage is closed. */
 export const notThrough = (op: OpView, ops: readonly OpView[]): { message: string; line?: string } => (stoppedFirst(op, ops) ? { message: copy.review.stopped } : { message: copy.review.failed, line: op.opId })
 
-/** What the page has of the account now. `viewAt`: when the strategy was read. */
-type Read = { view: StrategyView | undefined; viewAt: number; f: FundingView; ops: readonly OpView[] }
+/** What the page has of the account now. */
+type Read = { view: StrategyRead | undefined; f: FundingView; ops: readonly OpView[] }
 /**
- * What is known of an approval by what was read since: that its transaction did not go through, or what became of one that nobody answered
- * for. The same one while there is nothing new.
+ * How an approval ended, by what was read since: for the stage, for Home and for who checks. The same one while there is nothing new; null when
+ * there is nothing to say of it, as another strategy was chosen after it (a choice that is still on its way would win over that one, and a
+ * transaction would not: src/api/accounts/strategy.ts, `store`).
+ *
+ * Nothing calls off a transaction but the history, when it did not go through: one that was taken is waited for until the strategy has it. A
+ * choice that nobody answered for did not arrive when the strategy, asked for after its minute, does not have it: one asked for before says nothing.
  */
-export function settle(p: Pending, { view, viewAt, f, ops }: Read, now: number = Date.now()): Pending {
-  const its = { strategy: p.strategy, at: p.at, ...(p.op ? { op: p.op } : {}) }
-  // It got there after it was given up.
-  if (p.state === 'refused') return p.before !== undefined && taken(view, p.strategy, p.before) ? { state: 'done', ...its } : p
+export function settle(p: Pending, { view, f, ops }: Read, now: number = Date.now()): Pending | null {
   if (p.state === 'sending') return p
+  const its = { strategy: p.strategy, at: p.at, ...(p.op ? { op: p.op } : {}) }
   const op = p.op ? ops.find((o) => o.prepareId === p.op) : undefined
-  if (op?.state === 'failed') return { state: 'refused', ...its, ...notThrough(op, ops) }
-  if (p.state === 'done' || !view || viewAt <= p.since) return p
-  const at = strategyNow(view, f, ops, now)
-  const outcome = outcomeOf(p, view, at.strategy ?? at.next ?? null, now)
-  if (outcome === 'done') return { state: 'done', ...its }
-  return outcome === 'unsure' || now - p.since < LEFT_MS || (op && !TERMINAL.has(op.state)) ? p : { state: 'refused', ...its, message: p.why ?? copy.unchanged, ...(p.op ? {} : { before: p.before }) }
+  if (p.state !== 'refused' && op?.state === 'failed') return { state: 'refused', ...its, ...notThrough(op, ops), ...(p.state === 'unsure' ? { before: p.before } : {}) }
+  if (p.state === 'done' || !view || p.before === undefined) return p
+  const { before } = p
+  const late = p.state === 'refused' || view.askedAt >= p.since + LEFT_MS
+  if (taken(view, p.strategy, before)) {
+    // The Worker keeps the choice of a transaction also when that one did not go through, or nobody could say whether it left: the account says it too.
+    const at = strategyNow(view, f, ops, now)
+    if (!p.op || (p.state === 'unsure' && (at.strategy ?? at.next) === p.strategy)) return { state: 'done', ...its }
+  } else if (view.choice && view.choice.id > before && (p.op || late || view.choices.some((c) => c.id > before && idOf(c) === p.strategy))) return null
+  if (p.state === 'refused') return p
+  if (p.why !== undefined && !op && view.askedAt > p.since) return { state: 'refused', ...its, message: p.why, before }
+  return !p.op && late ? { state: 'refused', ...its, message: copy.unchanged, before } : p
 }
 /** `read` null: someone else says how it ended, or nothing was read. */
 export function useSettle(accountKey: string, read: Read | null): void {
   useEffect(() => {
     const p = pendingApproval.get(accountKey)
-    const next = p && read && settle(p, read)
-    if (next && next !== p) pendingApproval.set(accountKey, next)
+    if (p && read) pendingApproval.end(accountKey, p, settle(p, read))
   })
 }
 

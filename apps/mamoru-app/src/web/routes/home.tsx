@@ -32,7 +32,7 @@ import { clearOf, fromKept, keepAccount, keptShown, SAY_AGE_MS, setClear } from 
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
 import { isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend } from '../lib/lost-answer.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
-import { activationLive, everStarted, failedLine, madeAgain, needsRetry, ownSeq, takenOut, underWay, withdrawalLine } from '../lib/ops.ts'
+import { activationLive, everStarted, failedLine, madeAgain, needsRetry, ownSeq, STRATEGY_FAILED, takenOut, underWay, withdrawalLine } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, lastLines, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
@@ -45,7 +45,7 @@ import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-b
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { strategiesCopy, type StageFrom, type StrategyId } from '../lib/strategies.ts'
 import { canChoose, strategyNow } from '../lib/strategy-choice.ts'
-import { chosenSince, closedMove, pendingApproval, sentNow, stoppedFirst, useSettle, type Sent } from '../lib/strategy-sent.ts'
+import { chosenSince, closedMove, pendingApproval, sentNow, stoppedFirst, undecided, useSettle, type Pending, type Sent } from '../lib/strategy-sent.ts'
 import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
 import { DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, workedRate, type AccountRate, type PositionRate } from '../lib/rates.ts'
 import { acceptancePayload, detectLocale, transferConfirmDisabled, waitLabel, withdrawAnywayLabel, type Locale } from '../lib/price-divergence.ts'
@@ -2146,11 +2146,11 @@ const RETRY_NOTE_MS = 7 * 86_400_000
 /** What is approved again: an operation by its kind, and the transaction of a strategy, which is a renewal, by the stage. */
 type Retried = OpView['kind'] | 'strategy'
 /** `can`: whether it can be approved again now; null: not from here. */
-function AgainButton({ op, can, onRetry, className = '' }: { op: OpView; can: (kind: Retried) => boolean | null; onRetry: (kind: Retried) => void; className?: string }) {
+function AgainButton({ op, can, onRetry, className = '' }: { op: OpView; can: (kind: Retried) => boolean | null; onRetry: (kind: Retried, op: OpView) => void; className?: string }) {
   const kind: Retried = op.strategyMove ? 'strategy' : op.kind
   const on = can(kind)
   return on === null ? null : (
-    <button type="button" className={`chipbtn${className}`} disabled={!on} onClick={() => onRetry(kind)}>
+    <button type="button" className={`chipbtn${className}`} disabled={!on} onClick={() => onRetry(kind, op)}>
       {homeCopy.retry}
     </button>
   )
@@ -2264,11 +2264,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [answeredAway, qc, accountKey])
   // otto/mamoru#682: the strategy that did not go through whose notice was closed.
   const [moveClosed, setMoveClosed] = useState(() => closedMove.get(accountKey))
+  /** What the stage has to say of that one, if it is what it has to say. */
+  const refusalOf = (opId: string | undefined): Pending | null => (opId !== undefined && strategyHere?.state === 'refused' && strategyHere.line === opId ? strategyHere : null)
   const closeMove = (opId: string) => {
     closedMove.set(accountKey, opId)
     setMoveClosed(opId)
-    // The stage has nothing more to say of it either.
-    if (strategyHere?.state === 'refused') pendingApproval.set(accountKey, null)
+    const was = refusalOf(opId)
+    if (was) pendingApproval.end(accountKey, was, null)
   }
   /** `at`: the strategy that it opens on, when it was approved already and has to be again. */
   const [stage, setStage] = useState<null | { from: StageFrom; at?: StrategyId }>(null)
@@ -2296,7 +2298,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const f = liveDown && !keepOpen ? undefined : cached
   const read = kept ? undefined : f
   // The stage that is open says how its approval ended.
-  useSettle(accountKey, stage === null && read ? { view: strategyView, viewAt: strategy.dataUpdatedAt, f: read, ops: opList } : null)
+  useSettle(accountKey, stage === null && read ? { view: strategyView, f: read, ops: opList } : null)
+  // One that went with what it is about was closed: Home says how its approval ended, and it is not back by itself.
+  const stageGone = stage !== null && !(read && strategyView && !mine?.readOnly)
+  useEffect(() => {
+    if (stageGone) setStage(null)
+  }, [stageGone])
   const multichain = isMultichainTarget(f?.approval?.policyId)
   // otto/mamoru#428 (spec 014): the operator offers to leave Monad (a Safe there with a session or USDC left): one card
   // and one screen for both chains. While its Base step is still to sign, that screen is where the move to the Base-only
@@ -2430,13 +2437,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     setWithdrawSeed(seed)
     setDialog('withdraw')
   }
-  /** The review of a strategy whose approval came to nothing. Why was read where this was pressed. */
-  const chooseAgain = (at: StrategyId) => {
-    pendingApproval.set(accountKey, null)
+  /** The review of a strategy whose approval came to nothing. `was`: that refusal, read where this was pressed. Another one is still to be read. */
+  const chooseAgain = (at: StrategyId, was: Pending | null) => {
+    if (was) pendingApproval.end(accountKey, was, null)
     setStage({ from: tab === 'stats' ? 'portfolio' : tab, at })
   }
   // A renewal is retried from its own row at the top, which is back as soon as the failed one settles.
-  const retry = (kind: Retried) => (kind === 'strategy' ? chooseAgain('mix') : kind === 'renew' ? window.scrollTo({ top: 0, behavior: 'smooth' }) : kind === 'transfer' ? withdraw() : kind === 'exit' ? setDialog('stop') : start())
+  const retry = (kind: Retried, op?: OpView) => (kind === 'strategy' ? chooseAgain('mix', refusalOf(op?.opId)) : kind === 'renew' ? window.scrollTo({ top: 0, behavior: 'smooth' }) : kind === 'transfer' ? withdraw() : kind === 'exit' ? setDialog('stop') : start())
   // #226: pull down (home-screen app) or tap the live pill: every read on the page again, the balance at most 2 s old.
   const refreshAll = useCallback(
     () =>
@@ -2585,8 +2592,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   useEffect(() => {
     if (passed !== recoveryOff[askedFor] && passed.length) setRecoveryOff((all) => ({ ...all, [askedFor]: toldBy(all[askedFor] ?? [], asks.waiting) }))
   }, [passed, recoveryOff, askedFor, asks.waiting])
-  // otto/mamoru#682: an approval of a strategy that came to nothing, or that nobody could say of, with its stage closed. Not the one that the history says below.
-  const unsaid = stage === null && (strategyHere?.state === 'unsure' || (strategyHere?.state === 'refused' && !strategyHere.line)) ? strategyHere : null
+  // otto/mamoru#682: an approval of a strategy that came to nothing, or that nobody could say of, with its stage closed.
+  const ended = stage === null && (strategyHere?.state === 'unsure' || strategyHere?.state === 'refused') ? strategyHere : null
+  /** That one has a line of the history, which says it below. */
+  const itsLine = ended?.state === 'refused' ? ended.line : undefined
   // otto/mamoru#682: the withdrawals that this page showed as gone, until it has said of each that it failed.
   const heard = useRef<Heard>(new Map())
   const owed = (op: OpView) => stillToSay(op, opList, heard.current)
@@ -2607,7 +2616,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choicesPending = strategiesOn && strategy.isPending
   const lastMove = lastOwn.get('renew')
   /** A Stop took its turn, which was said once; its notice was closed; another one was chosen since; or what comes of a later one is what is said now. */
-  const moveOver = (op: OpView) => stoppedFirst(op, opList) || op.opId === moveClosed || chosenSince(op, choices ?? []) || !!sentStrategy || unsaid !== null
+  const moveOver = (op: OpView) => stoppedFirst(op, opList) || op.opId === moveClosed || chosenSince(op, choices ?? []) || !!sentStrategy || (ended !== null && !itsLine)
   // Not while the screen where it is approved again is open, or says it itself.
   const retries = (opsKept || kept ? [] : histRows).flatMap((r) => {
     if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
@@ -2618,6 +2627,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   useEffect(() => {
     heard.current = heardOf(heard.current, opList, retries.map(({ op }) => op))
   })
+  const itsOp = itsLine ? opList.find((o) => o.opId === itsLine) : undefined
+  // Said once: by its line, or here when the history does not have that line.
+  const unsaid = ended && (!itsLine || !(retries.some(({ op }) => op.opId === itsLine) || itsLine === moveClosed || sentStrategy || (itsOp && chosenSince(itsOp, choices ?? [])))) ? ended : null
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(read)
@@ -2706,7 +2718,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
   // Another withdrawal waits while a strategy is being sent, as the button does.
-  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? (canChooseNow ? !sentStrategy : null) : kind !== 'transfer' || !sentStrategy)
+  // Nor is a strategy approved again while another one may still arrive.
+  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? (canChooseNow ? !sentStrategy && !undecided(strategyHere) && !lostSends.checking(accountKey, 'strategy') : null) : kind !== 'transfer' || !sentStrategy)
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || !!sentStrategy || lostSends.checking(accountKey, 'transfer') }
   // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that this button would open on.
   const waitsOnCopy = dialog === 'withdraw' && (kept || (onCopy && actionsOff.withdrawOff))
@@ -2761,15 +2774,15 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           note(
             'strategy',
             <span className="flex flex-wrap items-center justify-between gap-3" role="status">
-              <span className="text-[0.85rem]">{maskText(unsaid.message)}</span>
+              <span className="text-[0.85rem]">{maskText(itsLine ? STRATEGY_FAILED : unsaid.message)}</span>
               {unsaid.state === 'refused' ? (
                 <span className="flex gap-2">
                   {canChooseNow ? (
-                    <button type="button" className="chipbtn" onClick={() => chooseAgain(unsaid.strategy)}>
+                    <button type="button" className="chipbtn" disabled={!canRetry('strategy')} onClick={() => chooseAgain(unsaid.strategy, unsaid)}>
                       {homeCopy.retry}
                     </button>
                   ) : null}
-                  <button type="button" className="chipbtn" onClick={() => pendingApproval.set(accountKey, null)}>
+                  <button type="button" className="chipbtn" onClick={() => (itsLine ? closeMove(itsLine) : pendingApproval.end(accountKey, unsaid, null))}>
                     {lostCopy.close}
                   </button>
                 </span>
@@ -2805,7 +2818,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           ),
         ]
       : []),
-    ...retries.map(({ r, op }) =>
+    // So does the one of a strategy.
+    ...retries.filter(({ op }) => !op.strategyMove || notice === null).map(({ r, op }) =>
       note(
         `retry:${r.id}`,
         <span className="flex flex-wrap items-center justify-between gap-3">

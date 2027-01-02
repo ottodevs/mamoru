@@ -11,9 +11,12 @@
 //   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first, and Mamoru runs again some seconds after that
 //   failed    a `70 / 30` approved an hour ago did not go through (an approval takes as long as with `slow`); failedno: and the next approval is refused; later: and `100% vault` was chosen after it.
 //             The first read of the strategy comes some seconds after the rest
+//   adrift    the first `100% vault` is cut with no answer at once, and it gets there as late as an answer with `slow`; failedadrift: the same, after a `70 / 30` that failed
+//   fallen    the first `70 / 30` is answered, as late as with `slow`, as one that did not go through, and the history does not have it
 //   stops     the account stops while its approval is on its way, which takes as long as with `slow`
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
+// `window.strategyWorld`: `elsewhere(s)` is a choice of another device; `deaf`: the strategy cannot be read; `turnsUp(id)`: the history has an earlier `70 / 30`.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { choiceOf, idOf, MIX_POLICY } from '../lib/strategy-choice.ts'
@@ -21,7 +24,7 @@ import type { StrategyId } from '../lib/strategies.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
 
-export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'never', 'fails', 'beaten', 'failed', 'failedno', 'later', 'stops', 'paused'] as const
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'never', 'fails', 'beaten', 'failed', 'failedno', 'failedadrift', 'later', 'adrift', 'fallen', 'stops', 'paused'] as const
 export type StrategyCase = (typeof STRATEGY_CASES)[number]
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -62,7 +65,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   }
   let mix: 'pools' | StrategyId = start === 'vault' || start === 'later' ? 'vault' : start === 'mix' ? 'mix' : 'pools'
   let ops: OpView[] = start === 'vault' ? [...strategyOps('done'), ...v23Ops()] : start === 'mix' ? heldOps() : start === 'nocost' ? v23Ops().map((o) => ({ ...o, facts: undefined })) : paid()
-  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : start === 'failed' || start === 'failedno' ? [row(19, 'mix', 60)] : start === 'later' ? [row(20, 'vault', 30), row(19, 'mix', 60)] : []
+  let choices: StrategyChoiceView[] = start === 'vault' ? [row(7, 'vault', 14)] : start === 'mix' ? [row(11, 'mix', 56), row(9, 'vault', 60 * 24 * 9)] : start === 'failed' || start === 'failedno' || start === 'failedadrift' ? [row(19, 'mix', 60)] : start === 'later' ? [row(20, 'vault', 30), row(19, 'mix', 60)] : []
   let kept = start === 'kept'
   let first = true
   /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
@@ -80,7 +83,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   let slowRead = start === 'failed' || start === 'later'
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
   // Its choice was kept, as the Worker keeps it once the operator has the transaction.
-  if (start === 'failed' || start === 'failedno' || start === 'later') ops = [{ opId: 'own-98-renew', prepareId: fixtureApprovalId(98, Date.now() - 61 * 60_000), kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: ago(59) }, ...ops]
+  if (start.startsWith('failed') || start === 'later') ops = [{ opId: 'own-98-renew', prepareId: fixtureApprovalId(98, Date.now() - 61 * 60_000), kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: ago(59) }, ...ops]
   const base = ops
 
   const take = (s: StrategyId) => {
@@ -104,9 +107,17 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
     }, after + 9000)
   }
 
+  const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string) => void; deaf: boolean } = {
+    elsewhere: (s) => void take(s),
+    turnsUp: (id) => void (ops = [{ opId: 'own-97-renew', prepareId: id, kind: 'renew', state: 'confirmed', strategyMove: true, updatedAt: ago(9) }, ...ops]),
+    deaf: false,
+  }
+  if (typeof window !== 'undefined') (window as { strategyWorld?: typeof world }).strategyWorld = world
+
   const methods: Methods = {
     strategy: () => {
       calls.push('strategy')
+      if (world.deaf) return delay(null).then(() => no(503, 'UNAVAILABLE', 'Mamoru could not read your strategy just now.'))
       if (unread > 0) {
         unread--
         return delay(null).then(() => no(503, 'UNAVAILABLE', 'Mamoru could not read your strategy just now.'))
@@ -146,6 +157,11 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       if (first && start === 'never') {
         first = false
         return late(() => Promise.reject(new DOMException('signal timed out', 'TimeoutError')))
+      }
+      if (first && start.endsWith('adrift')) {
+        first = false
+        setTimeout(() => run(take(s)), lateMs)
+        return delay(null).then(lost)
       }
       const c = take(s)
       if (start === 'stops') stopped = true
@@ -194,6 +210,10 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         return delay(null).then(unknown)
       }
       if (first && (start === 'slowno' || start === 'failedno')) return refusedLate()
+      if (first && start === 'fallen') {
+        first = false
+        return late(() => ({ opId: 'own-130-renew', prepareId: body.prepareId, kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: new Date().toISOString() }) as OpView)
+      }
       const c = take('mix')
       if (first && (start === 'fails' || start === 'beaten')) {
         first = false

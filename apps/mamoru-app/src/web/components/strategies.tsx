@@ -220,6 +220,12 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
     } else if (undone) go('review')
   }, [settled, undone])
 
+  // Chosen on another device while it was under review: there is nothing to approve, and its card says that it is the one, or is on its way.
+  const moot = reviewing && same && !busy && !closing && check.state === 'ready'
+  useEffect(() => {
+    if (moot) go('choose')
+  }, [moot])
+
   // The approval gives its place to a refusal: whoever was on it goes to what it says.
   const refused = check.state === 'refused'
   useEffect(() => {
@@ -230,7 +236,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
   /** Everything the review says, beside what is signed: a hold approves what was there when it began. */
   const onScreen = pick && ready ? [check.of, cost.usdc, mixLine(now), mixLine(after[pick]), check.warning].join('|') : undefined
   const approve = async () => {
-    if (!pick || request.current || !ready || scene !== 'review' || closing) return
+    if (!pick || same || request.current || !ready || scene !== 'review' || closing) return
     const mine = new AbortController()
     request.current = mine
     setBusy(true)
