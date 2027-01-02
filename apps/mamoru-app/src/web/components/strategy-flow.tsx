@@ -18,7 +18,7 @@ import { pendingApproval, settle, undecided, useSettle, type Pending, type Sent,
 import { Strategies } from './strategies.tsx'
 
 /** What is noted of an approval once it was answered. A refusal is kept for who closed the stage over it: one that is open has it. */
-function endOf(its: Which & { at: number }, done: Approval, closed: boolean): Pending | null {
+function endOf(its: Which & { at: number; newestWhenSigned?: number }, done: Approval, closed: boolean): Pending | null {
   if (done.ok) return { ...its, state: 'done' }
   if (!done.sent || done.lost) return null
   if (done.unsure) return { ...its, state: 'unsure', message: done.message, since: Date.now(), ...(done.why ? { why: done.why } : {}) }
