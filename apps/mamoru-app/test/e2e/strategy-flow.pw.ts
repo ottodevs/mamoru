@@ -907,7 +907,7 @@ for (const deaf of [false, true])
     await page.evaluate(() => (window as unknown as World).strategyWorld.elsewhere('mix'))
     await expect(row(page)).toContainText('70 / 30', { timeout: 20_000 })
     await expect(refused(page)).toHaveCount(0)
-    expect([(await calls(page)).filter((c) => c === 'move'), await prompts(page)]).toEqual([[], []])
+    expect([(await calls(page)).filter((c) => c.startsWith('move')), await prompts(page)]).toEqual([[], []])
   })
 
 // Stop is there while a strategy is being sent. That one got there first, so the Stop has to be approved again: Mamoru runs, and the page says so.

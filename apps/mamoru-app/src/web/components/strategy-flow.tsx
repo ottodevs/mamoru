@@ -94,10 +94,9 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
   const found = useLostSends(accountKey).find((l) => l.kind === 'strategy' && l.state !== 'asked')
   const lost = found && isOver(found) && (!move || found.closed) ? undefined : found
   useSaidHere([lost?.id, pending?.state === 'refused' ? pending.line : null])
-  const last = useRef<LostSend | undefined>(undefined)
+  const [was, setWas] = useState<LostSend>()
   useEffect(() => {
-    const was = last.current
-    last.current = found
+    setWas(found)
     if (!was || found) return
     // Another one that left since, or a refusal that nobody has read yet, is not written over: of this one the history and the strategy say the rest.
     const now = pendingApproval.get(accountKey)
@@ -121,7 +120,8 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
       if (said) throw new Error(said)
       return askToSign(api, accountKey, review!, move)
     },
-    enabled: review !== null && signing === null && pending === null && !lost && !reading && runs,
+    // Nor while it is not known yet what came of one that was found: preparing another one would hold the account's engine over it.
+    enabled: review !== null && signing === null && pending === null && !lost && !(was && !found) && !reading && runs,
     staleTime: Infinity,
     // Going from one strategy to the other and back asks once: a transaction being prepared holds the account's engine.
     gcTime: RENEW_MS,
