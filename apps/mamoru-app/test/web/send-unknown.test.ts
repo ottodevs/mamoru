@@ -97,6 +97,20 @@ describe('a signed action', () => {
   })
 })
 
+test('the choice of a strategy that nobody answers is cut after three minutes, and each read of it after twenty seconds (otto/mamoru#682)', async () => {
+  const was = AbortSignal.timeout
+  const limits: number[] = []
+  AbortSignal.timeout = (ms) => (limits.push(ms), AbortSignal.abort(new DOMException('signal timed out', 'TimeoutError')))
+  globalThis.fetch = ((_: string, init: RequestInit) => Promise.reject(init.signal!.reason)) as unknown as typeof fetch
+  try {
+    expect((await errorOf(httpClient.strategyChoose(K, {} as never))).name).toBe('TimeoutError')
+    expect((await errorOf(httpClient.strategy(K))).name).toBe('TimeoutError')
+  } finally {
+    AbortSignal.timeout = was
+  }
+  expect(limits).toEqual([180_000, 20_000])
+})
+
 test('a prepare or a read that fails is not a lost send', async () => {
   answer(() => Promise.reject(new TypeError('Failed to fetch')))
   for (const p of [() => httpClient.stopPrepare(K), () => httpClient.ops(K)]) expect((await errorOf(p())).code).not.toBe('SEND_UNKNOWN')

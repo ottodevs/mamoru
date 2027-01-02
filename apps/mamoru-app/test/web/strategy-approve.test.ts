@@ -76,6 +76,10 @@ describe('an assertion', () => {
     expect((await world(assertion(), lost, seen(4, 'vault'), { before: 3 })).result).toEqual({ ok: true, sent: true })
     for (const after of [NONE, null, seen(3, 'vault'), seen(4, 'policy')]) expect((await world(assertion(), lost, after, { before: 3 })).result).toEqual(unsure(copy.unsure))
   })
+  test('that the browser cut, as nobody answered: nobody knows, and it is over', async () => {
+    const { result, reads } = await world(assertion(), () => Promise.reject(new DOMException('signal timed out', 'TimeoutError')), NONE)
+    expect([result, reads]).toEqual([unsure(copy.unsure), 1])
+  })
   test('refused says why, after the strategy was read again', async () => {
     const { result, reads } = await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_EXPIRED'), NONE)
     expect(result).toEqual({ ok: false, sent: true, message: 'said STRATEGY_CHALLENGE_EXPIRED' })

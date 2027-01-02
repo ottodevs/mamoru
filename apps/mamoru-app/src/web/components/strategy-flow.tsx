@@ -97,8 +97,6 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     const was = last.current
     last.current = found
     if (!was || found) return
-    // The page that is sending it says how it ends (`approve`, below), from the stage that sent it, closed or not.
-    if (was.state === 'sent' && pendingApproval.get(accountKey)?.state === 'sending') return
     const all = qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? []
     const op = all.find((o) => o.prepareId === was.id)
     if (!op) return

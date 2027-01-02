@@ -240,6 +240,8 @@ export class ApiRequestError extends Error {
 
 /** The Worker answers within 90 s, or twice that where it asks two things. A connection that hangs longer than this is cut: what waits for it ends. */
 const REQUEST_LIMIT_MS = 3 * 60_000
+/** What is asked only of what Mamoru has kept, and is waited for with something off on the page. */
+const KEPT_LIMIT_MS = 20_000
 
 async function request<T>(path: string, init?: RequestInit, limitMs = REQUEST_LIMIT_MS): Promise<T> {
   noteApproval(path, typeof init?.body === 'string' ? init.body : undefined)
@@ -379,14 +381,14 @@ export const httpClient: ApiClient = {
   activatePrepare: (k) => post<OwnerTxToSign>(acct(k, 'activate/prepare')),
   activate: (k, sig) => sendOp(acct(k, 'activate'), sig, 'activate'),
   // otto/mamoru#680: the Worker asks the operator for 15 s at most (ASK_TIMEOUT_MS).
-  approval: (k, prepareId) => request<unknown>(acct(k, 'approval'), { method: 'POST', body: JSON.stringify({ prepareId }) }, 20_000),
+  approval: (k, prepareId) => request<unknown>(acct(k, 'approval'), { method: 'POST', body: JSON.stringify({ prepareId }) }, KEPT_LIMIT_MS),
   withdrawAssets: (k) => request<{ assets: { asset: WithdrawAsset; available: boolean; reason?: string }[] }>(acct(k, 'withdraw-assets')),
   transferPrepare: (k, body) => transferPrepareValidated(acct(k, 'transfer/prepare'), body),
   transfer: (k, sig) => sendOp(acct(k, 'transfer'), sig, 'transfer'),
   stopPrepare: (k) => post<OwnerTxToSign>(acct(k, 'stop/prepare')),
   stop: (k, sig) => sendOp(acct(k, 'stop'), sig, 'exit'),
   renewPrepare: (k) => post<OwnerTxToSign>(acct(k, 'renew/prepare')),
-  strategy: (k) => request<StrategyView>(acct(k, 'strategy')),
+  strategy: (k) => request<StrategyView>(acct(k, 'strategy'), undefined, KEPT_LIMIT_MS),
   strategyKeep: (k) => post<StrategyView>(acct(k, 'strategy/keep')),
   strategyChallenge: (k, choice) => post<StrategyChallenge>(acct(k, 'strategy/challenge'), choice),
   strategyChoose: (k, body) => post<StrategyView>(acct(k, 'strategy'), body),

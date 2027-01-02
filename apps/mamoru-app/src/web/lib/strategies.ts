@@ -107,8 +107,6 @@ export const strategiesCopy = {
   sent: 'New strategy',
   /** On the choice, for the one the account already runs. */
   current: 'Your strategy now',
-  /** And for the one whose transaction is not on chain yet. */
-  confirming: 'Waiting to confirm',
   /** After an answer that did not say, or one that says it is too late (ST-03). */
   unsure: 'Mamoru did not answer. Your choice may have gone through.',
   unsaved: 'Your approval went through, but your choice does not show yet.',

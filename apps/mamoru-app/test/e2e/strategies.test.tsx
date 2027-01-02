@@ -88,7 +88,7 @@ describe('the scenes', () => {
   test('choice: the strategy in force is no change to go on with', () => {
     const { html } = at({ initial: { scene: 'choose', pick: 'vault' }, current: 'vault' })
     expect(html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*><span class="k-f">Your strategy now</)
-    expect(at({ initial: { scene: 'choose', pick: 'mix' }, next: 'mix' }).html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*><span class="k-f">Waiting to confirm</)
+    expect(at({ initial: { scene: 'choose', pick: 'mix' }, next: 'mix' }).html).toMatch(/<button type="submit"[^>]*disabled=""[^>]*><span class="k-f">Mamoru is making the change</)
     expect(at({ initial: { scene: 'choose', pick: 'mix' }, current: 'vault' }).html).toMatch(/<button type="submit" class="k" data-testid="strategies-continue"><span class="k-f">Continue</)
   })
   test('it goes back to where it was opened', () => {

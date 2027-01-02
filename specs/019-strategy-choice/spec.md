@@ -126,9 +126,8 @@ owner picks another.
   between the hold and the prompt. A hold belongs to what is on screen: another transaction, renewed under it, lets go of it.
   A refusal shows there, with its reason, before anything is signed. Once an approval was answered the app shows the strategy the Worker
   has when it is read again, never what was signed (ST-13b for the time before that). When the answer was lost, or that read failed, nothing else can be
-  approved, from this stage or one opened again, until the owner checks and it is read. The choice of a transaction is kept
-  also when nobody could say whether it left, so that one is done when the history or the account shows it, and called off
-  when neither does after a minute. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
+  approved, from this stage or one opened again, until it is read: when the owner checks, and by itself while the app is open. It is done
+  when the strategy, the history or the account shows it, and called off when none of them does after a minute. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
   and the app says how it ended. The review of the first `70 / 30` lists what its transaction does, says in plain sight when
   it ends a pause of a guardian, and offers nothing to sign when the operator did not say either.
 - **ST-13b** An exception to "what is shown is what the Worker answers", of 1 January 2027. The owner's rule of that day is that the
@@ -137,7 +136,9 @@ owner picks another.
   stage goes to its close, the notice is gone, and Positions has its name and says what it says after the answer, that the change
   is being made or that the approval waits to confirm. It is not in force yet: no money is counted as placed there and no share
   changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
-  that is still open goes back to the review. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and
+  that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
+  says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
+  owner closes it, approves again or reads it in the stage. An answer is waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and
   History one line has the name of the new strategy, so that it is plain why. Stop does not wait.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy

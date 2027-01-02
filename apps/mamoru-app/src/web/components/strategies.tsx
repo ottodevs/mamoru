@@ -62,7 +62,7 @@ export type StrategiesProps = {
   after?: Record<StrategyId, Mix>
   /** The strategy in force, which is no change to choose again. */
   current?: StrategyId | null
-  /** The one whose transaction is not on chain yet. */
+  /** The one whose approval is being sent, or whose transaction is not on chain yet. */
   next?: StrategyId | null
   /** What was signed is on its way: closing no longer stops it. */
   sending?: boolean
@@ -323,7 +323,7 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
         </div>
         <div className="sg-foot">
           <Key type="submit" disabled={same} data-testid="strategies-continue">
-            {first ? copy.choose.first : !same ? copy.choose.go : pick === inForce ? copy.current : copy.confirming}
+            {first ? copy.choose.first : !same ? copy.choose.go : pick === inForce ? copy.current : copy.row.moving}
           </Key>
           {onKeep ? (
             <button

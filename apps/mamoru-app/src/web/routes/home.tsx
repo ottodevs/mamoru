@@ -2748,7 +2748,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           note(
             'strategy',
             <span className="flex flex-wrap items-center justify-between gap-3" role="status">
-              <span className="text-[0.85rem]">{unsaid.message}</span>
+              <span className="text-[0.85rem]">{maskText(unsaid.message)}</span>
               {unsaid.state === 'refused' ? (
                 <span className="flex gap-2">
                   {canChooseNow ? (
