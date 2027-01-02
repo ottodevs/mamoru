@@ -472,6 +472,11 @@ test('100% vault, refused with the stage closed: it stays on every tab as the on
     await expect(page.locator('.sign-band')).toHaveCount(0)
   }
   await page.getByTestId('strategy-change').click()
+  // It is of no matter to the other one.
+  await pick(page, 'mix')
+  await expect(approve(page)).toBeEnabled()
+  await expect(stage(page).getByRole('alert')).toHaveCount(0)
+  await page.getByTestId('strategies-back').click()
   await pick(page, 'vault')
   await expect(stage(page).getByRole('alert')).toHaveText(WHY)
   await expect(refused(page)).toHaveCount(0)

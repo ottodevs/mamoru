@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { StrategiesNotice, StrategyRow } from '../components/strategies-notice.tsx'
 import { Strategies } from '../components/strategies.tsx'
-import { STRATEGIES, strategiesCopy, type Mix, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
+import { STRATEGIES, strategiesCopy, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
 
 // otto/mamoru#617: the strategies stage with fixture data, in the component catalogue and, with VITE_FIXTURES=1, alone at
 // /dev/strategies. There, ?scene=choose&pick=mix opens it on one scene (strategies.pw.ts uses it). Nothing is signed or sent.
@@ -11,7 +11,7 @@ export const strategyNow: Mix = { vault: 5000, pools: 5000, bitcoin: 0, idle: 0 
 export const strategyVault: StrategyVault = { label: 'Morpho · Gauntlet USDC Prime', ratePct: 4.61 }
 
 const COSTS: Record<StrategyCost['state'], StrategyCost> = { ready: { state: 'ready', usdc: '1.84' }, loading: { state: 'loading' }, unavailable: { state: 'unavailable' } }
-/** `late`: what is signed is read once the page hears `bench-ready`. On `bench-cost` the cost is another one. `warn`: it comes with something to read first. */
+/** `late`: what is signed is read once the page hears `bench-ready`. On `bench-cost` the cost is another one, and on `bench-check` what is said of the approval is its detail. `warn`: it comes with something to read first. */
 type Bench = { scene: StrategyScene; pick?: StrategyId; cost: StrategyCost['state']; refuse?: boolean; vault?: StrategyVault; late?: boolean; warn?: boolean }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -23,10 +23,16 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
   const [asked, setAsked] = useState({ approvals: 0, aborted: 0, gesture: false })
   const [here, setHere] = useState(!start?.late)
   const [dearer, setDearer] = useState(false)
+  const [said, setSaid] = useState<StrategyCheck | null>(null)
   useEffect(() => {
     const more = () => setDearer(true)
+    const say = (e: Event) => setSaid((e as CustomEvent<StrategyCheck>).detail)
     window.addEventListener('bench-cost', more)
-    return () => window.removeEventListener('bench-cost', more)
+    window.addEventListener('bench-check', say)
+    return () => {
+      window.removeEventListener('bench-cost', more)
+      window.removeEventListener('bench-check', say)
+    }
   }, [])
   useEffect(() => {
     if (here) return
@@ -65,7 +71,7 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
         now={strategyNow}
         vault={bench?.vault ?? strategyVault}
         cost={dearer && cost === 'ready' ? { state: 'ready', usdc: '2.10' } : COSTS[cost]}
-        check={here ? { state: 'ready', of: 'bench', ...(bench?.warn ? { warning: strategiesCopy.review.pauseEnds } : {}) } : { state: 'loading' }}
+        check={said ?? (here ? { state: 'ready', of: 'bench', ...(bench?.warn ? { warning: strategiesCopy.review.pauseEnds } : {}) } : { state: 'loading' })}
         onRetry={() => {
           setCost('loading')
           setTimeout(() => setCost('ready'), 900)

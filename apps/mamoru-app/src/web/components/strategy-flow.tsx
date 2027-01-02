@@ -135,7 +135,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
   const ready = (a: Asked): StrategyCheck => ({ state: 'ready', of: a.of, ...('tx' in a ? { terms: a.terms, ...(a.pauseEnds ? { warning: copy.review.pauseEnds } : {}) } : {}) })
   const shown = ((): StrategyCheck => {
     // otto/mamoru#682: what the owner had to do is done once it is signed. If it is refused or lost, the review is back and says it.
-    if (pending?.state === 'done' || (pending?.state === 'sending' && (review === null || pending.strategy === review))) return { state: 'taken', approval: pending.at }
+    if (pending?.state === 'done' || (pending?.state === 'sending' && pending.strategy === review)) return { state: 'taken', approval: pending.at }
     if (signing) return ready(signing)
     if (pending?.state === 'refused') return { state: 'refused', message: pending.message, approval: pending.at }
     if (lost) return reading ? { state: 'loading' } : { state: 'refused', message: lostLine(lost), ...(isOver(lost) ? {} : { unsure: true }) }

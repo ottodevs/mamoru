@@ -6,9 +6,9 @@ export type StrategyId = 'vault' | 'mix'
 export const STRATEGIES: readonly StrategyId[] = ['vault', 'mix']
 export type StrategyScene = 'intro' | 'choose' | 'review' | 'done'
 
-/** What the change costs (swaps and network fees). Without a figure there is nothing to approve (ST-13). */
 /** The tab under the stage, which is where it goes back to. */
 export type StageFrom = 'portfolio' | 'positions' | 'history'
+/** What the change costs (swaps and network fees). Without a figure there is nothing to approve (ST-13). */
 export type StrategyCost = { state: 'loading' } | { state: 'ready'; usdc: string } | { state: 'unavailable' }
 
 /**
