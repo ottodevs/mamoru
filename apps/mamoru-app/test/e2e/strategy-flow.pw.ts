@@ -692,6 +692,46 @@ test('the strategy under review is chosen on another device: it is the one in fo
   expect(await prompts(page)).toHaveLength(0)
 })
 
+// That one was there before the approval, so it does not take its place: what the person approved was refused, and they hear it.
+for (const deaf of [false, true])
+  test(`100% vault is chosen on another device while the first 70 / 30 is read, which is then refused, and the stage closed before its answer is checked${deaf ? ', which cannot be' : ''}: Home says why`, async ({ page }) => {
+    test.setTimeout(60_000)
+    const world = (w: { deaf: boolean } | 'vault') =>
+      page.evaluate((w) => {
+        const { strategyWorld } = window as unknown as World
+        if (w === 'vault') strategyWorld.elsewhere(w)
+        else strategyWorld.deaf = w.deaf
+      }, w)
+    await page.clock.install()
+    await open(page, 'slowno&late=approval:3000&lost=never')
+    await tab(page, 'Positions')
+    await page.getByTestId('strategy-change').click()
+    await pick(page, 'mix')
+    await expect(approve(page)).toBeEnabled()
+    const reads = async () => (await calls(page)).filter((c) => c === 'strategy').length
+    const before = await reads()
+    await world('vault')
+    // The strategy is read each minute.
+    await page.clock.fastForward('01:01')
+    await expect.poll(reads).toBeGreaterThan(before)
+    await hold(page)
+    await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+    await world({ deaf: true })
+    // Refused, and the strategy is being read: no time goes by until the stage is closed.
+    await expect.poll(async () => (await calls(page)).slice(-2), { intervals: [50] }).toEqual(['move', 'strategy'])
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 300)))
+    await page.getByTestId('strategies-finish').click()
+    await world({ deaf })
+    await page.clock.resume()
+    await expect(stage(page)).toHaveCount(0)
+    if (deaf) await expect(refused(page)).toContainText(UNSURE, { timeout: 10_000 })
+    await world({ deaf: false })
+    await expect(refused(page)).toContainText(WHY, { timeout: 25_000 })
+    await expect(page.getByText(WHY)).toHaveCount(1)
+    await expect(row(page)).toContainText('100% vault')
+    expect(await prompts(page)).toHaveLength(1)
+  })
+
 test('the stage goes by itself while it is being sent, and then it is refused: Home says why, and the stage is not back', async ({ page }) => {
   await open(page, 'slowno&late=approval:8000')
   await signedHere(page, 'vault')

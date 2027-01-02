@@ -124,13 +124,13 @@ describe('the first 70 / 30', () => {
     for (const closed of [false, true]) {
       const stage = new AbortController()
       let known: (v: unknown) => void = () => undefined
-      const { result } = await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE, { signal: stage.signal, came: () => new Promise((r) => (known = r)) })
+      const { result } = await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE, { before: 3, signal: stage.signal, came: () => new Promise((r) => (known = r)) })
       expect(result).toMatchObject({ lost: true, message: lostCopy.checking('strategy') })
       if (closed) stage.abort()
       known({ state: 'never' })
       await new Promise((r) => setTimeout(r, 5))
       // Closed over it: Home says that it was not sent.
-      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, op: P0, message: 'said PAUSE_STATE_CHANGED' }, []])
+      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, op: P0, newestWhenSigned: 3, message: 'said PAUSE_STATE_CHANGED' }, []])
       pendingApproval.set('k', null)
       for (const l of lostSends.get('k')) lostSends.drop(l.id)
     }

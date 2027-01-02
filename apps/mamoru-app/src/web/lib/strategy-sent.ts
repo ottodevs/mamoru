@@ -16,10 +16,11 @@ import { idOf, strategyNow } from './strategy-choice.ts'
 export type Which = { strategy: StrategyId } & ({ op: string; before?: undefined } | { op?: undefined; before: number })
 /**
  * On its way, done, refused, or with an answer nobody could read (`since`: when that was known; `why`: it was a refusal, and the strategy could not be
- * read after it). `at`: when it left, by this device's clock, which tells one approval from another.
+ * read after it). `at`: when it left, by this device's clock, which tells one approval from another. `newestWhenSigned`: of a transaction, the newest choice
+ * that the page had when it was signed (0: none), which says what an answer that refused it is over by, and never which choice is its own.
  * A refusal with `line` is one that the history says on Home by itself, with the way to approve it again.
  */
-export type Pending = Which & { at: number } & (
+export type Pending = Which & { at: number; newestWhenSigned?: number } & (
   | { state: 'sending' }
   | { state: 'done' }
   | { state: 'refused'; message: string; line?: string }
@@ -149,12 +150,14 @@ function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: 
   const op = ops.find((o) => o.prepareId === p.op)
   const failed = op?.state === 'failed'
   if (p.state === 'done' && !failed) return p
-  if (view && chosenSince({ prepareId: p.op }, view.choices)) return null
-  const its = { strategy: p.strategy, at: p.at, op: p.op }
-  const at = strategyNow(view, f, ops, now)
-  const there = (at.strategy ?? at.next) === p.strategy
   // The history counts more than what was answered.
   const why = p.state === 'unsure' && !op ? p.why : undefined
+  // One that was refused is over by a choice that the page did not have when it was signed: one made while it was read is why it was refused, and nobody has said so yet.
+  const had = !op && (p.state === 'refused' || why !== undefined) ? p.newestWhenSigned : undefined
+  if (view && (had === undefined ? chosenSince({ prepareId: p.op }, view.choices) : view.choices.some((c) => idOf(c) !== 'mix' && c.id > had))) return null
+  const its = { strategy: p.strategy, at: p.at, op: p.op, ...(p.newestWhenSigned === undefined ? {} : { newestWhenSigned: p.newestWhenSigned }) }
+  const at = strategyNow(view, f, ops, now)
+  const there = (at.strategy ?? at.next) === p.strategy
   // This one did not run, and 70 / 30 is in force or on its way all the same: by another one.
   if (there && (failed || p.state === 'refused' || why !== undefined)) return null
   if (failed) {
