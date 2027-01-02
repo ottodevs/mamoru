@@ -222,8 +222,8 @@ const vsIdleKey = (accountKey: string, session: SessionView) => vsIdleQuery({ vs
 
 /** Of the session: whose it is and what its page shows. By name, so a field that comes later is not kept by itself. */
 function sessionKept(s: SessionView): SessionView {
-  const { accountKey, sleeves, depositFirst, userReport, stoppedInBand, settingsMenu, withdrawTiers, vsBenchmarks, accountSecurity, recoveryKitCopy, recoveryAlertBanner, guardianRecovery, strategies } = s
-  return { userId: '', accountKey, sleeves, depositFirst, userReport, stoppedInBand, settingsMenu, withdrawTiers, vsBenchmarks, accountSecurity, recoveryKitCopy, recoveryAlertBanner, guardianRecovery, strategies }
+  const { accountKey, sleeves, depositFirst, userReport, settingsMenu, withdrawTiers, vsBenchmarks, accountSecurity, recoveryKitCopy, recoveryAlertBanner, guardianRecovery, strategies } = s
+  return { userId: '', accountKey, sleeves, depositFirst, userReport, settingsMenu, withdrawTiers, vsBenchmarks, accountSecurity, recoveryKitCopy, recoveryAlertBanner, guardianRecovery, strategies }
 }
 
 /**

@@ -34,6 +34,8 @@
 /* otto/mamoru#682: what is on its way, in the place of that line; the status line that would say the same is not seen, and keeps its room. */
 .tab-doing .progress-dot { display: inline-block; margin-right: 10px; vertical-align: .1em; }
 .hush { visibility: hidden; }
+/* otto/mamoru#692: where the money would be, when it could not be read. */
+.no-read { margin: 28px 0 0; max-width: 36rem; font-size: 1.05rem; line-height: 1.5; }
 @media (max-width: 759px) {
   .tab-head { flex-direction: column; align-items: stretch; gap: 18px; margin-top: 8px; }
   .tab-head + .panel-v2, .tab-history > .panel-v2 { margin-top: 24px; }

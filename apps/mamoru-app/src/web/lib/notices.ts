@@ -6,10 +6,10 @@ import { withdrawalLine } from './ops.ts'
 import { strategiesCopy, type StrategyId } from './strategies.ts'
 
 /**
- * What holds the band. `failed`: an approval did not go through, was not sent or could not be checked; `signature`: the engine waits for the owner;
- * `backup`: only the passkey backup is left to tick.
+ * What holds the band. `failed`: an approval did not go through, was not sent or could not be checked; `over`: the account holds more than Mamoru
+ * starts with; `signature`: the engine waits for the owner; `backup`: only the passkey backup is left to tick.
  */
-export type HomeNotice = 'recovery' | 'failed' | 'signature' | 'security' | 'strategies' | 'backup'
+export type HomeNotice = 'recovery' | 'failed' | 'over' | 'signature' | 'security' | 'strategies' | 'backup'
 
 /** Who holds the account is the question: others do already, or a recovery waits. Nothing is signed before that is read. */
 export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?.known && (sec.reason === 'held-by-others' || sec.reason === 'unknown-module' || !!sec.recoveryWaiting)
@@ -17,24 +17,25 @@ export const ownersFirst = (sec: AccountSecurity | undefined): boolean => !!sec?
 /**
  * A recovery someone started comes first: it has a date and the owner can still cancel it. So does an account that ended with
  * owners Mamoru does not know: nobody is asked to sign on it before they read that. Then what the owner approved and came to nothing
- * (otto/mamoru#682): they think it is done, and it can be closed. Then a signature, without which the engine
- * does nothing. Then the account's security, and only once that is settled the choice of a strategy.
+ * (otto/mamoru#682): they think it is done, and it can be closed. Then the limit, as nothing starts over it (otto/mamoru#692). Then a signature,
+ * without which the engine does nothing. Then the account's security, and only once that is settled the choice of a strategy.
  *
  * Security is settled at level 2 (a second signer and a recovery method), or with a second signer where the recovery cannot
  * be set up yet: a notice nobody can act on would keep the strategy out for good. A guardian nobody knows can always be removed. Never while the owners were not read.
  *
- * otto/mamoru#634: `null` is "not read yet". What comes after it in this order waits, or it would show for a moment and leave. Two do not: a signature,
- * as the engine waits for it and a history may take long, and a guardian nobody knows.
+ * otto/mamoru#634: `null` is "not read yet". What comes after it in this order waits, or it would show for a moment and leave. Three do not: the limit
+ * and a signature, as the engine waits for them and a history may take long, and a guardian nobody knows.
  */
-export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; failed: boolean | null; signature: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
+export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: boolean; failed: boolean | null; over: boolean | null; signature: boolean | null; strategies: boolean | null; /** The account can add a recovery method now. */ recoveryOffered: boolean }): HomeNotice | null {
   if (o.recovery) return 'recovery'
   const { sec } = o
   if (ownersFirst(sec)) return 'security'
   if (o.failed) return 'failed'
+  if (o.over) return 'over'
   if (o.signature) return 'signature'
   if (!sec?.known) return null
   if (sec.reason === 'unknown-guardian') return 'security'
-  if (o.failed === null || o.signature === null) return null
+  if (o.failed === null || o.over === null || o.signature === null) return null
   if (sec.level === 0 || (sec.level === 1 && (!sec.secondSigner || o.recoveryOffered))) return 'security'
   if (o.strategies === null) return null
   if (o.strategies) return 'strategies'
@@ -54,7 +55,19 @@ export const failuresInOrder = <L extends Pick<LostSend, 'state' | 'at' | 'overA
 
 const KEPT = 20
 const closedKey = (accountKey: string): string => `mamoru:closed:${accountKey}`
-/** What did not go through and whose notice was closed, by its operation: in this browser, so it is not back at the next visit. */
+const keep = (accountKey: string, ids: readonly string[]): void => {
+  try {
+    localStorage.setItem(closedKey(accountKey), ids.slice(-KEPT).join(' '))
+  } catch {
+    // Blocked: closed for as long as the page lives.
+  }
+}
+/** The notice of an account over the limit, as it is closed. */
+export const OVER = 'over'
+/**
+ * The notices that were closed, in this browser, so they are not back at the next visit: what did not go through by its operation, a stopped account
+ * by its Stop, and one over the limit for as long as it is over it. No amount is kept.
+ */
 export const closedNotices = {
   get: (accountKey: string): readonly string[] => {
     try {
@@ -63,13 +76,9 @@ export const closedNotices = {
       return []
     }
   },
-  add: (accountKey: string, opId: string): void => {
-    try {
-      localStorage.setItem(closedKey(accountKey), [...closedNotices.get(accountKey).filter((id) => id !== opId), opId].slice(-KEPT).join(' '))
-    } catch {
-      // Blocked: closed for as long as the page lives.
-    }
-  },
+  add: (accountKey: string, id: string): void => keep(accountKey, [...closedNotices.get(accountKey).filter((x) => x !== id), id]),
+  /** It is not so any more: if it is again, it is said again. */
+  forget: (accountKey: string, id: string): void => keep(accountKey, closedNotices.get(accountKey).filter((x) => x !== id)),
 }
 
 /** One that is checked for longer than this says what there is to do meanwhile. */
@@ -86,4 +95,25 @@ export function onItsWay(o: { history: boolean; out: OpView | null; asked: strin
     return l ? (now - l.at < LASTS_MS ? lostCopy.checking : lostCopy.still)(l.kind) : null
   }
   return rows(o.out && withdrawalLine(o.out)) ?? check('transfer') ?? rows(o.asked) ?? check('exit', 'activate') ?? (o.strategy && strategiesCopy.sent(strategiesCopy.of[o.strategy].name)) ?? check('strategy') ?? check()
+}
+
+/** `going`: something is on its way, or looked for. `state`: how the account is, with nothing going on. `age`: how old the figures are. */
+export type HomeLine = { text: string; kind: 'going' | 'state' | 'age' }
+export const lineCopy = {
+  down: 'Mamoru is not answering. Retrying.',
+  over: (amount: string) => `Withdraw ${amount} USDC to start Mamoru.`,
+  below: (amount: string) => `Add ${amount} USDC to start Mamoru.`,
+  stopped: 'Mamoru is stopped.',
+}
+/**
+ * otto/mamoru#692: the line under the title, one thing at a time. Nothing else says that Mamoru does not answer, nor how old the figures are. Then what
+ * is on its way: what the owner approved, and the money that Mamoru moves. Last how the account is: what it lacks to start, or that it is stopped.
+ */
+export function homeLine(o: { down: boolean; old: string | undefined; way: string | null; /** Between the owner's accounts on two networks. */ between: string | null; /** What it takes to start. */ needs: string | null; stopped: boolean }): HomeLine | null {
+  if (o.down) return { text: lineCopy.down, kind: 'going' }
+  if (o.old !== undefined) return { text: o.old, kind: 'age' }
+  const going = o.way ?? o.between
+  if (going !== null) return { text: going, kind: 'going' }
+  const state = o.needs ?? (o.stopped ? lineCopy.stopped : null)
+  return state === null ? null : { text: state, kind: 'state' }
 }

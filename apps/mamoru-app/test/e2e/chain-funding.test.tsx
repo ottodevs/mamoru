@@ -56,19 +56,19 @@ async function home(funding: FundingView) {
 }
 
 describe('Home on a balance read from chain', () => {
-  test('the balance shows as live (idle + positions), the notice is up, every action is off', async () => {
+  test('the balance shows as live (idle + positions), the line says that Mamoru does not answer, every action is off', async () => {
     const { text, html } = await home(fromChain)
     expect(text).toContain('23.00')
-    expect(text).toContain('23.00 USDC Read from your account vs. idle')
+    // otto/mamoru#692: no box: what the total is made of is said beside it.
+    expect(text).toContain('23.00 USDC Your money stays in your account. Positions are from 40 min ago, without fees not yet settled. vs. idle')
+    expect(html).not.toMatch(/class="(?:wc-note|card)"/)
     // the live mark does not call it Live (#255: it says so in its label, no words on the page), and the engine is promised nothing
     expect(html).toContain('aria-label="Read from your account, updated')
     expect(html).not.toContain('aria-label="Live,')
-    expect(text).toContain('Mamoru is not answering, so actions are paused.')
-    expect(text).toContain('positions Mamoru recorded 40 min ago')
+    expect(text.match(/Mamoru is not answering\. Retrying\./g)?.length).toBe(3)
     // live, not a "past" reading
     expect(html).not.toContain('tr-tv past')
     expect(text).not.toContain('Last reading')
-    expect(text).not.toContain('Mamoru cannot read your account right now.')
     // Add and Withdraw off
     expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
     expect(html).toMatch(/data-testid="withdraw-button"[^>]*disabled/)
@@ -84,8 +84,7 @@ describe('Home on a balance read from chain', () => {
   test('positions not read: idle money only, said so, no Working card, no rates, never "nothing placed"', async () => {
     const { text } = await home(idleOnly)
     expect(text).toContain('3.00')
-    expect(text).toContain('Idle money only, positions not read')
-    expect(text).toContain('Positions could not be read')
+    expect(text).toContain('Your money stays in your account. Positions could not be read, so this total may be short.')
     expect(text).not.toContain('Working capital')
     expect(text).not.toContain('Nothing in a position right now')
     expect(text).not.toContain('Start allocation')

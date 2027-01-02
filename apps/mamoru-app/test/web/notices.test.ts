@@ -1,11 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import type { OpView } from '@mamoru/domain'
+import type { MoneyInFlight, OpView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { accountSecurity } from '@mamoru/account/security'
+import { betweenLine } from '../../src/web/components/money-map.tsx'
 import type { LostSend } from '../../src/web/lib/lost-answer.ts'
-import { closedNotices, failuresInOrder, homeNotice, LASTS_MS, onItsWay, type HomeNotice } from '../../src/web/lib/notices.ts'
+import { closedNotices, failuresInOrder, homeLine, homeNotice, LASTS_MS, lineCopy, onItsWay, OVER, type HomeNotice } from '../../src/web/lib/notices.ts'
 
-// otto/mamoru#682: never two notices at once. What needs the person is the one notice, in one order; what is only on its way is a line.
+// otto/mamoru#682, #692: never two notices at once. What needs the person is the one notice, in one order; what is only on its way, and how the account
+// is, is the line under the title, one thing at a time too.
 
 const SIGNER = '0x5a7e000000000000000000000000000000000001'
 const OTHER = '0x5a7e000000000000000000000000000000000002'
@@ -16,6 +18,7 @@ const ORDER = [
   ['a recovery that waits', 'recovery'],
   ['signers Mamoru does not know', 'security'],
   ['what did not go through', 'failed'],
+  ['more than Mamoru starts with', 'over'],
   ['a signature', 'signature'],
   ['a guardian Mamoru does not know', 'security'],
   ['the security of the account', 'security'],
@@ -52,6 +55,7 @@ function at(...on: What[]): string | null {
     sec,
     recovery: has('a recovery that waits'),
     failed: has('what did not go through'),
+    over: has('more than Mamoru starts with'),
     signature: has('a signature'),
     strategies: has('the choice of a strategy'),
     recoveryOffered: true,
@@ -66,6 +70,7 @@ describe('the one notice', () => {
       'a recovery that waits': 'recovery',
       'signers Mamoru does not know': 'security: held-by-others',
       'what did not go through': 'failed',
+      'more than Mamoru starts with': 'over',
       'a signature': 'signature',
       'a guardian Mamoru does not know': 'security: unknown-guardian',
       'the security of the account': 'security: no-second-signer',
@@ -148,6 +153,43 @@ describe('what is only on its way', () => {
   })
 })
 
+describe('the line under the title', () => {
+  const none = { down: false, old: undefined, way: null, between: null, needs: null, stopped: false }
+  /** In the order in which they are said. */
+  const LINES = [
+    ['Mamoru does not answer', { down: true }, 'Mamoru is not answering. Retrying.', 'going'],
+    ['how old the figures are', { old: 'Last reading 40 min ago' }, 'Last reading 40 min ago', 'age'],
+    ['what the owner approved', { way: 'Mamoru is starting.' }, 'Mamoru is starting.', 'going'],
+    ['money between two networks', { between: '30.00 USDC moving from Base to Monad.' }, '30.00 USDC moving from Base to Monad.', 'going'],
+    ['what it takes to start', { needs: lineCopy.below('13.07') }, 'Add 13.07 USDC to start Mamoru.', 'state'],
+    ['a stopped account', { stopped: true }, 'Mamoru is stopped.', 'state'],
+  ] as const satisfies readonly (readonly [string, Partial<Parameters<typeof homeLine>[0]>, string, string])[]
+  test('nothing to say: the page keeps its own line', () => expect(homeLine(none)).toBeNull())
+  for (const [i, [name, o, text, kind]] of LINES.entries())
+    test(`${name}: said alone, and before all that come after it`, () => {
+      expect(homeLine({ ...none, ...o })).toEqual({ text, kind })
+      for (const [, then] of LINES.slice(i + 1)) expect(homeLine({ ...none, ...then, ...o })).toEqual({ text, kind })
+      expect(homeLine({ ...none, ...Object.assign({}, ...LINES.slice(i).map(([, x]) => x)) })).toEqual({ text, kind })
+    })
+})
+
+describe('money between two networks, in one line', () => {
+  const hop = (patch: Partial<MoneyInFlight> = {}): MoneyInFlight => ({ id: 'b1', kind: 'cctp', from: 8453, to: 143, recipient: '0x5a7e000000000000000000000000000000000001', amountUsdc: '30000000', stage: 'burned', feeUsdc: '0', finality: 'standard', ...patch })
+  test('the sum of what goes the same way, and only of what is still on its way', () => {
+    expect(betweenLine([], null)).toBeNull()
+    expect(betweenLine([hop()], null)).toBe('30.00 USDC moving from Base to Monad.')
+    expect(betweenLine([hop(), hop({ id: 'b2', amountUsdc: '12500000' })], null)).toBe('42.50 USDC moving from Base to Monad.')
+    expect(betweenLine([hop(), hop({ id: 'b2', from: 143, to: 8453, amountUsdc: '5000000' })], null)).toBe('30.00 USDC moving from Base to Monad.')
+    expect(betweenLine([hop({ stage: 'minted' }), hop({ id: 'b2', stage: 'failed' })], null)).toBeNull()
+    expect(betweenLine([hop({ stage: 'minted' }), hop({ id: 'b2', from: 143, to: 8453, amountUsdc: '5000000' })], null)).toBe('5.00 USDC moving from Monad to Base.')
+  })
+  test('one that is late first, whoever says so, and none that arrived', () => {
+    expect(betweenLine([hop(), hop({ id: 'b2', from: 143, to: 8453, stuckAt: 'x' })], null)).toBe('Your move to Base is taking longer.')
+    expect(betweenLine([hop()], 143)).toBe('Your move to Monad is taking longer.')
+    expect(betweenLine([hop({ stage: 'minted', stuckAt: 'x' })], null)).toBeNull()
+  })
+})
+
 describe('a notice that was closed', () => {
   const was = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const give = (value: unknown) => Object.defineProperty(globalThis, 'localStorage', { configurable: true, value })
@@ -162,6 +204,11 @@ describe('a notice that was closed', () => {
       expect([closedNotices.get(K), closedNotices.get('other')]).toEqual([['own-8-transfer', 'own-7-renew'], []])
       for (let i = 10; i < 60; i++) closedNotices.add(K, `own-${i}-exit`)
       expect([closedNotices.get(K).length, closedNotices.get(K).at(-1)]).toEqual([20, 'own-59-exit'])
+      // What is not so any more is said again when it is.
+      closedNotices.add(K, OVER)
+      closedNotices.forget(K, OVER)
+      closedNotices.forget('other', OVER)
+      expect([closedNotices.get(K).length, closedNotices.get(K).at(-1), closedNotices.get('other')]).toEqual([19, 'own-59-exit', []])
       const no = () => {
         throw new Error('blocked')
       }

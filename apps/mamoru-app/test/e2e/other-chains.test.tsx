@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { BridgeStatus, exact, fundsElsewhere, movable, convertible, OtherChainNotice, otherChainCopy, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
+import { BridgeStatus, exact, fundsElsewhere, movable, convertible, OtherChainNotice, otherChainCopy, startsFromEthereum, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
@@ -117,6 +117,44 @@ describe('wrong-network notice (#117)', () => {
       expect(withL1.html).toContain('data-testid="other-chain"')
       expect(withL1.html.replace(NOTICE, '')).toBe(without.html)
       expect(withL1.html).not.toContain('data-testid="over-cap"')
+    }
+  })
+})
+
+describe('an account that starts with what is on Ethereum (otto/mamoru#692)', () => {
+  test('from 20 USDC there, which the one approval brings; not with less, with ETH alone, on another network or unread', () => {
+    const arbitrum = view([{ chainId: 42161, name: 'Arbitrum', status: 'observed', block: 1, usdc: '50000000', eth: '0', observedAt: at }])
+    const unread = view([{ chainId: 1, name: 'Ethereum', status: 'not_observed', observedAt: at }])
+    expect([eth('20000000'), eth('19999999'), eth('0', '1000000000000000000'), arbitrum, unread, undefined].map(startsFromEthereum)).toEqual([true, false, false, false, false, false])
+  })
+  const small: FundingView = { ...fixtureFunding, usdc: '6930000', active: false, deployed: false, overCap: null, deployMinUsdc: '20000000' }
+  const home = async (chains: OtherChainsView, offered: boolean) => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    qc.setQueryData(queryKeys.config, fixtureConfig)
+    qc.setQueryData(queryKeys.session, fixtureSession)
+    qc.setQueryData(queryKeys.pools, poolsResponse)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), small)
+    qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops: [] })
+    qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), chains)
+    qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered })
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+    await router.load()
+    return render(
+      <ApiContext.Provider value={fixtureClient}>
+        <QueryClientProvider client={qc}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </ApiContext.Provider>,
+    )
+  }
+  test('Start is there although Base has less than it takes, and nobody is asked to add more', async () => {
+    const { html, text } = await home(onEthereum, true)
+    expect(html).toContain('data-testid="start"')
+    expect(text).not.toContain('USDC to start Mamoru')
+    for (const [chains, offered] of [[onEthereum, false], [eth('5000000'), true]] as const) {
+      const other = await home(chains, offered)
+      expect(other.html).not.toContain('data-testid="start"')
+      expect(other.text).toContain('Add 13.07 USDC to start Mamoru.')
     }
   })
 })

@@ -81,7 +81,7 @@ describe('the notice above the page', () => {
 })
 
 describe('one notice at a time (#616)', () => {
-  const quiet = { recovery: false, failed: false, signature: false, strategies: false, recoveryOffered: true }
+  const quiet = { recovery: false, failed: false, over: false, signature: false, strategies: false, recoveryOffered: true }
   const at = (sec: AccountSecurity | undefined, o: Partial<Parameters<typeof homeNotice>[0]> = {}) => homeNotice({ sec, ...quiet, ...o })
   const signerOnly = accountSecurity(status(1), true)
   const recoveryOnly = accountSecurity({ ...status(2), owners: [SIGNER], methods: { signing: 1, recovery: 1, ok: true } } as GuardianStatusJson, true)

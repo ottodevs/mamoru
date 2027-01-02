@@ -179,7 +179,7 @@ function BottomBarNav({ tabs, dots, inert, header }: { tabs: Tab[]; dots: TabDot
  * The header of a tab: its title and line on the left, ADD CAPITAL · WITHDRAW on the right (under it on a phone). The row
  * keeps one height on every tab, actions or not, so switching tabs moves nothing.
  */
-export function TabHead({ tab, actions = null, title, sub, doing, end = null }: {
+export function TabHead({ tab, actions = null, title, sub, doing, still = false, end = null }: {
   tab: Tab
   actions?: { onAdd: () => void; onWithdraw: (() => void) | null; addOff: boolean; withdrawOff: boolean; report?: ReactNode } | null
   /** otto/mamoru#520: the visitor's Portfolio greets instead of naming the tab. */
@@ -187,6 +187,8 @@ export function TabHead({ tab, actions = null, title, sub, doing, end = null }: 
   sub?: string
   /** otto/mamoru#682: what is on its way, in the place of `sub`: one line for the other, so nothing under it moves. Null: nothing now; left out where nothing ever is. */
   doing?: string | null
+  /** otto/mamoru#692: that line says how the account is, and nothing is going on: no dot beside it. */
+  still?: boolean
   /** otto/mamoru#520: the visitor's one action (OPEN ACCOUNT), where ADD CAPITAL · WITHDRAW sit for an owner. */
   end?: ReactNode
 }) {
@@ -200,7 +202,7 @@ export function TabHead({ tab, actions = null, title, sub, doing, end = null }: 
             <span className="tab-doing" role="status" data-testid="tab-doing">
               {doing ? (
                 <>
-                  <i className="progress-dot" aria-hidden="true" />
+                  {still ? null : <i className="progress-dot" aria-hidden="true" />}
                   {doing}
                 </>
               ) : null}

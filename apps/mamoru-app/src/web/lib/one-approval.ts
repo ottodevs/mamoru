@@ -36,8 +36,6 @@ export const oneApprovalCopy = {
   ethereumFailed: 'The Ethereum part did not go through. Nothing moved there. Base is approved and Mamoru runs there.',
   ethereumStopped: 'The Ethereum part was not signed. Base is approved and Mamoru runs there.',
   expired: 'That approval expired. Tap again to refresh it.',
-  done: 'Done. Mamoru starts on Base and brings what is on Ethereum to Base by itself.',
-  doneBase: 'Done. Mamoru starts on Base.',
 }
 
 /** What the approval says when the Ethereum part could not be prepared. Null: it is not needed now. */
@@ -123,6 +121,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     lostSends.dropNever(accountKey, 'activate')
     setBusy('preparing')
     setParts(null)
+    setFinished(false)
     try {
       const said = await beforeNext(api, qc, accountKey, 'activate')
       if (said) {

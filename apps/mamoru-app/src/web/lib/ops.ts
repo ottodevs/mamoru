@@ -226,6 +226,13 @@ export function activationLive(ops: OpView[]): boolean {
   return last !== undefined && (last.state === 'confirmed' || underWay(last))
 }
 
+/** An approval of Start that waits for the money to be there, with no end of its own. */
+export const waitsForMoney = (ops: readonly OpView[]): boolean => ops.some((o) => o.kind === 'activate' && o.code === 'ARMED' && underWay(o))
+
+/** What the account was last stopped by: its Stop, or, for one that Mamoru did not see, the Start that it ended. */
+export const stoppedBy = (ops: readonly OpView[]): string | null =>
+  ops.filter((o) => (o.kind === 'exit' || o.kind === 'activate') && o.state === 'confirmed').sort((a, b) => (ownSeq(b.opId) ?? -1) - (ownSeq(a.opId) ?? -1))[0]?.opId ?? null
+
 /** The account ran before and was stopped: a confirmed activation exists. */
 export function everStarted(ops: OpView[]): boolean {
   return ops.some((o) => owner(o) && o.kind === 'activate' && o.state === 'confirmed')

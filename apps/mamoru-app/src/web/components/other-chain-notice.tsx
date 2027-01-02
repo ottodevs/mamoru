@@ -42,6 +42,13 @@ export const movable = (c: Found) => c.chainId === BRIDGE_CHAIN_ID && BigInt(c.u
 export const CONVERT_MIN_WEI = 2_000_000_000_000_000n
 export const convertible = (c: Found) => c.chainId === BRIDGE_CHAIN_ID && BigInt(c.eth) >= CONVERT_MIN_WEI && !movable(c)
 
+/**
+ * otto/mamoru#692: with this much USDC there, one approval starts an account that has less than it takes on Base (the operator's MIN_SIBLING_DEPLOY_USDC).
+ * ETH there counts for the operator too, by a price that this app does not have: with that alone, Start waits for the rest on Base.
+ */
+export const START_ETHEREUM_USDC = 20_000_000n
+export const startsFromEthereum = (view: OtherChainsView | undefined): boolean => fundsElsewhere(view).some((c) => c.chainId === BRIDGE_CHAIN_ID && BigInt(c.usdc) >= START_ETHEREUM_USDC)
+
 export const otherChainCopy = {
   title: (c: Found) => `${amount(c)} at your address on ${c.name}, not on Base`,
   body: (c: Found, canMove = false) =>

@@ -63,16 +63,10 @@ const label = (busy: string | null, part: ApprovalPart | null, fallback: string)
  * here: once Base is approved the account is starting and Start's row goes away, but this screen stays until Ethereum.
  */
 export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow: OneApproval; title: string; startLabel: string; /** otto/mamoru#470: its place among the signatures waiting. */ pos?: BannerPos | null }) {
-  const cur = nextPart(flow.parts)
-  if (flow.finished) {
-    const both = flow.parts?.some((p) => p.part === 'ethereum' && p.signed)
-    return (
-      <section className="card" data-testid="start-done" role="status">
-        <span className="title">{both ? oneApprovalCopy.done : oneApprovalCopy.doneBase}</span>
-      </section>
-    )
-  }
-  const two = (flow.parts?.length ?? 0) > 1
+  // Approved whole, and asked for again: it did not start, so it is prepared anew.
+  const parts = flow.finished ? null : flow.parts
+  const cur = nextPart(parts)
+  const two = (parts?.length ?? 0) > 1
   // otto/mamoru#470: the NEEDS YOUR SIGNATURE band; SIGN prepares, then signs each part in turn (one passkey prompt per tap).
   const busy = flow.busy ? label(flow.busy, cur?.part ?? null, startLabel) : null
   return (
@@ -81,21 +75,21 @@ export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow
       approval="one"
       sentence={title}
       sub={two ? oneApprovalCopy.lead : signBannerCopy.oneTap}
-      onSign={() => void (flow.parts ? flow.approve() : flow.prepare())}
+      onSign={() => void (parts ? flow.approve() : flow.prepare())}
       busy={busy}
-      disabled={!!flow.parts && !cur}
+      disabled={!!parts && !cur}
       pos={pos}
-      btnTestid={flow.parts ? 'approve-part' : undefined}
+      btnTestid={parts ? 'approve-part' : undefined}
       btnPart={cur?.part}
     >
-      {flow.parts || flow.error ? (
+      {parts || flow.error ? (
         <span className="grid gap-3">
-          {flow.parts?.map((p) => (
+          {parts?.map((p) => (
             <PartBlock key={p.part} p={p} current={p === cur} />
           ))}
           {flow.note ? <span className="sub block" role="status">{flow.note}</span> : null}
           {flow.error ? <span className="err block">{flow.error}</span> : null}
-          {flow.parts?.[0]?.signed ? (
+          {parts?.[0]?.signed ? (
             <span className="flex">
               <button type="button" className="chipbtn" onClick={() => flow.skipRest()} disabled={flow.busy !== null}>
                 Later

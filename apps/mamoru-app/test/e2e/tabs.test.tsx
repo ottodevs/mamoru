@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { FundingView, OpView, SessionView } from '@mamoru/domain'
+import type { FundingView, OpView, RecoveryRequestView, SessionView } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
@@ -259,56 +259,62 @@ describe('notices about funds, a signature or a pending action are in the frame,
     const at = html.indexOf(`data-testid="${testid}"`)
     return at > -1 && at < html.indexOf('data-testid="tab-head"')
   }
-  test('money between networks: the MOVING note on every tab, Positions included, once', async () => {
-    for (const path of TABS) {
-      const { html } = await page(path, saved, moving())
-      expect(inFrame(html, 'frame-notes')).toBe(true)
-      expect(between(html, 'data-testid="frame-notes"', 'data-testid="tab-head"')).toContain('Moving')
-      expect(html.match(/class="wc-note-k">Moving</g)?.length).toBe(1)
+  // otto/mamoru#692: nobody has anything to do about it, so it is the line under the title, and a row that opens on Positions.
+  test('money between networks: the line on the tabs that have no row for it, and the row on Positions, once', async () => {
+    for (const path of ['/', '/positions', '/history']) {
+      const { html, text } = await page(path, saved, moving())
+      expect(inFrame(html, 'frame-notes')).toBe(false)
+      expect([path, text.includes('30.00 USDC moving from Base to Monad.'), html.match(/class="wc-note-k">Moving</g)?.length ?? 0]).toEqual([path, path !== '/positions', path === '/positions' ? 1 : 0])
     }
   })
-  test('a stuck crossing: its note on every tab', async () => {
+  test('a late one: the line says so, and Positions why', async () => {
     const { withStuckTransfer } = await import('../../src/web/fixtures/money.ts')
-    for (const path of TABS) expect(inFrame((await page(path, saved, withStuckTransfer('mint_budget'))).html, 'frame-notes')).toBe(true)
+    for (const path of ['/', '/positions', '/history']) {
+      const { html, text } = await page(path, saved, withStuckTransfer('mint_budget'))
+      expect(inFrame(html, 'frame-notes')).toBe(false)
+      expect([path, text.includes('Your move to Monad is taking longer.'), html.includes('data-testid="stuck-note"')]).toEqual([path, path !== '/positions', path === '/positions'])
+    }
   })
-  test('a token not priced yet: named in words on every tab, not behind an (i)', async () => {
+  test('a token not priced yet: in words beside the total, not behind an (i)', async () => {
     // An older view (no idle list) with cbBTC idle and no pool price to value it.
     const withCb: FundingView = { ...still(), money: undefined, idle: undefined, usdc: '2000000', cbbtc: '5000' }
-    for (const path of TABS) {
-      const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
-      await router.load()
-      const qc = client(saved, withCb)
-      qc.removeQueries({ queryKey: queryKeys.pools })
-      const { html, text } = paint(qc, router)
-      expect(inFrame(html, 'unpriced-note')).toBe(true)
-      expect(text).toContain('cbBTC not priced yet, not counted in the total.')
-    }
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+    await router.load()
+    const qc = client(saved, withCb)
+    qc.removeQueries({ queryKey: queryKeys.pools })
+    const { html, text } = paint(qc, router)
+    expect(text).toContain('cbBTC has no price yet, so it is not in this total.')
+    expect(html).not.toContain('class="wc-note"')
   })
-  test('a stopped account: the restart on every tab', async () => {
+  test('otto/mamoru#516: a stopped account is in the signature band on every tab, one restart; otto/mamoru#692: closed, it is the line, and Start is in Positions', async () => {
     const f = still()
     const stopped: FundingView = { ...f, active: false, positions: [], money: undefined }
-    const ops: OpView[] = [{ opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z' } as OpView]
+    const started = { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z' } as OpView
+    const ops: OpView[] = [{ opId: 'own-2-exit', kind: 'exit', state: 'confirmed', updatedAt: '2026-11-02T00:00:00.000Z' } as OpView, started]
+    const starts = (html: string) => html.match(/>Start allocation<\/button>/g)?.length ?? 0
     for (const path of TABS) {
-      const { html } = await page(path, saved, stopped, ops)
-      expect(inFrame(html, 'stopped-note')).toBe(true)
-      expect(html.match(/data-testid="restart"/g)?.length).toBe(1)
+      const { html, text } = await page(path, saved, stopped, ops)
+      expect(inFrame(html, 'stopped')).toBe(true)
+      expect(text).toContain('Needs your signature Mamoru is stopped. Your money stays in your account. One tap with your passkey. Sign Close')
+      expect([html.match(/data-testid="restart"/g)?.length, text.match(/Mamoru is stopped/g)?.length, starts(html)]).toEqual([1, 1, 0])
     }
-  })
-  test('otto/mamoru#516, flag stopped_in_signature_band: a stopped account is in the signature band on every tab, same text, one restart, no frame note', async () => {
-    const f = still()
-    const stopped: FundingView = { ...f, active: false, positions: [], money: undefined }
-    const ops: OpView[] = [{ opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z' } as OpView]
-    for (const path of TABS) {
-      const { html, text } = await page(path, { ...saved, stoppedInBand: true }, stopped, ops)
-      expect(html).toContain('data-testid="stopped"')
-      expect(html).not.toContain('data-testid="stopped-note"')
-      expect(text).toContain('Needs your signature Mamoru is stopped. Your money stays in your account. One tap with your passkey. Sign')
-      expect(html.match(/data-testid="restart"/g)?.length).toBe(1)
-      // The band sits above the tab's header, like every signature.
-      expect(html.indexOf('data-testid="stopped"')).toBeLessThan(html.indexOf('data-testid="tab-head"'))
+    // A running account: no band for it.
+    expect((await page('/', saved, still())).html).not.toContain('data-testid="stopped"')
+    const was = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    try {
+      // Closed for that Stop, and for no other one.
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => (k.startsWith('mamoru:closed:') ? 'own-2-exit' : null), setItem: () => {}, removeItem: () => {} } })
+      for (const path of ['/', '/positions', '/history']) {
+        const { html, text } = await page(path, saved, stopped, ops)
+        expect([path, html.includes('data-testid="restart"'), text.match(/Mamoru is stopped\./g)?.length, starts(html)]).toEqual([path, false, 1, path === '/positions' ? 1 : 0])
+      }
+      expect(starts((await page('/positions', { ...saved, readOnly: true }, stopped, ops)).html)).toBe(0)
+      const again = [{ ...ops[0]!, opId: 'own-4-exit' }, { ...started, opId: 'own-3-activate' }, ...ops]
+      expect((await page('/', saved, stopped, again)).html).toContain('data-testid="restart"')
+    } finally {
+      if (was) Object.defineProperty(globalThis, 'localStorage', was)
+      else delete (globalThis as { localStorage?: unknown }).localStorage
     }
-    // A running account: no band for it, flag or not.
-    expect((await page('/', { ...saved, stoppedInBand: true }, still())).html).not.toContain('data-testid="stopped"')
   })
   test('whoever only looks at the account reads what did not go through, and is offered nothing to approve again, in the notice or in History', async () => {
     const at = new Date(Date.now() - 3_600_000).toISOString()
@@ -396,6 +402,51 @@ describe('what is on its way is no notice, and what did not go through is the on
   })
 })
 
+describe('whatever the account has to say of itself, there is never a second box (otto/mamoru#692)', () => {
+  const own = (n: number, kind: OpView['kind'], p: Partial<OpView> = {}) => ({ opId: `own-${n}-${kind}`, kind, state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z', ...p }) as OpView
+  const idle = (usdc: string, p: Partial<FundingView> = {}): FundingView => ({ ...still(), active: false, positions: [], money: undefined, approval: undefined, usdc, cbbtc: '0', idle: [{ token: 'USDC', amount: usdc, decimals: 6, valueUsdc: usdc }], overCap: null, ...p }) as FundingView
+  const over = { usdc: '120500000', capUsdc: '100000000', overCap: { code: 'DEPOSIT_OVER_CAP' as const, usdc: '120500000', capUsdc: '100000000', excessUsdc: '20500000' } }
+  /** How the account is, with its history and what the line under the title says of it, where nothing is on its way. */
+  const STATES: Record<string, { f: () => FundingView | Promise<FundingView>; ops?: OpView[]; line: string | null; box?: boolean }> = {
+    'nothing to say': { f: still, line: null },
+    'read from chain, with Mamoru not answering': { f: () => ({ ...still(), source: 'chain', active: false, approval: undefined, engine: undefined, chainRead: { positions: 'listed', listedAt: new Date(Date.now() - 2_400_000).toISOString() } }) as FundingView, line: 'Mamoru is not answering. Retrying.' },
+    'over the limit': { f: () => idle(over.usdc, over), ops: [], line: null, box: true },
+    'under the minimum': { f: () => idle('6930000', { deployed: false, deployMinUsdc: '20000000' }), ops: [], line: 'Add 13.07 USDC to start Mamoru.' },
+    stopped: { f: () => idle('19900000', { deployed: true }), ops: [own(2, 'exit'), own(1, 'activate')], line: null, box: true },
+    'money between two networks': { f: moving, line: '30.00 USDC moving from Base to Monad.' },
+    'money between two networks that is late': { f: async () => (await import('../../src/web/fixtures/money.ts')).withStuckTransfer('mint_budget'), line: 'Your move to Monad is taking longer.' },
+    'a token with no price': { f: () => ({ ...still(), money: undefined, idle: [{ token: 'cbETH', amount: '5000000000000000', decimals: 18, valueUsdc: '0', unpriced: true }] }) as unknown as FundingView, line: null },
+  }
+  const inTwoDays = Date.now() + 2 * 86_400_000
+  /** What may ask for the one box, besides what the account says: each one by itself. */
+  const NOTICES: Record<string, { session?: SessionView; ops?: OpView[]; f?: (f: FundingView) => FundingView; status?: unknown; recovery?: RecoveryRequestView }> = {
+    'no other notice': {},
+    'a recovery that waits': { session: { ...saved, recoveryAlertBanner: true }, recovery: { chainId: 8453, chain: 'Base', safe: FIXTURE_ADDRESS, module: '0x5a7e000000000000000000000000000000000004', startedAt: new Date(inTwoDays - 3 * 86_400_000).toISOString(), executeAfter: new Date(inTwoDays).toISOString(), ours: false } },
+    'signers that Mamoru does not know': { session: unsaved, status: { ...guardianStatus(1), heldByOthers: true } },
+    'what did not go through': { ops: [{ ...own(20, 'transfer', { state: 'failed', amountUsdc: '5000000' }), updatedAt: new Date(Date.now() - 3_600_000).toISOString() }] },
+    'a renewal': { f: (f) => (f.active ? { ...f, approval: dueApproval as FundingView['approval'] } : f) },
+    'the security': { session: unsaved },
+    'the security and a renewal': { session: unsaved, f: (f) => (f.active ? { ...f, approval: dueApproval as FundingView['approval'] } : f) },
+  }
+  for (const [state, s] of Object.entries(STATES))
+    test(state, async () => {
+      for (const [name, n] of Object.entries(NOTICES))
+        for (const path of ['/', '/positions', '/history']) {
+          const qc = client(n.session ?? saved, (n.f ?? ((f) => f))(await s.f()), [...(n.ops ?? []), ...(s.ops ?? v23Ops())])
+          if (n.status) qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), n.status)
+          if (n.recovery) qc.setQueryData(queryKeys.recoveryRequests(FIXTURE_ACCOUNT_KEY), { requests: [n.recovery] })
+          const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+          await router.load()
+          const { html } = paint(qc, router)
+          const top = html.slice(0, html.indexOf('data-testid="tab-head"'))
+          const boxes = top.match(/class="(?:sign-band|wc-note|card[^"]*)"/g)?.length ?? 0
+          expect([state, name, path, boxes]).toEqual([state, name, path, name === 'no other notice' && !s.box ? 0 : name === 'a renewal' && !s.box && (state.startsWith('read from') || state === 'under the minimum') ? 0 : 1])
+          const line = between(html, '<h1>', '</div>').replace(/^.*<\/h1>/, '').replace(/<[^>]+>/g, '')
+          if (s.line && !(path === '/positions' && state.startsWith('money between'))) expect([state, name, path, line]).toEqual([state, name, path, s.line])
+        }
+    })
+})
+
 describe('the live read down', () => {
   async function down(path: string, lastBalance?: { totalUsd: string; readAt: string }) {
     const { ApiRequestError } = await import('../../src/web/api/client.ts')
@@ -409,14 +460,18 @@ describe('the live read down', () => {
     await router.load()
     return paint(qc, router)
   }
-  test('no reading at all: every tab says so, in the frame', async () => {
-    for (const path of ['/', '/positions', '/history', '/stats']) expect((await down(path)).text).toContain('Your money stays')
+  test('no reading at all: every tab says so under its title, and where the money would be that it is safe', async () => {
+    for (const path of ['/', '/positions', '/history']) {
+      const { html, text } = await down(path)
+      expect([path, text.includes('Mamoru is not answering. Retrying.'), text.includes('Your money stays in your account.'), html.includes('class="wc-note"')]).toEqual([path, true, path !== '/history', false])
+    }
   })
   test('a past reading and no live one: Positions paints (no crash), Portfolio shows the past total', async () => {
     const last = { totalUsd: '21540000', readAt: new Date(Date.now() - 3_600_000).toISOString() }
     const positions = (await down('/positions', last)).html
     expect(positions).toContain('data-tab="positions"')
-    expect(positions).toContain('data-testid="past-notice"')
+    expect(positions).toContain('Mamoru is not answering. Retrying.')
+    expect(positions).toContain('Your money stays in your account. Positions could not be read.')
     expect((await down('/', last)).html).toContain('data-testid="past-reading"')
   })
 })
