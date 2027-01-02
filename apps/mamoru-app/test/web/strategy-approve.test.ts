@@ -3,19 +3,21 @@ import type { StrategyView } from '@mamoru/domain'
 import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
+import { fixtureApprovalId } from '../../src/web/fixtures/strategies.ts'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
 import { lostCopy, lostSends } from '../../src/web/lib/lost-answer.ts'
 import { approveStrategy, askToSign, type Asked } from '../../src/web/lib/strategy-approve.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
-import { pendingApproval } from '../../src/web/lib/strategy-sent.ts'
+import { pendingApproval, type Pending } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#617, spec 019 ST-03: an approval ends in what the Worker answers, whatever the browser signed.
 const PROOF = { credentialId: 'Y3JlZA', authenticatorData: 'YQ', clientDataJSON: 'Yg', signature: 'Yw' }
 const soon = () => new Date(Date.now() + 300_000).toISOString()
 const assertion = (askedAt = Date.now(), expiresAt = soon()): Asked => ({ strategy: 'vault', of: 'vault', askedAt, challenge: { challenge: 'YQ', token: 't0', rpId: 'localhost', expiresAt, credentialIds: ['Y3JlZA'] } })
 const input = { policyId: MIX_POLICY } as never
-const transaction = (): Asked => ({ strategy: 'mix', of: '0x01', askedAt: Date.now(), terms: ['It opens no position in any pool'], pauseEnds: false, tx: { safe: '0x5a7e', chainId: 8453, safeTxHash: '0x01', summary: [], expiresAt: soon(), prepareId: 'p0', strategyMove: input } })
+const P0 = fixtureApprovalId(0)
+const transaction = (): Asked => ({ strategy: 'mix', of: '0x01', askedAt: Date.now(), terms: ['It opens no position in any pool'], pauseEnds: false, tx: { safe: '0x5a7e', chainId: 8453, safeTxHash: '0x01', summary: [], expiresAt: soon(), prepareId: P0, strategyMove: input } })
 const seen = (id: number, strategy: 'vault' | 'policy'): StrategyView => {
   const c = { id, strategy, policyId: strategy === 'policy' ? MIX_POLICY : null, approvedAt: soon() }
   return { choice: c, keptPools: false, choices: [c] }
@@ -102,14 +104,14 @@ describe('the first 70 / 30', () => {
   test('sends the transaction it was prepared with, and the passkey that signed', async () => {
     const { result, sent } = await world(transaction(), yes, seen(1, 'policy'))
     expect(result).toEqual({ ok: true, sent: true })
-    expect(sent).toEqual([['move', { prepareId: 'p0', ...PROOF, strategyMove: input }]])
+    expect(sent).toEqual([['move', { prepareId: P0, ...PROOF, strategyMove: input }]])
   })
   // otto/mamoru#680: it was said that Mamoru was checking it, and nothing looked.
   test('whose answer was lost is asked about, and nobody says before that what came of it', async () => {
     const { result, reads } = await world(transaction(), refuse(504, 'SEND_UNKNOWN'), seen(1, 'policy'), { came: async () => ({ state: 'in-hand' }) })
     expect(result).toEqual({ ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') })
     expect(reads).toBe(0)
-    expect(lostSends.get('k')).toMatchObject([{ id: 'p0', kind: 'strategy', state: 'lost' }])
+    expect(lostSends.get('k')).toMatchObject([{ id: P0, kind: 'strategy', state: 'lost' }])
     expect(lostSends.checking('k', 'strategy')).toBe(true)
   })
   test('that was answered, or refused, leaves nothing to look for', async () => {
@@ -128,9 +130,21 @@ describe('the first 70 / 30', () => {
       known({ state: 'never' })
       await new Promise((r) => setTimeout(r, 5))
       // Closed over it: Home says that it was not sent.
-      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, message: 'said PAUSE_STATE_CHANGED' }, []])
+      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, op: P0, message: 'said PAUSE_STATE_CHANGED' }, []])
       pendingApproval.set('k', null)
       for (const l of lostSends.get('k')) lostSends.drop(l.id)
+    }
+  })
+  test('why it was refused is not said over another approval, nor to who signs in after a sign-out or a lock', async () => {
+    const other: Pending = { state: 'sending', strategy: 'vault', at: 1, before: 0 }
+    for (const [meanwhile, left] of [[() => pendingApproval.set('k', other), other], [() => pendingApproval.forget(), null]] as const) {
+      let known: (v: unknown) => void = () => undefined
+      await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE, { came: () => new Promise((r) => (known = r)) })
+      meanwhile()
+      known({ state: 'never' })
+      await new Promise((r) => setTimeout(r, 5))
+      expect(pendingApproval.get('k')).toBe(left)
+      pendingApproval.set('k', null)
     }
   })
   test('that did not run is never called done, even if the choice was kept', async () => {

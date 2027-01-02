@@ -10,18 +10,24 @@ import { strategiesCopy as copy, type StrategyId } from './strategies.ts'
 import { idOf, strategyNow } from './strategy-choice.ts'
 
 /**
- * On its way, done, refused, or with an answer nobody could read (`since`: when that was known; `before`: the newest choice until then;
- * `why`: it was a refusal, and the strategy could not be read after it).
- * `at`: when it left, by this device's clock, which tells one approval from another. `op`: its transaction, by the id of its approval.
+ * What tells an approval's own choice from the others of the account. `op`: its transaction, by the id of its approval, which says when it was prepared.
+ * `before`: of a choice that has none, the newest one that the account had when it was approved (0: none).
+ */
+export type Which = { strategy: StrategyId } & ({ op: string; before?: undefined } | { op?: undefined; before: number })
+/**
+ * On its way, done, refused, or with an answer nobody could read (`since`: when that was known; `why`: it was a refusal, and the strategy could not be
+ * read after it). `at`: when it left, by this device's clock, which tells one approval from another.
  * A refusal with `line` is one that the history says on Home by itself, with the way to approve it again.
  */
-export type Pending = { strategy: StrategyId; at: number; op?: string } & (
+export type Pending = Which & { at: number } & (
   | { state: 'sending' }
   | { state: 'done' }
-  | { state: 'refused'; message: string; line?: string; before?: number }
-  | { state: 'unsure'; message: string; before: number; since: number; why?: string }
+  | { state: 'refused'; message: string; line?: string }
+  | { state: 'unsure'; message: string; since: number; why?: string }
 )
 const pending = new Map<string, Pending>()
+/** Each sign-out and each lock. */
+let era = 0
 const listeners = new Set<() => void>()
 const tell = (): void => {
   for (const l of listeners) l()
@@ -38,8 +44,17 @@ export const pendingApproval = {
   end: (accountKey: string, was: Pending, next: Pending | null): void => {
     if (next !== was && pending.get(accountKey) === was) pendingApproval.set(accountKey, next)
   },
+  /** For what is only known of a transaction once its record may be gone. It is said then, but not over another one, nor after a sign-out or a lock. */
+  later: (accountKey: string): ((p: Extract<Pending, { op: string }>) => void) => {
+    const then = era
+    return (p) => {
+      const now = pending.get(accountKey)
+      if (era === then && (!now || now.op === p.op)) pendingApproval.set(accountKey, p)
+    }
+  },
   /** Signed out or locked. */
   forget: (): void => {
+    era++
     pending.clear()
     tell()
   },
@@ -54,8 +69,13 @@ export const undecided = (p: Pending | null): boolean => p?.state === 'sending' 
 
 // ---- how it ended ----------------------------------------------------------------------------------------------------
 
-/** Whether `v` has this choice, made after `before`, as the newest one. */
-export const taken = (v: StrategyView | null | undefined, strategy: StrategyId, before: number): boolean => !!v?.choice && v.choice.id > before && idOf(v.choice) === strategy
+/**
+ * Whether a choice was approved after this transaction was prepared. By time, never by its place in the list: the Worker adds the choice of a transaction
+ * once the operator answered, or never, and the operator names it only once it is confirmed. An id of before does not say when: then after it last moved.
+ */
+const approvedAfter = (op: Partial<OpView>, c: StrategyChoiceView): boolean => Date.parse(c.approvedAt) > (preparedAt(op.prepareId) ?? Date.parse(op.updatedAt ?? ''))
+/** Whether the newest choice that `v` has is the one of this approval: an older one of the same strategy is not. */
+export const taken = (v: StrategyView | null | undefined, p: Which): boolean => !!v?.choice && idOf(v.choice) === p.strategy && (p.op === undefined ? v.choice.id > p.before : approvedAfter({ prepareId: p.op }, v.choice))
 
 /** A choice that the strategy does not have this long after its answer was lost did not arrive. */
 const LEFT_MS = 60_000
@@ -66,12 +86,11 @@ const TURN_LOST: readonly unknown[] = ['SAFE_NONCE_MOVED', 'SUPERSEDED', 'RENEWA
 export const stoppedFirst = (op: OpView, ops: readonly OpView[]): boolean =>
   TURN_LOST.includes(op.code) && ops.some((o) => o.kind === 'exit' && ownSeq(o.opId) !== null && o.state !== 'failed' && Date.parse(o.updatedAt) >= (preparedAt(op.prepareId) ?? Infinity))
 
-/**
- * Another strategy was chosen after this one was prepared: there is nothing to approve again. By the time of that choice: it has no transaction, and the
- * operator names the choice of a transaction only once it is confirmed. Its own is in the list too, where the Worker kept it.
- */
-export const chosenSince = (op: OpView, choices: readonly StrategyChoiceView[]): boolean =>
-  choices.some((c) => idOf(c) !== 'mix' && Date.parse(c.approvedAt) > (preparedAt(op.prepareId) ?? Date.parse(op.updatedAt)))
+/** The owner stopped the account after this one ran. */
+const stoppedAfter = (op: OpView, ops: readonly OpView[]): boolean => ops.some((o) => o.kind === 'exit' && o.state === 'confirmed' && (ownSeq(o.opId) ?? -1) > (ownSeq(op.opId) ?? Infinity))
+
+/** Another strategy was chosen after this transaction was prepared: there is nothing to approve again. Its own choice is in the list too, where the Worker kept it. */
+export const chosenSince = (op: Partial<OpView>, choices: readonly StrategyChoiceView[]): boolean => choices.some((c) => idOf(c) !== 'mix' && approvedAfter(op, c))
 
 const closedKey = (accountKey: string): string => `mamoru:strategy-closed:${accountKey}`
 /** The one that did not go through whose notice was closed, by its operation: in this browser, so it is not back at the next visit. Only the last one is said. */
@@ -97,30 +116,57 @@ export const notThrough = (op: OpView, ops: readonly OpView[]): { message: strin
 
 /** What the page has of the account now. */
 type Read = { view: StrategyRead | undefined; f: FundingView; ops: readonly OpView[] }
+/** One that is not being sent any more. */
+type Left = Exclude<Pending, { state: 'sending' }>
 /**
  * How an approval ended, by what was read since: for the stage, for Home and for who checks. The same one while there is nothing new; null when
- * there is nothing to say of it, as another strategy was chosen after it (a choice that is still on its way would win over that one, and a
- * transaction would not: src/api/accounts/strategy.ts, `store`).
- *
- * Nothing calls off a transaction but the history, when it did not go through: one that was taken is waited for until the strategy has it. A
- * choice that nobody answered for did not arrive when the strategy, asked for after its minute, does not have it: one asked for before says nothing.
+ * there is nothing to say of it. Read again with nothing new, what it gives stays as it is. Every case is in test/web/strategy-settle.test.ts.
  */
-export function settle(p: Pending, { view, f, ops }: Read, now: number = Date.now()): Pending | null {
-  if (p.state === 'sending') return p
-  const its = { strategy: p.strategy, at: p.at, ...(p.op ? { op: p.op } : {}) }
-  const op = p.op ? ops.find((o) => o.prepareId === p.op) : undefined
-  if (p.state !== 'refused' && op?.state === 'failed') return { state: 'refused', ...its, ...notThrough(op, ops), ...(p.state === 'unsure' ? { before: p.before } : {}) }
-  if (p.state === 'done' || !view || p.before === undefined) return p
-  const { before } = p
-  const late = p.state === 'refused' || view.askedAt >= p.since + LEFT_MS
-  if (taken(view, p.strategy, before)) {
-    // The Worker keeps the choice of a transaction also when that one did not go through, or nobody could say whether it left: the account says it too.
-    const at = strategyNow(view, f, ops, now)
-    if (!p.op || (at.strategy ?? at.next) === p.strategy) return { state: 'done', ...its }
-  } else if (view.choice && view.choice.id > before && (p.op || late || view.choices.some((c) => c.id > before && idOf(c) === p.strategy))) return null
-  if (p.state === 'refused') return p
-  if (p.why !== undefined && !op && view.askedAt > p.since) return { state: 'refused', ...its, message: p.why, before }
-  return !p.op && late ? { state: 'refused', ...its, message: copy.unchanged, before } : p
+export function settle(p: Pending, read: Read, now: number = Date.now()): Pending | null {
+  return p.state === 'sending' ? p : p.op === undefined ? choiceEnd(p, read.view) : moveEnd(p, read, now)
+}
+
+/**
+ * A choice is all that was signed, so only the strategy says how it ended. One that nobody answered for did not arrive when the strategy, asked for after
+ * its minute, does not have it: one asked for before says nothing, as the choice may still be on its way, and would win over another one made meanwhile
+ * (src/api/accounts/strategy.ts, `store`). One that was refused needs no minute.
+ */
+function choiceEnd(p: Extract<Left, { before: number }>, view: Read['view']): Pending | null {
+  if (p.state === 'done' || !view) return p
+  const its = { strategy: p.strategy, at: p.at, before: p.before }
+  if (taken(view, p)) return { state: 'done', ...its }
+  const late = p.state === 'refused' || (p.why === undefined ? view.askedAt >= p.since + LEFT_MS : view.askedAt > p.since)
+  const after = view.choices.filter((c) => c.id > p.before)
+  if (after.length && (late || after.some((c) => idOf(c) === p.strategy))) return null
+  return p.state === 'refused' || !late ? p : { state: 'refused', ...its, message: p.why ?? copy.unchanged }
+}
+
+/**
+ * Of a transaction the history says whether it ran, and nothing else calls it off: one that was sent is waited for until the strategy has it. Another
+ * strategy chosen after it leaves nothing to say: the Worker keeps no choice of a transaction after that one.
+ */
+function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: number): Pending | null {
+  const op = ops.find((o) => o.prepareId === p.op)
+  const failed = op?.state === 'failed'
+  if (p.state === 'done' && !failed) return p
+  if (view && chosenSince({ prepareId: p.op }, view.choices)) return null
+  const its = { strategy: p.strategy, at: p.at, op: p.op }
+  const at = strategyNow(view, f, ops, now)
+  const there = (at.strategy ?? at.next) === p.strategy
+  // The history counts more than what was answered.
+  const why = p.state === 'unsure' && !op ? p.why : undefined
+  // This one did not run, and 70 / 30 is in force or on its way all the same: by another one.
+  if (there && (failed || p.state === 'refused' || why !== undefined)) return null
+  if (failed) {
+    const no = notThrough(op, ops)
+    return p.state === 'refused' && p.message === no.message && p.line === no.line ? p : { state: 'refused', ...its, ...no }
+  }
+  if (p.state !== 'unsure') return p
+  if (why !== undefined) return view && view.askedAt > p.since ? { state: 'refused', ...its, message: why } : p
+  if (op?.state === 'confirmed' && stoppedAfter(op, ops)) return null
+  // Its choice alone does not say that it left: the Worker keeps it also when nobody could say so. One that ran is done as well when an older 70 / 30 is what is in force.
+  const ran = op?.state === 'confirmed' && at.strategy === p.strategy
+  return ran || (taken(view, p) && (op !== undefined || there)) ? { state: 'done', ...its } : p
 }
 /** `read` null: someone else says how it ended, or nothing was read. */
 export function useSettle(accountKey: string, read: Read | null): void {

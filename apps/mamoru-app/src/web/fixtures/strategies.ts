@@ -107,9 +107,9 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
     }, after + 9000)
   }
 
-  const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string) => void; deaf: boolean } = {
+  const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string, state?: 'submitted') => void; deaf: boolean } = {
     elsewhere: (s) => void take(s),
-    turnsUp: (id) => void (ops = [{ opId: 'own-97-renew', prepareId: id, kind: 'renew', state: 'confirmed', strategyMove: true, updatedAt: ago(9) }, ...ops]),
+    turnsUp: (id, state) => void (ops = [{ opId: 'own-97-renew', prepareId: id, kind: 'renew', state: state ?? 'confirmed', strategyMove: true, updatedAt: ago(state ? 0 : 9) }, ...ops]),
     deaf: false,
   }
   if (typeof window !== 'undefined') (window as { strategyWorld?: typeof world }).strategyWorld = world

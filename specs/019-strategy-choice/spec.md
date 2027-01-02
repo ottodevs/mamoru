@@ -127,9 +127,11 @@ owner picks another.
   A refusal shows there, with its reason, before anything is signed. Once an approval was answered the app shows the strategy the Worker
   has when it is read again, never what was signed (ST-13b for the time before that). When the answer was lost, or that read failed, nothing else can be
   approved, from this stage, one opened again, or a line of Home or the history, until it is known: when the owner checks, and by itself while the
-  app is open. It is done when the strategy has the choice and, for a transaction, the account runs it or is on its way to it. A choice is called
+  app is open. It is done when the strategy has the choice and, for a transaction, the history has it or the account does `70 / 30`. A choice is called
   off when a strategy that was asked for a minute after its answer was lost does not have it: one asked for before says nothing. A transaction that
-  was taken is called off only when the history says that it did not go through. Another strategy chosen after it ends either. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
+  was taken is called off only when the history says that it did not go through; one that ran ends as well with a Stop after it. Another strategy chosen after it ends either.
+  What came after a transaction is known by the time it was prepared, never by the place in the list: its own choice is stored after the operator
+  answered, or never, and an older `70 / 30` is not its own. Every case is in the table of `strategy-settle.test.ts`. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
   and the app says how it ended. The review of the first `70 / 30` lists what its transaction does, says in plain sight when
   it ends a pause of a guardian, and offers nothing to sign when the operator did not say either.
 - **ST-13b** An exception to "what is shown is what the Worker answers", of 1 January 2027. The owner's rule of that day is that the

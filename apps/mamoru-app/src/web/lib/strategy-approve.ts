@@ -66,7 +66,7 @@ export type Approval = { ok: true; sent: true } | { ok: false; sent: false; mess
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what was signed is shown
- * while it is being sent (lib/strategy-sent.ts), and from then on what the Worker answers. `before`: the newest choice until now. `sign` runs at once, inside the gesture, and its
+ * while it is being sent (lib/strategy-sent.ts), and from then on what the Worker answers. `before`: the newest choice until now, which tells one that has no transaction from it. `sign` runs at once, inside the gesture, and its
  * prompt closes with the signal it gets; `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
  */
 export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: (signal: AbortSignal) => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
@@ -83,6 +83,7 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
   try {
     if ('tx' in asked) {
       const { prepareId, strategyMove } = asked.tx
+      const later = pendingApproval.later(accountKey)
       const send = (proof: Proof) => api.strategyMove(accountKey, { prepareId, ...proof, strategyMove })
       // That nobody knows yet is told at once: the search goes on by itself, and the stage hears how it ends from what is kept.
       const op = await new Promise<OpView | null>((done, failed) => {
@@ -90,7 +91,7 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
         const onLost = () => ((told = true), done(null))
         approveOnce({ api, qc: d.qc, what: { id: prepareId, accountKey, kind: 'strategy' }, sign: d.sign, send, signal: d.signal, onSend, onLost }).then(done, (e: unknown) => {
           // Why it was refused is not kept: the stage that is still open hears it from here.
-          if (told && e instanceof SearchOver && e.refusal) pendingApproval.set(accountKey, { state: 'refused', strategy: asked.strategy, at: Date.now(), message: e.message })
+          if (told && e instanceof SearchOver && e.refusal) later({ state: 'refused', strategy: asked.strategy, at: Date.now(), op: prepareId, message: e.message })
           failed(e)
         })
       })
@@ -122,7 +123,7 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
   // approve again. An assertion is the whole choice, so a stored one is done whatever was answered; a transaction may not
   // have left, or not have run.
   const now = await d.read()
-  if (taken(now, asked.strategy, d.before) && (!('tx' in asked) || (answered && no === null))) return { ok: true, sent: true }
+  if ('tx' in asked ? answered && no === null && taken(now, { strategy: asked.strategy, op: asked.tx.prepareId }) : taken(now, { strategy: asked.strategy, before: d.before })) return { ok: true, sent: true }
   if (no !== null && now) return { ok: false, sent: true, ...no }
   return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure, ...(no ? { why: no.message } : {}) }
 }

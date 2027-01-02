@@ -537,7 +537,7 @@ test('a 70 / 30 that did not go through, and then a refusal of 100% vault: one l
 
 // otto/mamoru#682: while nobody can say what came of one, nothing else can be signed, from wherever it is asked for.
 const UNSURE = 'Mamoru did not answer. Your choice may have gone through.'
-type World = { strategyWorld: { elsewhere: (s: 'vault' | 'mix') => void; turnsUp: (id: string) => void; deaf: boolean } }
+type World = { strategyWorld: { elsewhere: (s: 'vault' | 'mix') => void; turnsUp: (id: string, state?: 'submitted') => void; deaf: boolean } }
 /** `100% vault` approved, and its answer lost: the review says so. */
 const adrift = async (page: Page, query: string) => {
   await open(page, query)
@@ -870,6 +870,45 @@ test('sent by a page that is gone, and found with the stage open: it is done, an
   expect((await page.evaluate(() => (window as unknown as { scenes: string[] }).scenes)).slice(-3)).toEqual(['review', 'done', 'review'])
   expect(await prompts(page)).toHaveLength(0)
 })
+
+// The Worker stores the choice of a transaction after the operator has answered, so the history has it first.
+for (const deaf of [false, true])
+  test(`sent by a page that is gone, over 100% vault, and found before its choice is stored${deaf ? ' or can be read' : ''}: nothing is approved again until it is`, async ({ page }) => {
+    test.setTimeout(60_000)
+    const id = (Date.now() - 60_000).toString(16).padStart(12, '0') + '5a7e'.repeat(8)
+    await scripted(page)
+    await page.addInitScript(([id, accountKey]) => localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey, kind: 'strategy', at: Date.now() - 50_000, state: 'lost' })), [id, FIXTURE_ACCOUNT_KEY] as const)
+    await page.goto('/?strategies=vault')
+    await tab(page, 'Positions')
+    await page.getByTestId('strategy-change').click()
+    await pick(page, 'mix')
+    const said = stage(page).getByRole('alert')
+    await expect(said).toContainText('Mamoru is checking your new strategy.')
+    await page.evaluate(([id, deaf]) => {
+      const { strategyWorld: w } = window as unknown as World
+      w.deaf = deaf
+      w.turnsUp(id, 'submitted')
+    }, [id, deaf] as const)
+    await expect(said).toHaveText('Your approval went through, but your choice does not show yet.', { timeout: 30_000 })
+    await page.evaluate(() => ((window as unknown as World).strategyWorld.deaf = false))
+    // Read again, with the vault of before in it.
+    const reads = async () => (await calls(page)).filter((c) => c === 'strategy').length
+    const before = await reads()
+    const recheck = page.getByTestId('strategies-recheck')
+    await recheck.click()
+    await expect.poll(reads).toBeGreaterThan(before)
+    await expect(recheck).toHaveText('Check again')
+    await expect(said).toHaveText('Your approval went through, but your choice does not show yet.')
+    await expect(approve(page)).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(refused(page)).toContainText('Your approval went through, but your choice does not show yet.')
+    await expect(row(page)).toContainText('100% vault')
+    // It is stored.
+    await page.evaluate(() => (window as unknown as World).strategyWorld.elsewhere('mix'))
+    await expect(row(page)).toContainText('70 / 30', { timeout: 20_000 })
+    await expect(refused(page)).toHaveCount(0)
+    expect([(await calls(page)).filter((c) => c === 'move'), await prompts(page)]).toEqual([[], []])
+  })
 
 // Stop is there while a strategy is being sent. That one got there first, so the Stop has to be approved again: Mamoru runs, and the page says so.
 for (const [how, query, says] of [
