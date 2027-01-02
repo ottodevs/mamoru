@@ -1,7 +1,7 @@
 // otto/mamoru#616: one notice above the page at a time (the band under the nav). This is the order, in one place.
 import type { AccountSecurity } from '@mamoru/account/security'
 import type { OpView } from '@mamoru/domain'
-import { inHistory, lostCopy, type LostSend } from './lost-answer.ts'
+import { inHistory, lineUntil, lostCopy, type LostSend } from './lost-answer.ts'
 import { withdrawalLine } from './ops.ts'
 import { strategiesCopy, type StrategyId } from './strategies.ts'
 
@@ -40,6 +40,17 @@ export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: bool
   if (o.strategies) return 'strategies'
   return sec.passkeyBackup ? null : 'backup'
 }
+
+/**
+ * What came to nothing, or could not be checked, in the order in which it is said, one at a time. First what nothing else says: the ones whose answer was
+ * lost, which History does not have and which go by themselves after a day, the one that goes first before the others; then a strategy that was refused,
+ * for as long as the page is open. History has the rest: the last one first.
+ */
+export const failuresInOrder = <L extends Pick<LostSend, 'state' | 'at' | 'overAt'>, R, O extends { op: Pick<OpView, 'updatedAt'> }>(f: { lost: readonly L[]; refused: R | null; rows: readonly O[] }): ({ lost: L } | { refused: R } | O)[] => [
+  ...[...f.lost].sort((a, b) => lineUntil(a) - lineUntil(b)).map((lost) => ({ lost })),
+  ...(f.refused ? [{ refused: f.refused }] : []),
+  ...[...f.rows].sort((a, b) => Date.parse(b.op.updatedAt) - Date.parse(a.op.updatedAt)),
+]
 
 const KEPT = 20
 const closedKey = (accountKey: string): string => `mamoru:closed:${accountKey}`

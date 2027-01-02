@@ -298,6 +298,46 @@ for (const [query, says] of [['strategies=silent', 'Mamoru is checking your new 
     expect(await prompts(page)).toHaveLength(0)
   })
 
+test('a first 70 / 30 that lost its answer and that nobody can say of: once its notice is closed nothing is left of it, and a strategy is asked for again', async ({ page }) => {
+  test.setTimeout(60_000)
+  await page.clock.install()
+  await open(page, 'silent&lost=unchecked')
+  await notice(page).getByRole('button').click()
+  await page.getByTestId('strategies-start').click()
+  await pick(page, 'mix')
+  await hold(page)
+  await expect(stage(page).getByRole('alert')).toContainText(LOOKS)
+  await page.keyboard.press('Escape')
+  await expect(line(page)).toHaveText(LOOKS)
+  await expect(notice(page)).toHaveCount(0)
+  await page.clock.fastForward(60_000)
+  await page.clock.fastForward(125_000)
+  const lost = page.getByTestId('lost-note')
+  await expect(lost).toContainText('Mamoru could not check your new strategy. Look at History before you approve it again.')
+  await expect(line(page)).toHaveText('')
+  await lost.getByRole('button', { name: 'Close' }).click()
+  await expect(lost).toHaveCount(0)
+  await expect(line(page)).toHaveText('')
+  await expect(notice(page)).toBeVisible()
+})
+test('one that was not sent, of another tab: it is approved again from its notice', async ({ page }) => {
+  await open(page, 'vault')
+  await expect(row(page).or(page.getByTestId('security-note')).first()).toBeVisible()
+  const id = await lostElsewhere(page, 20_000)
+  await page.evaluate((id) => {
+    const key = `mamoru:lost:${id}`
+    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)!), state: 'never', overAt: Date.now() }))
+    dispatchEvent(new StorageEvent('storage', { key }))
+  }, id)
+  const lost = page.getByTestId('lost-note')
+  await expect(lost).toContainText('Your new strategy was not sent.')
+  await lost.getByRole('button', { name: 'Approve again' }).click()
+  await expect(stage(page)).toHaveAttribute('data-scene', 'review')
+  await expect(stage(page)).toHaveAttribute('data-pick', 'mix')
+  await expect(approve(page)).toBeEnabled()
+  await expect(lost).toHaveCount(0)
+})
+
 // otto/mamoru#682: what is shown at once is what the owner chose, with its true state (spec 019 ST-03, 1 January 2027).
 /** Every different text of the strategy's row from now on. */
 const watchRow = (page: Page) =>
@@ -541,7 +581,7 @@ test('a 70 / 30 that did not go through, and then a refusal of 100% vault: one l
 
 // otto/mamoru#682: while nobody can say what came of one, nothing else can be signed, from wherever it is asked for.
 const UNSURE = 'Mamoru did not answer. Your choice may have gone through.'
-type World = { strategyWorld: { elsewhere: (s: 'vault' | 'mix') => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; deaf: boolean } }
+type World = { strategyWorld: { elsewhere: (s: 'vault' | 'mix') => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; halts: () => void; deaf: boolean } }
 /** `100% vault` approved, and its answer lost: the review says so. */
 const adrift = async (page: Page, query: string) => {
   await open(page, query)
@@ -1102,6 +1142,19 @@ test('a 70 / 30 that ran and whose choice never comes: after its minute one noti
   await expect(row(page)).toContainText('70 / 30')
   await expect(refused(page)).toHaveCount(0)
   expect(await prompts(page)).toHaveLength(1)
+})
+test('on an account that does not run by then: the same notice, with nothing to approve', async ({ page }) => {
+  test.setTimeout(60_000)
+  await ranAlone(page)
+  await page.keyboard.press('Escape')
+  await page.evaluate(() => (window as unknown as World).strategyWorld.halts())
+  await aMinute(page)
+  await aMinute(page)
+  await expect(refused(page)).toContainText(GOT_NONE)
+  await expect(line(page)).toHaveText('')
+  await expect(refused(page).getByRole('button')).toHaveText(['Close'])
+  await refused(page).getByRole('button', { name: 'Close' }).click()
+  await expect(refused(page)).toHaveCount(0)
 })
 test('the same with the stage open: the review says so, and a choice that is stored after that ends it as done', async ({ page }) => {
   test.setTimeout(60_000)

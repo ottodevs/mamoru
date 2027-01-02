@@ -327,6 +327,20 @@ for (const [ops, wait] of [['3500', 'the history is in'], ['600000', 'some secon
     await expect(page.getByTestId('renew')).toBeVisible({ timeout: 7_000 })
   })
 
+test('and one that was approved again in that visit holds nothing back', async ({ page }) => {
+  await visit(page, '/?renewdue&kept')
+  await failedYesterday(page)
+  await page.evaluate((k) => {
+    const v = JSON.parse(localStorage.getItem(k)!)
+    v.ops.data.ops.push({ opId: 'own-91-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '12000000', to: '0x5a7e…5a7e', updatedAt: new Date(Date.now() - 19 * 3_600_000).toISOString() })
+    localStorage.setItem(k, JSON.stringify(v))
+    sessionStorage.clear()
+  }, KEPT)
+  await page.goto('/?renewdue&kept&late=funding:800,ops:600000')
+  await expect(head(page)).toContainText('Your money with Mamoru', { timeout: 5_000 })
+  await expect(page.getByTestId('renew')).toBeVisible({ timeout: 1_500 })
+})
+
 test('and one of long before holds nothing back', async ({ page }) => {
   await visit(page, '/?renewdue&kept')
   await renewalOnItsWay(page, 20 * 60)

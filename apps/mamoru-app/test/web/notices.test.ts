@@ -3,7 +3,7 @@ import type { OpView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { accountSecurity } from '@mamoru/account/security'
 import type { LostSend } from '../../src/web/lib/lost-answer.ts'
-import { closedNotices, homeNotice, LASTS_MS, onItsWay, type HomeNotice } from '../../src/web/lib/notices.ts'
+import { closedNotices, failuresInOrder, homeNotice, LASTS_MS, onItsWay, type HomeNotice } from '../../src/web/lib/notices.ts'
 
 // otto/mamoru#682: never two notices at once. What needs the person is the one notice, in one order; what is only on its way is a line.
 
@@ -83,6 +83,24 @@ describe('the one notice', () => {
       })
 })
 
+describe('what came to nothing, one at a time', () => {
+  const day = 24 * 60 * 60_000
+  const lost = (name: string, at: number, overAt?: number) => ({ name, state: 'unchecked' as const, at, ...(overAt === undefined ? {} : { overAt }) })
+  const row = (name: string, at: number) => ({ name, op: { updatedAt: new Date(at).toISOString() } })
+  const order = (o: Partial<Parameters<typeof failuresInOrder<ReturnType<typeof lost>, { name: string }, ReturnType<typeof row>>>[0]>) =>
+    failuresInOrder({ lost: [], refused: null, rows: [], ...o }).map((f) => ('lost' in f ? f.lost.name : 'refused' in f ? f.refused.name : f.name))
+  const all = { lost: [lost('later', 0, 2 * day), lost('sooner', 9, day), lost('of before', 5)], refused: { name: 'a strategy' }, rows: [row('a withdrawal', 3 * day), row('a Stop', 5 * day), row('a renewal', 4 * day)] }
+  test('first what History does not have, the one that goes first before the others, and then what it has, the last one first', () => {
+    expect(order(all)).toEqual(['of before', 'sooner', 'later', 'a strategy', 'a Stop', 'a renewal', 'a withdrawal'])
+    expect(order({})).toEqual([])
+  })
+  test('so none of those waits behind a failure that came after it', () => {
+    expect(order({ lost: [lost('a renewal that was not sent', 0)], rows: [row('a Stop', 6 * day)] })).toEqual(['a renewal that was not sent', 'a Stop'])
+    expect(order({ refused: { name: 'a strategy' }, rows: [row('a Stop', 6 * day)] })).toEqual(['a strategy', 'a Stop'])
+  })
+  test('and what was given is left as it was', () => expect([all.lost[0]!.name, all.rows[0]!.name]).toEqual(['later', 'a withdrawal']))
+})
+
 const K = 'acct_5a7e'
 const check = (kind: LostSend['kind'], at = 0) => ({ kind, at })
 const out = { opId: 'own-1-transfer', kind: 'transfer', state: 'submitted', updatedAt: '2027-01-02T00:00:00Z', amountUsdc: '50000000' } as OpView
@@ -112,12 +130,12 @@ describe('what is only on its way', () => {
     expect(say({ history: true, out, asked: 'Mamoru is stopping.', checks: [check('transfer'), check('exit'), check('activate'), check('renew')] })).toBeNull()
     for (const kind of ['strategy', 'sale', 'return'] as const) expect(say({ history: true, checks: [check(kind)] })).toStartWith('Mamoru is checking your ')
   })
-  test('one that is checked for longer than a moment says that there is nothing to do but wait', () => {
+  test('one that is checked for longer than a moment says that it still is', () => {
     const line = (kind: LostSend['kind'], now: number) => onItsWay({ ...quiet, checks: [check(kind, 1_000)] }, now)
     expect(line('transfer', 1_000 + LASTS_MS - 1)).toBe('Mamoru is checking your withdrawal.')
-    expect(line('transfer', 1_000 + LASTS_MS)).toBe('Checking your withdrawal. Just wait.')
-    expect(line('strategy', 1_000 + 60 * 60_000)).toBe('Checking your new strategy. Just wait.')
-    expect(line('exit', 1_000 + 60 * 60_000)).toBe('Checking that it stopped. Just wait.')
+    expect(line('transfer', 1_000 + LASTS_MS)).toBe('Still checking your withdrawal.')
+    expect(line('strategy', 1_000 + 60 * 60_000)).toBe('Still checking your new strategy.')
+    expect(line('exit', 1_000 + 60 * 60_000)).toBe('Still checking that it stopped.')
   })
 })
 

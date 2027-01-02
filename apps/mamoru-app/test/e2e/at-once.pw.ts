@@ -37,17 +37,17 @@ const tab = (page: Page, name: string) => page.getByRole('link', { name: new Reg
 /** What needs the person, and what is on its way: a box, and the line under the title. */
 const notes = (page: Page) => page.getByTestId(/^(lost|retry)-note$/)
 const way = (page: Page) => page.getByTestId('tab-doing')
-async function review(page: Page) {
+async function review(page: Page, usdc = '10') {
   await button(page).click()
-  await page.getByPlaceholder('0.00').fill('10')
+  await page.getByPlaceholder('0.00').fill(usdc)
   await page.getByPlaceholder('0x… or name.eth').fill(TO)
   await expect(async () => {
     if (!(await page.getByTestId('review').isVisible())) await page.locator('form button[type=submit]').click({ timeout: 1_000 })
     await expect(page.getByTestId('review')).toBeVisible({ timeout: 2_000 })
   }).toPass()
 }
-async function withdraw(page: Page) {
-  await review(page)
+async function withdraw(page: Page, usdc?: string) {
+  await review(page, usdc)
   await page.getByTestId('review').getByRole('button', { name: 'Withdraw with passkey' }).click()
 }
 const done = (page: Page) => sheet(page).getByRole('button', { name: 'Done' }).click()
@@ -198,7 +198,7 @@ test('the first one fails and the second goes through: the first one says that i
   await withdraw(page)
   await done(page)
   await expect(total(page)).toContainText('1,019.16')
-  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./, { timeout: 25_000 })
+  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal of 10\.00 USDC did not go through\. The money stayed in your account\./, { timeout: 25_000 })
   await expect(notes(page)).toHaveCount(1)
   await expect(total(page)).toContainText(AFTER)
   await tab(page, 'History').click()
@@ -218,7 +218,7 @@ test('the first one fails and this page hears of it after the next one was appro
   await done(page)
   await expect(way(page)).toHaveText('20.00 USDC on its way.')
   await page.clock.fastForward(50_000)
-  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./)
+  await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal of 10\.00 USDC did not go through\. The money stayed in your account\./)
 })
 
 test('a page loaded again and another tab show the same', async ({ page, context }) => {
@@ -280,7 +280,7 @@ test('it did not go through, with the sheet closed: one line says where the mone
   await open(page, `${V7}&sent=failed&slowsend=2500`)
   await withdraw(page)
   await done(page)
-  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal did not go through. Your 10.00 USDC are still in your account.')
+  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal of 10.00 USDC did not go through. The money stayed in your account.')
   await expect(notes(page)).toHaveCount(1)
   await expect(total(page)).toContainText(BEFORE)
 })
@@ -337,7 +337,7 @@ test('another tab: what the account still asks for once the renewal ended is the
 })
 test('a renewal that is refused: one notice says so and offers it again, and its band is back once that is closed', async ({ page }) => {
   await renew(page, '&sent=refused')
-  await expect(notes(page)).toContainText('Your renewal was not sent.', { timeout: 6_000 })
+  await expect(notes(page)).toContainText('Your renewal was not sent. The approval changed since this renewal was prepared: prepare it again.', { timeout: 6_000 })
   await expect(notes(page)).toHaveCount(1)
   for (const id of ['renew', 'renew-dialog']) await expect(page.getByTestId(id)).toHaveCount(0)
   await notes(page).getByRole('button', { name: 'Close' }).click()
@@ -421,7 +421,7 @@ test('it did not go through: that is the one notice, and the page moves once for
     }
     look()
   })
-  await expect(notes(page)).toContainText('Your withdrawal did not go through.', { timeout: 15_000 })
+  await expect(notes(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.', { timeout: 15_000 })
   await expect(backup).toHaveCount(0)
   await expect(way(page)).toHaveText('')
   await page.waitForTimeout(1_000)
@@ -433,16 +433,23 @@ test('it did not go through: that is the one notice, and the page moves once for
     await expect(backup).toHaveCount(0)
   }
 })
-test('two that did not go through: one at a time, the last one first, and then what waited behind them', async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'exit', at: Date.now() - 60_000, state: 'never', overAt: Date.now() - 50_000 })))
+/** A Stop that was not sent, as the browser kept it: Home offers Stop again. */
+const stopNotSent = (page: Page) =>
+  page.addInitScript(() => {
+    if (sessionStorage.getItem('once')) return
+    sessionStorage.setItem('once', '1')
+    localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'exit', at: Date.now() - 60_000, state: 'never', overAt: Date.now() - 50_000 }))
+  })
+test('two that did not go through: one at a time, first the one that History does not have, and then what waited behind them', async ({ page }) => {
+  await stopNotSent(page)
   await open(page, `/?strategies=vault&sent=failed`)
   const backup = page.getByTestId('security-note')
   const close = () => notes(page).getByRole('button', { name: 'Close' }).click()
   await expect(notes(page)).toContainText('Mamoru did not get your approval to stop.')
   await withdraw(page)
+  await expect(sheet(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.')
   await page.keyboard.press('Escape')
-  await expect(notes(page)).toContainText('Your withdrawal did not go through.')
-  for (const says of ['Your withdrawal did not go through.', 'Mamoru did not get your approval to stop.']) {
+  for (const says of ['Mamoru did not get your approval to stop.', 'Your withdrawal of 10.00 USDC did not go through.']) {
     await expect(notes(page)).toContainText(says)
     await expect(notes(page)).toHaveCount(1)
     await expect(backup).toHaveCount(0)
@@ -450,6 +457,69 @@ test('two that did not go through: one at a time, the last one first, and then w
   }
   await expect(notes(page)).toHaveCount(0)
   await expect(backup).toBeVisible()
+})
+test('one that failed under an open dialog, and then waited behind another one, is still said after the next one', async ({ page }) => {
+  await stopNotSent(page)
+  await open(page, `${V7}&sent=fails`)
+  await withdraw(page)
+  await done(page)
+  await notes(page).getByRole('button', { name: 'Approve again' }).click()
+  // It fails with the sheet of Stop over the page.
+  await expect(total(page)).toContainText(BEFORE, { timeout: 15_000 })
+  await expect(notes(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.')
+  await sheet(page).locator('button.cta').click()
+  await sheet(page).getByRole('button', { name: /passkey/i }).click()
+  await expect(sheet(page)).toContainText('Mamoru did not stop.', { timeout: 15_000 })
+  await page.keyboard.press('Escape')
+  await expect(notes(page)).toContainText('Mamoru did not stop.')
+  await withdraw(page, '12')
+  await done(page)
+  for (const says of ['Your withdrawal of 12.00 USDC did not go through.', 'Mamoru did not stop.', 'Your withdrawal of 10.00 USDC did not go through.']) {
+    await expect(notes(page)).toContainText(says, { timeout: 15_000 })
+    await expect(notes(page)).toHaveCount(1)
+    await notes(page).getByRole('button', { name: 'Close' }).click()
+  }
+  await expect(notes(page)).toHaveCount(0)
+})
+test('one that failed while Stats was open, which has no notices, is still said after another one', async ({ page, context }) => {
+  await open(page, `${V7}&sent=fails`)
+  await withdraw(page)
+  await done(page)
+  await tab(page, 'Stats').click()
+  await expect(way(page)).toHaveCount(0)
+  await page.waitForTimeout(5_000)
+  // Two are approved in another tab once this one had failed, so it would be over if it had been said. (The demo of that tab counts from one, as this one did.)
+  const other = await context.newPage()
+  await open(other, V7)
+  for (const usdc of ['12', '13']) {
+    await withdraw(other, usdc)
+    await done(other)
+  }
+  await tab(page, 'Portfolio').click()
+  await expect(way(page)).toHaveText(/USDC on its way\.$/)
+  await expect(notes(page)).toContainText('Your withdrawal of 10.00 USDC did not go through.')
+  await other.close()
+})
+test('a withdrawal is approved again only when the Withdraw button is on', async ({ page }) => {
+  await open(page, `${V7}&sent=failed&lost=unchecked`)
+  await withdraw(page)
+  await expect(sheet(page)).toContainText('did not go through')
+  await page.keyboard.press('Escape')
+  const again = notes(page).getByRole('button', { name: 'Approve again' })
+  await expect(again).toBeEnabled()
+  // Another tab had sent one before it, and nobody has said yet what came of that one.
+  await page.evaluate(() => {
+    const at = Date.now() - 60_000
+    const id = at.toString(16).padStart(12, '0') + '5a7e'.repeat(8)
+    localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '20000000', at, state: 'lost' }))
+    dispatchEvent(new StorageEvent('storage', { key: `mamoru:lost:${id}` }))
+  })
+  await expect(button(page)).toBeDisabled()
+  await expect(again).toBeDisabled()
+  await tab(page, 'History').click()
+  const all = page.getByRole('button', { name: 'Approve again' }).locator('visible=true')
+  await expect(all).toHaveCount(2)
+  for (const one of await all.all()) await expect(one).toBeDisabled()
 })
 // Each is taken, and fails with its sheet open.
 for (const [what, query, doing, failed] of [

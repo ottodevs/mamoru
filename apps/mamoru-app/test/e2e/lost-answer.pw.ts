@@ -129,9 +129,9 @@ test('nobody can say: it says what to do, offers nothing, and holds nothing up',
   await page.clock.fastForward(60_000)
   await expect(line(page)).toHaveText(LOOKS)
   await expect(button(page)).toBeDisabled()
-  // For as long as nobody answers: there is nothing to do but wait.
+  // For as long as nobody answers.
   await page.clock.fastForward(61_000)
-  await expect(line(page)).toHaveText('Checking your withdrawal. Just wait.')
+  await expect(line(page)).toHaveText('Still checking your withdrawal.')
   await expect(note(page)).toHaveCount(0)
   await page.clock.fastForward(64_000)
   await expect(note(page)).toContainText('Mamoru could not check your withdrawal. Look at History before you approve it again.')
@@ -165,7 +165,7 @@ for (const [then, says] of [['sent', 'Your earlier withdrawal of 10.00 USDC was 
     await page.keyboard.press('Escape')
     await expect(button(page)).toBeEnabled({ enabled: then !== 'in-hand' })
     await expect(note(page)).toHaveCount(0)
-    await expect(line(page)).toHaveText(then === 'in-hand' ? 'Checking your withdrawal. Just wait.' : '')
+    await expect(line(page)).toHaveText(then === 'in-hand' ? 'Still checking your withdrawal.' : '')
     await expect(page.locator('body')).not.toContainText(/could not check/)
     expect(await prompts(page)).toBe(1)
   })
@@ -281,7 +281,7 @@ test('it was taken and did not go through: one line says so, and it can be appro
   await page.clock.fastForward(12_000)
   await expect(note(page)).toHaveCount(0)
   await expect(page.getByTestId('retry-note')).toHaveCount(1)
-  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal did not go through. Your 10.00 USDC are still in your account.')
+  await expect(page.getByTestId('retry-note')).toContainText('Your withdrawal of 10.00 USDC did not go through. The money stayed in your account.')
   await expect(button(page)).toBeEnabled()
 })
 
@@ -289,7 +289,7 @@ test('the same with the dialog open, or answered at once: it is not said to be d
   await lose(page, '/?dashboard=v7&lost=failed')
   await page.clock.fastForward(12_000)
   const dialog = page.getByRole('dialog')
-  await expect(dialog).toContainText('Your withdrawal did not go through.')
+  await expect(dialog).toContainText('Your withdrawal of 10.00 USDC did not go through.')
   await expect(dialog).not.toContainText(/withdrew|on its way|sent/i)
   await expect(page.getByPlaceholder('0.00')).toHaveValue('10')
   // Said once: by the dialog, and by Home once it is closed.
@@ -297,7 +297,7 @@ test('the same with the dialog open, or answered at once: it is not said to be d
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('retry-note')).toHaveCount(1)
   await withdraw(page, '/?dashboard=v7&sent=failed')
-  await expect(dialog).toContainText('Your withdrawal did not go through.')
+  await expect(dialog).toContainText('Your withdrawal of 10.00 USDC did not go through.')
   await expect(dialog).not.toContainText(/withdrew|on its way|sent/i)
 })
 

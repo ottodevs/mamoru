@@ -89,8 +89,8 @@ const SENT: Record<LostSend['kind'], string> = {
 export const lostCopy = {
   busy: 'Checking',
   checking: (kind: LostSend['kind']) => `Mamoru is checking ${WHAT[kind]}.`,
-  /** Under a title, when that takes long: on one line of a phone. */
-  still: (kind: LostSend['kind']) => `Checking ${WHAT[kind]}. Just wait.`,
+  /** Under a title, when that takes long. */
+  still: (kind: LostSend['kind']) => `Still checking ${WHAT[kind]}.`,
   never: (kind: LostSend['kind'], amount?: string) => (kind === 'transfer' && amount ? `Your withdrawal of ${usd(amount)} USDC was not sent.` : NEVER[kind]),
   unchecked: (kind: LostSend['kind']) => `Mamoru could not check ${WHAT[kind]}. Look at ${isMove(kind) ? 'your account' : 'History'} before you approve it again.`,
   /** The move that was asked about, when its notice already shows a newer one. */
@@ -761,7 +761,7 @@ export function useLostMove(accountKey: string, kind: MoveKind, busy: boolean): 
   return { checking: busy ? !!l && !isOver(l) : lostSends.checking(accountKey, kind), said: l && isOver(l) ? lostLine(l) : null, clear: () => lostSends.dropNever(accountKey, kind) }
 }
 /** One that is over goes after a day, as the account it speaks of is the one of then. */
-const lineUntil = (l: LostSend): number => (isOver(l) ? (l.overAt ?? l.at) + DAY_MS : Infinity)
+export const lineUntil = (l: Pick<LostSend, 'state' | 'at' | 'overAt'>): number => (isOver(l) ? (l.overAt ?? l.at) + DAY_MS : Infinity)
 /** Whether Home says it: what an account has open, or ended without, that no screen is saying. A move from Ethereum has a notice of its own. */
 export const onHome = (l: LostSend, said: readonly string[], now: number = Date.now()): boolean =>
   (l.state === 'lost' || isOver(l)) && !l.closed && !isMove(l.kind) && !said.includes(l.id) && now < lineUntil(l)

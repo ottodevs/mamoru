@@ -122,7 +122,7 @@ describe('an operator without the money map', () => {
     const f = withoutMoney(rowanFunding('minted', NOW))
     expect(f.money).toBeUndefined()
     expect(moneyTotal(f)).toBe(split(f, null).total)
-    expect(home(f)).toContain('Showing Base only. The rest of your money is not in this total yet.')
+    expect(home(f)).toContain('Showing Base only. The rest of your account is not in this total yet.')
   })
 
   test('a Base-only account on an old operator gets no notice', () => {

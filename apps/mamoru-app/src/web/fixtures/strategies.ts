@@ -17,7 +17,7 @@
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
 // `window.strategyWorld`: `elsewhere(s)` is a choice of another device; `deaf`: the strategy cannot be read; `turnsUp(id)`: the history has an earlier `70 / 30`, and the account runs on its policy
-// if it is confirmed, while its choice is not stored.
+// if it is confirmed, while its choice is not stored; `halts()`: it does not run any more, with no Stop in the history.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { choiceOf, idOf, MIX_POLICY } from '../lib/strategy-choice.ts'
@@ -109,7 +109,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
     }, after + 9000)
   }
 
-  const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; deaf: boolean } = {
+  const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; halts: () => void; deaf: boolean } = {
     elsewhere: (s) => void take(s),
     turnsUp: (id, state) => {
       const op: OpView = { opId: 'own-97-renew', prepareId: id, kind: 'renew', state: state ?? 'confirmed', ...(state === 'failed' ? { code: 'OWNER_TX_REVERTS' } : {}), strategyMove: true, updatedAt: ago(state ? 0 : 9) }
@@ -117,6 +117,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       ops = [op, ...ops]
       if (!state) signed = true
     },
+    halts: () => void (stopped = true),
     deaf: false,
   }
   if (typeof window !== 'undefined') (window as { strategyWorld?: typeof world }).strategyWorld = world

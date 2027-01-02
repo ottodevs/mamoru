@@ -63,7 +63,7 @@ describe('Home on a balance read from chain', () => {
     // the live mark does not call it Live (#255: it says so in its label, no words on the page), and the engine is promised nothing
     expect(html).toContain('aria-label="Read from your account, updated')
     expect(html).not.toContain('aria-label="Live,')
-    expect(text).toContain('Mamoru is not answering: actions are paused until it does.')
+    expect(text).toContain('Mamoru is not answering, so actions are paused.')
     expect(text).toContain('positions Mamoru recorded 40 min ago')
     // live, not a "past" reading
     expect(html).not.toContain('tr-tv past')

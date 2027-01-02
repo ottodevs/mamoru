@@ -11,8 +11,8 @@ import { isMultichainTarget } from './monad-consent.tsx'
 // balance is left here. The app ships its Home copy in English only.
 export const moneyCopy = {
   incomplete: (chains: string) => `${chains} could not be read yet, so it is not in this total.`,
-  baseOnly: 'Showing Base only. The rest of your money is not in this total yet.',
-  unread: 'Part of your money could not be read yet, so it is not in this total.',
+  baseOnly: 'Showing Base only. The rest of your account is not in this total yet.',
+  unread: 'Part of your account could not be read yet, so this total may be short.',
   confirming: 'The total is being checked.',
   // Rowan, 3 Nov (literal): a bridge in progress is part of the total and says so under it.
   moving: (amount: string, from: string, to: string) => `${amount} USDC moving from ${from} to ${to}`,

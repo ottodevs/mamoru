@@ -7,7 +7,7 @@ import { askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear,
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
 import { approveOnce, lostLine, lostSends, type LostSend } from '../../src/web/lib/lost-answer.ts'
-import { activationLive, failedLine, neverSigned, withdrawalLine } from '../../src/web/lib/ops.ts'
+import { activationLive, failedLine, neverSigned, toDoAgain, withdrawalLine } from '../../src/web/lib/ops.ts'
 
 // otto/mamoru#682: an approval shows as done from the moment it is signed.
 const K = 'acct_5a7e'
@@ -82,7 +82,7 @@ describe('the history has it at once', () => {
       '50.00 USDC on its way.',
       '50.00 USDC on its way.',
       'Withdrew 50.00 USDC.',
-      'Your withdrawal did not go through. Your 50.00 USDC are still in your account.',
+      'Your withdrawal of 50.00 USDC did not go through. The money stayed in your account.',
     ])
   })
 })
@@ -472,7 +472,19 @@ describe('what came of it', () => {
     expect(lostSends.get(K)).toEqual([])
   })
   test('one that went out and did not go through says where the money is', () => {
-    expect(failedLine(op({ state: 'failed' }))).toBe('Your withdrawal did not go through. Your 50.00 USDC are still in your account.')
+    expect(failedLine(op({ state: 'failed' }))).toBe('Your withdrawal of 50.00 USDC did not go through. The money stayed in your account.')
+    expect(failedLine(op({ state: 'failed', amountUsdc: undefined }))).toBe('Your withdrawal did not go through. The money stayed in your account.')
+  })
+  test('it is to be approved again as the last one of its kind, and a withdrawal until another one was approved because of it', () => {
+    const at = (min: number) => T + min * 60_000
+    const failed = op({ opId: 'own-4-transfer', state: 'failed', updatedAt: new Date(at(5)).toISOString() })
+    const next = (min: number, over: Partial<OpView> = {}) => op({ opId: 'own-5-transfer', prepareId: at(min).toString(16).padStart(12, '0') + '5a7e'.repeat(8), state: 'confirmed', ...over })
+    const again = (...more: OpView[]) => toDoAgain(failed, [...more, failed])
+    expect([again(), again(next(6)), again(next(4)), again(next(6, { opId: 'own-3-transfer' }))]).toEqual([true, false, true, true])
+    // One that is still to be said, whatever came after it; and one that went through is nothing to do again.
+    expect([toDoAgain(failed, [next(6), failed], () => true), toDoAgain(next(6), [next(6)])]).toEqual([true, false])
+    const stop = { ...failed, opId: 'own-4-exit', kind: 'exit' } as OpView
+    expect([toDoAgain(stop, [stop]), toDoAgain(stop, [next(4, { opId: 'own-5-exit', kind: 'exit' }), stop])]).toEqual([true, false])
   })
   test('a Stop that did not go through says that Mamoru goes on', () => {
     expect(failedLine(op({ opId: 'own-9-exit', kind: 'exit', state: 'failed' }))).toBe('Mamoru did not stop.')

@@ -131,7 +131,7 @@ owner picks another.
   off when a strategy that was asked for a minute after its answer was lost does not have it: one asked for before says nothing. A transaction that
   was taken is called off only when the history says that it did not go through; one that ran ends as well with a Stop after it. Another strategy chosen after it ends either.
   One that ran and whose choice could not be stored (ST-03) is over too, when a strategy that was asked for a minute after the app knew that it ran does not have it: the owner is told
-  that the strategy did not change, and approves `70 / 30` again, which is an assertion by then (ST-02). If that choice is stored later still, it counts, unless another one was made.
+  that the strategy did not change, and approves `70 / 30` again, which is an assertion by then (ST-02). On an account that does not run by then the owner is told the same, with nothing to approve. If that choice is stored later still, it counts, unless another one was made.
   What came after a transaction is known by the time it was prepared, never by the place in the list: its own choice is stored after the operator
   answered, or never, and an older `70 / 30` is not its own. One that was refused is over only by a choice that the page did not have when it was signed:
   one made on another device while it was read is why it was refused, and the owner hears that. Every case is in the table of `strategy-settle.test.ts`. Closing the stage over the prompt is a no; once the signature is on its way it no longer stops it,
@@ -144,7 +144,7 @@ owner picks another.
   changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
   that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
   says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
-  owner closes it, approves again or reads it in the stage; only a recovery and signers that Mamoru does not know come before it. A transaction that failed is not offered again once another strategy was
+  owner closes it, approves again or reads it in the stage. A recovery and signers that Mamoru does not know come before it, and so does an approval whose answer was lost, which the history does not have. A transaction that failed is not offered again once another strategy was
   chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
   waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History the
   line under the title has the name of the new strategy, so that it is plain why. While nobody can say how it ended, that line says that it is being checked. It is no notice, and holds

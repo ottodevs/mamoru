@@ -27,10 +27,10 @@ export function needsRetry(op: OpView): boolean {
 /** otto/mamoru#682: what is said of a withdrawal until it is confirmed. */
 export const ON_ITS_WAY = 'On its way'
 export const STRATEGY_FAILED = 'Your new strategy did not go through.'
-/** What Home and the dialog say of one that went out and did not go through: where the money is, or that Mamoru goes on. */
+/** What Home and the dialog say of one that went out and did not go through: that the money did not leave, or that Mamoru goes on. It may be read late, so it says nothing of what the account has now. */
 export const failedLine = (op: OpView): string =>
   op.kind === 'transfer'
-    ? `Your withdrawal did not go through. Your ${op.amountUsdc ? `${usd(op.amountUsdc)} USDC are` : 'money is'} still in your account.`
+    ? `Your withdrawal${op.amountUsdc ? ` of ${takenOut(op)}` : ''} did not go through. The money stayed in your account.`
     : op.kind === 'exit'
       ? 'Mamoru did not stop.'
       : op.strategyMove
@@ -199,6 +199,12 @@ export function ownSeq(opId: string): number | null {
 export const laterOnes = (op: OpView, ops: readonly OpView[]): OpView[] => ops.filter((o) => o.kind === op.kind && !neverSigned(o) && (ownSeq(o.opId) ?? -1) > (ownSeq(op.opId) ?? Infinity))
 /** Whether another one of its kind was prepared after `op` failed. One that does not say when it was prepared counts as such. */
 export const madeAgain = (op: OpView, ops: readonly OpView[]): boolean => laterOnes(op, ops).some((o) => (preparedAt(o.prepareId) ?? Infinity) > Date.parse(op.updatedAt))
+/**
+ * What failed and is still to be approved again: the owner's last one of its kind, by the order they were sent and never by when their state last
+ * changed. Each withdrawal is another one, unless it was approved because this one failed. `owed`: one that is still to be said, whatever came after it.
+ */
+export const toDoAgain = (op: OpView, ops: readonly OpView[], owed: (op: OpView) => boolean = () => false): boolean =>
+  needsRetry(op) && (!laterOnes(op, ops).length || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, ops))))
 
 export const TERMINAL = new Set<OpView['state']>(['confirmed', 'failed'])
 

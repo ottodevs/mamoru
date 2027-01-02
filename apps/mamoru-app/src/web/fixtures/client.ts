@@ -622,8 +622,8 @@ const lostAs = answerAs?.get('lost') ?? null
 const LATER_MS = Number(answerAs?.get('later') ?? 6_000)
 const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
 const SEND_MS = Number(answerAs?.get('slowsend') ?? 0)
-const NO = { exit: { error: 'another operation of this account is still being settled from the chain: try again in a minute', code: 'OWNER_OP_SETTLING' }, other: { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' } }
-const refused = answerAs?.get('sent') === 'refused' ? <T>(kind?: OpView['kind']): Promise<T> => later(null, SEND_MS).then(() => Promise.reject(new ApiRequestError(409, kind === 'exit' ? NO.exit : NO.other))) : null
+const NO = { exit: { error: 'another operation of this account is still being settled from the chain: try again in a minute', code: 'OWNER_OP_SETTLING' }, renew: { error: 'the approval changed since this renewal was prepared: prepare it again', code: 'RENEWAL_STALE' }, activate: { error: 'the prepared transaction expired, prepare again', code: 'PREPARE_EXPIRED' }, other: { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' } }
+const refused = answerAs?.get('sent') === 'refused' ? <T>(kind?: OpView['kind']): Promise<T> => later(null, SEND_MS).then(() => Promise.reject(new ApiRequestError(409, kind === 'exit' || kind === 'renew' || kind === 'activate' ? NO[kind] : NO.other))) : null
 function didNot(kind: OpView['kind'], prepareId: string, amountUsdc?: string): OpView {
   liveState.n += 1
   const op: OpView = { opId: `own-${100 + liveState.n}-${kind}`, prepareId, kind, state: 'failed', code: 'OWNER_TX_REVERTS', ...(amountUsdc ? { amountUsdc } : {}), updatedAt: new Date().toISOString() }

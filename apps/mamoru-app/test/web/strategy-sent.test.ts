@@ -124,9 +124,12 @@ describe('how an approval ended, by what was read after it', () => {
     expect(settle(ran, { view: { ...NONE, askedAt: T + 3_659_999 }, f, ops }, T + 9_000_000)).toBe(ran)
     // The account is not read on its policy yet: 70 / 30 would be another transaction.
     expect(ended(ran, { asked: T + 3_660_000, ops })).toBe(ran)
-    expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...f, source: 'chain' } })).toBe(ran)
     const over = ended(ran, { asked: T + 3_660_000, ops, f })!
     expect(over).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.unchanged })
+    // A pause, or an approval that ended, leaves it on its policy, so there 70 / 30 is an assertion too.
+    for (const off of [{ paused: true }, { expired: true }]) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...f, approval: { ...f.approval!, ...off } } })).toEqual(over)
+    // One that does not run, or that its operator does not read, has nothing to approve: it is over all the same.
+    for (const off of [{ active: false }, { active: false, approval: null }, { source: 'chain' }] as const) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...strategyFunding('pools'), ...off } })).toEqual(over)
     // Its own choice, stored after all, and another one that was made meanwhile.
     expect([ended(over, { view: chose(4, 'policy'), ops, f }), ended(over, { view: chose(4, 'vault'), ops, f })]).toEqual([done, null])
   })

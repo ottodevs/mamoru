@@ -29,8 +29,8 @@ import { askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear,
 import { clearOf, fromKept, keepAccount, keptShown, SAY_AGE_MS, setClear } from '../lib/kept.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
 import { inHistory, isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend } from '../lib/lost-answer.ts'
-import { closedNotices, homeNotice, onItsWay, ownersFirst } from '../lib/notices.ts'
-import { activationLive, everStarted, failedLine, madeAgain, needsRetry, ownSeq, STRATEGY_FAILED, underWay, withdrawalLine } from '../lib/ops.ts'
+import { closedNotices, failuresInOrder, homeNotice, onItsWay, ownersFirst } from '../lib/notices.ts'
+import { activationLive, everStarted, failedLine, needsRetry, STRATEGY_FAILED, toDoAgain, underWay, withdrawalLine } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, lastLines, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
@@ -81,7 +81,7 @@ export const homeCopy = {
   pastTitle: 'Mamoru cannot read your account right now.',
   pastBody: 'Your money stays in your account. The balance above is the last reading; actions return when the live read does. Retrying.',
   // otto/mamoru#238: the operator does not answer, so the Worker read the account on-chain. Nothing about the engine is known.
-  chainTitle: 'Mamoru is not answering: actions are paused until it does.',
+  chainTitle: 'Mamoru is not answering, so actions are paused.',
   chainBodyListed: (ago: string) => `Your money stays in your account. The total is read from your account now: your idle money and the positions Mamoru recorded ${ago} ago. Fees not yet settled are left out. Retrying.`,
   chainBodyUnknown: 'Your money stays in your account. Positions could not be read, so the total shows only the money sitting idle and may be less than your account holds. Retrying.',
   chainReading: 'Read from your account',
@@ -2118,7 +2118,7 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
 export function LostNote({ l, can, onRetry, onClose }: { l: LostSend; can: (kind: Retried) => boolean | null; onRetry: (kind: Retried) => void; onClose: () => void }) {
   const maskText = useMaskText()
   // One that could not be checked is not offered again from here, nor one that has a screen of its own.
-  const kind = l.state === 'never' && inHistory(l.kind) ? l.kind : null
+  const kind = l.state === 'never' && (inHistory(l.kind) || l.kind === 'strategy') ? l.kind : null
   return (
     <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-over={l.state}>
       <span className="text-[0.85rem]">{maskText(lostLine(l))}</span>
@@ -2352,7 +2352,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const sentRenewal = opList.find((o) => o.kind === 'renew' && underWay(o)) ?? null
   const oldRenewal = opsKept && !!sentRenewal && !isSent(sentRenewal)
   // So does one that did not go through in that visit, which comes before a signature.
-  const oldFailure = opsKept && opList.some((o) => needsRetry(o) && !closed.includes(o.opId) && Date.now() - Date.parse(o.updatedAt) < RETRY_NOTE_MS)
+  const oldFailure = opsKept && opList.some((o) => toDoAgain(o, opList) && !closed.includes(o.opId) && Date.now() - Date.parse(o.updatedAt) < RETRY_NOTE_MS)
   const holdsRow = (oldRenewal || oldFailure) && !kept && !ops.isError
   const [heldEnough, setHeldEnough] = useState(false)
   useEffect(() => {
@@ -2591,39 +2591,25 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const heard = useRef<Heard>(new Map())
   const owed = (op: OpView) => stillToSay(op, opList, heard.current)
   const histRows = historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null), ...(choices ? { choices } : {}), owed })
-  // A failed owner operation still to approve again: the owner's last one of its kind (by the order they were sent, the
-  // sequence in "own-<n>-…", never by when their state last changed), from the last 7 days. One note per kind, but for withdrawals: each is another
-  // one, unless it was approved because this one failed.
-  const lastOwn = new Map<string, OpView>()
   // otto/mamoru#682: not from the last visit's history, where what failed may be done by now, nor beside its account: a retry acts on both.
   const opsNow = opsKept || kept ? [] : opList
-  for (const o of opsNow) {
-    const n = ownSeq(o.opId)
-    if (n === null) continue
-    const prev = lastOwn.get(o.kind)
-    if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
-  }
   // otto/mamoru#682: the transaction of a strategy is nothing to approve again once another one was chosen, which the strategy says: until that is read nothing is said of it.
   const choicesPending = strategiesOn && strategy.isPending
-  const lastMove = lastOwn.get('renew')
+  const lastMove = opsNow.find((o) => o.strategyMove && toDoAgain(o, opsNow))
   /** A Stop took its turn, which was said once; its notice was closed; another one was chosen since; or what comes of a later one is what is said now. */
   const moveOver = (op: OpView) => stoppedFirst(op, opList) || closed.includes(op.opId) || chosenSince(op, choices ?? []) || !!sentStrategy || (ended !== null && !itsLine)
-  // Not while the screen where it is approved again is open, or says it itself.
+  // A failed owner operation still to approve again, from the last 7 days. Not while the screen where that is done is open, or says it itself.
   const retries = (opsKept || kept ? [] : histRows).flatMap((r) => {
     if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
     const op = r.entry.op
     if (op.strategyMove ? choicesPending || moveOver(op) : closed.includes(op.opId)) return []
-    return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && (lastOwn.get(op.kind)?.opId === op.opId || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, opList)))) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
+    return toDoAgain(op, opList, owed) && op.kind !== inDialog && !said.includes(op.opId) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
   const itsOp = itsLine ? opList.find((o) => o.opId === itsLine) : undefined
   // Said once: by its line, or here when the history does not have that line.
   const unsaid = ended && (!itsLine || !(retries.some(({ op }) => op.opId === itsLine) || closed.includes(itsLine) || sentStrategy || (itsOp && chosenSince(itsOp, choices ?? [])))) ? ended : null
-  // otto/mamoru#682: what came to nothing, or could not be checked, one at a time too: the newest, and the next one once it is approved again or closed.
-  const failures = [
-    ...lostLines.filter(isOver).map((lost) => ({ at: lost.overAt ?? lost.at, lost })),
-    ...(unsaid?.state === 'refused' ? [{ at: unsaid.at, refused: unsaid }] : []),
-    ...retries.map(({ r, op }) => ({ at: Date.parse(op.updatedAt), r, op })),
-  ].sort((a, b) => b.at - a.at)
+  // otto/mamoru#682: what came to nothing, or could not be checked, one at a time too, and the next one once it is approved again or closed.
+  const failures = failuresInOrder({ lost: lostLines.filter(isOver), refused: unsaid?.state === 'refused' ? unsaid : null, rows: retries })
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(read)
@@ -2634,7 +2620,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const notice = homeNotice({
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
-    failed: failures.length > 0 || (opsPending || (choicesPending && !!lastMove?.strategyMove && needsRetry(lastMove) && !moveOver(lastMove)) ? null : false),
+    failed: failures.length > 0 || (opsPending || (choicesPending && !!lastMove && !moveOver(lastMove)) ? null : false),
     signature: cases.length > 0 ? (oldFailure && !ops.isError && !heldEnough ? null : true) : fundsRead ? false : null,
     // Nor is one asked for while nobody can say what came of the last one.
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !undecided(strategyHere) && !checking('strategy') && !strategyView.keptPools && !mine?.readOnly : null,
@@ -2642,7 +2628,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   })
   const failure = notice === 'failed' ? failures[0]! : null
   useEffect(() => {
-    heard.current = heardOf(heard.current, opList, failure && 'op' in failure ? [failure.op] : [])
+    // Under an open dialog, or on a tab with no notices, nobody has seen it.
+    const seen = failure && 'op' in failure && !quiet && !document.querySelector('dialog[open]')
+    heard.current = heardOf(heard.current, opList, seen ? [failure.op] : [])
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
@@ -2716,10 +2704,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     }
   }, [tab, latestAt, seenAt, ops.isSuccess, opsKept, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
-  // Another withdrawal waits while a strategy is being sent, as the button does.
-  // Nor is a strategy approved again while another one may still arrive.
-  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? (canChooseNow ? !sentStrategy && !undecided(strategyHere) && !lostSends.checking(accountKey, 'strategy') : null) : kind === 'renew' ? approvalAsk || null : kind === 'activate' ? canStart || canRestart || null : kind !== 'transfer' || !sentStrategy)
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || !!sentStrategy || lostSends.checking(accountKey, 'transfer') }
+  // A withdrawal is approved again when the button is on. Nor is a strategy approved again while another one may still arrive.
+  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? (canChooseNow ? !sentStrategy && !undecided(strategyHere) && !lostSends.checking(accountKey, 'strategy') : null) : kind === 'renew' ? approvalAsk || null : kind === 'activate' ? canStart || canRestart || null : kind !== 'transfer' || !actionsOff.withdrawOff)
   // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that this button would open on.
   const waitsOnCopy = dialog === 'withdraw' && (kept || (onCopy && actionsOff.withdrawOff))
   if (waitsOnCopy !== onCopy) setOnCopy(waitsOnCopy)
