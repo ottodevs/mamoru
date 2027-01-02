@@ -365,14 +365,16 @@ test('the first 70 / 30 while it is being sent: it waits to confirm, and the not
 })
 
 test('its answer comes after the account has it: Withdraw is still off, and the line still says why', async ({ page }) => {
-  await approved(page, 'slow&late=approval:14000', 'mix')
+  test.setTimeout(60_000)
+  await approved(page, 'slow&late=approval:20000', 'mix')
   await page.getByTestId('strategies-finish').click()
-  await expect(row(page)).toContainText('Mamoru is making the change', { timeout: 10_000 })
+  // The account says it with one of its own reads.
+  await expect(row(page)).toContainText('Mamoru is making the change', { timeout: 17_000 })
   await tab(page, 'Portfolio')
   await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeDisabled()
   await expect(page.getByTestId('strategy-note')).toHaveText('New strategy70 / 30')
   // And both are over with the answer.
-  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 15_000 })
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 25_000 })
   await expect(page.getByTestId('strategy-note')).toHaveCount(0)
 })
 
@@ -431,6 +433,7 @@ test('taken and then not gone through, with the stage closed: one line says so, 
   await expect(line).toContainText('Your new strategy did not go through.', { timeout: 15_000 })
   await expect(line).toHaveCount(1)
   await expect(refused(page)).toHaveCount(0)
+  await expect(page.locator('.sign-band')).toHaveCount(0)
   await tab(page, 'History')
   await expect(page.getByTestId('history')).toContainText('70 / 30 needs another approval')
   await tab(page, 'Portfolio')
@@ -442,14 +445,15 @@ test('taken and then not gone through, with the stage closed: one line says so, 
   expect(await prompts(page)).toHaveLength(2)
 })
 
-test('its turn went to a Stop, with the stage closed: one line says so, and it goes when it is closed', async ({ page }) => {
+test('its turn went to a Stop, with the stage closed: one line says so once Mamoru runs again, and it goes when it is closed', async ({ page }) => {
   await signed(page, 'beaten', 'mix')
   await page.getByTestId('strategies-finish').click()
-  await expect(refused(page)).toContainText('Mamoru stopped first, so your strategy did not change.', { timeout: 15_000 })
-  await expect(page.getByTestId('retry-note')).toHaveCount(0)
-  // Mamoru does not run: there is nothing to approve.
-  await expect(refused(page).getByRole('button')).toHaveText(['Close'])
-  await refused(page).getByRole('button').click()
+  // That Mamoru does not run is the one notice until then.
+  await expect(page.locator('.sign-band')).toContainText('Mamoru is not running on this money yet.', { timeout: 15_000 })
+  for (const line of [refused(page), page.getByTestId('retry-note')]) await expect(line).toHaveCount(0)
+  await expect(refused(page)).toContainText('Mamoru stopped first, so your strategy did not change.', { timeout: 25_000 })
+  for (const line of [page.locator('.sign-band'), page.getByTestId('retry-note')]) await expect(line).toHaveCount(0)
+  await refused(page).getByRole('button', { name: 'Close' }).click()
   await expect(refused(page)).toHaveCount(0)
   await expect(page.getByTestId('retry-note')).toHaveCount(0)
 })

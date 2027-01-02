@@ -8,7 +8,7 @@
 //   unread    the first approval is taken, and the strategy cannot be read just after it
 //   slow      an approval takes five seconds to be answered (&late=approval:<ms> for another time); slowno: it is refused then (the first one; `70 / 30` with &lost=never)
 //   never     the first approval is cut with no answer, after five seconds here and the client's own limit in the app (&late=approval:<ms>)
-//   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first
+//   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first, and Mamoru runs again some seconds after that
 //   stops     the account stops while its approval is on its way, which takes as long as with `slow`
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
@@ -192,6 +192,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         ops = [op, ...base]
         setTimeout(() => {
           stopped = start === 'beaten'
+          setTimeout(() => (stopped = false), 10_000)
           const at = new Date().toISOString()
           ops = [
             ...(stopped ? [{ opId: `own-${101 + c.id}-exit`, prepareId: fixtureApprovalId(calls.length), kind: 'exit', state: 'confirmed', txHash: `0x${'e'.repeat(64)}`, updatedAt: at } as OpView] : []),

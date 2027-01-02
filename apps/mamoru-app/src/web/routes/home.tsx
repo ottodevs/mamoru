@@ -2577,6 +2577,33 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   useEffect(() => {
     if (passed !== recoveryOff[askedFor] && passed.length) setRecoveryOff((all) => ({ ...all, [askedFor]: toldBy(all[askedFor] ?? [], asks.waiting) }))
   }, [passed, recoveryOff, askedFor, asks.waiting])
+  // otto/mamoru#682: the withdrawals that this page showed as gone, until it has said of each that it failed.
+  const heard = useRef<Heard>(new Map())
+  const owed = (op: OpView) => stillToSay(op, opList, heard.current)
+  const histRows = historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null), ...(choices ? { choices } : {}), owed })
+  // A failed owner operation still to approve again: the owner's last one of its kind (by the order they were sent, the
+  // sequence in "own-<n>-…", never by when their state last changed), from the last 7 days. One note per kind, but for withdrawals: each is another
+  // one, unless it was approved because this one failed.
+  const lastOwn = new Map<string, OpView>()
+  // otto/mamoru#682: not from the last visit's history, where what failed may be done by now, nor beside its account: a retry acts on both.
+  const opsNow = opsKept || kept ? [] : opList
+  for (const o of opsNow) {
+    const n = ownSeq(o.opId)
+    if (n === null) continue
+    const prev = lastOwn.get(o.kind)
+    if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
+  }
+  // Not while the screen where it is approved again is open, or says it itself.
+  const retries = (opsKept || kept ? [] : histRows).flatMap((r) => {
+    if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
+    const op = r.entry.op
+    // One that lost its turn to a Stop was said once, and there is nothing to approve.
+    if (op.strategyMove && stoppedFirst(op, opList)) return []
+    return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && (lastOwn.get(op.kind)?.opId === op.opId || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, opList)))) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
+  })
+  useEffect(() => {
+    heard.current = heardOf(heard.current, opList, retries.map(({ op }) => op))
+  })
   // otto/mamoru#617 (spec 019 ST-10, ST-14, ST-17), #616: one notice at a time (lib/notices.ts). The strategy waits behind any
   // signature and until the account's security is settled. Whoever only looks at the account sees its strategy, with nothing to press.
   const choosable = !!strategyView && !past && canChoose(read)
@@ -2592,7 +2619,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     signature: cases.length > 0 || (fundsRead ? false : null),
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !strategyView.keptPools && !mine?.readOnly : null,
     recoveryOffered: recoveryOffered(mine),
-    line: lostLines.length > 0 || unsaid !== null,
+    line: lostLines.length > 0 || unsaid !== null || retries.some(({ op }) => op.strategyMove),
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
@@ -2652,10 +2679,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#510: POSITIONS has a dot while money is moving (a transfer between networks, a move the engine works
   // through, an operation in progress); HISTORY while there are rows newer than this viewer's last visit to History.
   const moving = !!f && (transfers.length > 0 || !!plan || !!f.progress || !!f.engine?.placing)
-  // otto/mamoru#682: the withdrawals that this page showed as gone, until it has said of each that it failed.
-  const heard = useRef<Heard>(new Map())
-  const owed = (op: OpView) => stillToSay(op, opList, heard.current)
-  const histRows = historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null), ...(choices ? { choices } : {}), owed })
   const latestAt = ops.isSuccess ? (histRows.reduce<string | null>((a, r) => (r.entry.type === 'op' && isSent(r.entry.op) ? a : a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
@@ -2693,29 +2716,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
   // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
   const unpricedIdle = whole ? whole.s.idleTokens.filter((t) => t.unpriced).map((t) => t.token) : []
-  // A failed owner operation still to approve again: the owner's last one of its kind (by the order they were sent, the
-  // sequence in "own-<n>-…", never by when their state last changed), from the last 7 days. One note per kind, but for withdrawals: each is another
-  // one, unless it was approved because this one failed.
-  const lastOwn = new Map<string, OpView>()
-  // otto/mamoru#682: not from the last visit's history, where what failed may be done by now, nor beside its account: a retry acts on both.
-  const opsNow = opsKept || kept ? [] : opList
-  for (const o of opsNow) {
-    const n = ownSeq(o.opId)
-    if (n === null) continue
-    const prev = lastOwn.get(o.kind)
-    if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
-  }
-  // Not while the screen where it is approved again is open, or says it itself.
-  const retries = (opsKept || kept ? [] : histRows).flatMap((r) => {
-    if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
-    const op = r.entry.op
-    // One that lost its turn to a Stop was said once, and there is nothing to approve.
-    if (op.strategyMove && stoppedFirst(op, opList)) return []
-    return needsRetry(op) && op.kind !== inDialog && !said.includes(op.opId) && (lastOwn.get(op.kind)?.opId === op.opId || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, opList)))) && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
-  })
-  useEffect(() => {
-    heard.current = heardOf(heard.current, opList, retries.map(({ op }) => op))
-  })
   // otto/mamoru#682: what is on its way out, once its sheet is closed.
   const wayOut = inDialog === 'transfer' ? null : goingOut(opList)
   const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
@@ -2743,7 +2743,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
     ...lostLines.map((l) => note(`lost:${l.id}`, <LostNote l={l} off={kept || opsKept || (l.kind === 'transfer' && !canRetry('transfer'))} onRetry={(kind) => (lostSends.drop(l.id), retry(kind))} onClose={() => lostSends.close(l.id)} />, 'lost-note')),
-    ...(unsaid
+    // Behind a notice that comes first it waits: it is kept until it is read.
+    ...(unsaid && notice === null
       ? [
           note(
             'strategy',
