@@ -190,7 +190,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     setSigning(asked)
     // A renewal on its way is dropped: this is the one that was read. Nothing is waited for before the prompt.
     void qc.cancelQueries({ queryKey: checkKey })
-    const done = await approveStrategy({ api, qc, accountKey, asked, before, signal, sign: (closes) => signWithPasskey(accountKey, asked, closes), onSend: () => pendingApproval.set(accountKey, (left.now = { state: 'sending', strategy: s, at: Date.now(), ...('tx' in asked ? { op: asked.tx.prepareId, newestWhenSigned: before } : { before }) })), read: readAgain })
+    const done = await approveStrategy({ api, qc, accountKey, asked, before, signal, sign: (closes) => signWithPasskey(accountKey, asked, closes), onSend: (newestWhenSigned) => pendingApproval.set(accountKey, (left.now = { state: 'sending', strategy: s, at: Date.now(), ...('tx' in asked ? { op: asked.tx.prepareId, newestWhenSigned } : { before }) })), read: readAgain })
     if (!done.ok && !done.sent && done.prompt) report({ problem: done.prompt, step: 'sign' })
     // What was signed is spent, or too old: the next approval signs a new one. The other strategy's was over the account before it.
     if (done.sent) qc.removeQueries({ queryKey: ['strategy-check', accountKey], type: 'inactive' })

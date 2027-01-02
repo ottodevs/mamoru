@@ -66,16 +66,19 @@ export type Approval = { ok: true; sent: true } | { ok: false; sent: false; mess
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what was signed is shown
- * while it is being sent (lib/strategy-sent.ts), and from then on what the Worker answers. `before`: the newest choice until now, which tells one that has no transaction from it, and what a refused one is over by. `sign` runs at once, inside the gesture, and its
- * prompt closes with the signal it gets; `onSend` once the signature is on its way, when closing the stage no longer stops it. `read` null: it could not be read.
+ * while it is being sent (lib/strategy-sent.ts), and from then on what the Worker answers. `before`: the newest choice until now, which tells one that has no transaction from it. `sign` runs at once, inside the gesture, and its
+ * prompt closes with the signal it gets; `onSend` once the signature is on its way, when closing the stage no longer stops it, with the newest choice that the page has then. `read` null: it could not be read.
  */
-export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: (signal: AbortSignal) => Promise<Proof>; onSend?: () => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
+export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; accountKey: string; asked: Asked; before: number; signal: AbortSignal; sign: (signal: AbortSignal) => Promise<Proof>; onSend?: (newestWhenSigned: number) => void; read: () => Promise<StrategyView | null> }): Promise<Approval> {
   const { api, accountKey, asked } = d
   if (!stillGood(asked)) return { ok: false, sent: false, message: copy.review.expired }
   let sent = false
+  /** Another device may have chosen while the prompt was open, and the page has read it. */
+  let newestWhenSigned = d.before
   const onSend = () => {
     sent = true
-    d.onSend?.()
+    newestWhenSigned = d.qc.getQueryData<StrategyView>(queryKeys.strategy(accountKey))?.choice?.id ?? d.before
+    d.onSend?.(newestWhenSigned)
   }
   /** What the answer said when it was a no: a refusal, or a transaction that did not run. */
   let no: { message: string; line?: string } | null = null
@@ -91,7 +94,7 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
         const onLost = () => ((told = true), done(null))
         approveOnce({ api, qc: d.qc, what: { id: prepareId, accountKey, kind: 'strategy' }, sign: d.sign, send, signal: d.signal, onSend, onLost }).then(done, (e: unknown) => {
           // Why it was refused is not kept: the stage that is still open hears it from here.
-          if (told && e instanceof SearchOver && e.refusal) later({ state: 'refused', strategy: asked.strategy, at: Date.now(), op: prepareId, newestWhenSigned: d.before, message: e.message })
+          if (told && e instanceof SearchOver && e.refusal) later({ state: 'refused', strategy: asked.strategy, at: Date.now(), op: prepareId, newestWhenSigned, message: e.message })
           failed(e)
         })
       })

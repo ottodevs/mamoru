@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { StrategyView } from '@mamoru/domain'
 import { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
+import { queryKeys } from '../../src/web/api/queries.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
 import { fixtureApprovalId } from '../../src/web/fixtures/strategies.ts'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
@@ -25,7 +26,8 @@ const seen = (id: number, strategy: 'vault' | 'policy'): StrategyView => {
 const NONE: StrategyView = { choice: null, keptPools: false, choices: [] }
 
 /** `answer`: what the send does. `after`: what the Worker says when it is read again (null: it could not be read). */
-function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView | null, over: { before?: number; sign?: (closes: AbortSignal) => Promise<typeof PROOF>; signal?: AbortSignal; /** What Mamoru says of the approval, when it is asked. */ came?: () => Promise<unknown> } = {}) {
+function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView | null, over: { before?: number; sign?: (closes: AbortSignal) => Promise<typeof PROOF>; signal?: AbortSignal; /** What Mamoru says of the approval, when it is asked. */ came?: () => Promise<unknown>; /** What the page reads of the strategy while the prompt is open. */ meanwhile?: StrategyView; onSend?: (newest: number) => void } = {}) {
+  const qc = new QueryClient()
   const sent: unknown[] = []
   let reads = 0
   const send = (kind: string) => (_k: string, body: unknown) => {
@@ -34,7 +36,12 @@ function world(asked: Asked, answer: () => Promise<unknown>, after: StrategyView
   }
   const api = { strategyChoose: send('choose'), strategyMove: send('move'), ops: async () => ({ ops: [] }), approval: over.came ?? (async () => ({ state: 'never' })) } as unknown as ApiClient
   const run = approveStrategy({
-    api, qc: new QueryClient(), accountKey: 'k', asked, before: over.before ?? 0, signal: over.signal ?? new AbortController().signal, sign: over.sign ?? (async () => PROOF),
+    api, qc, accountKey: 'k', asked, before: over.before ?? 0, signal: over.signal ?? new AbortController().signal, ...(over.onSend ? { onSend: over.onSend } : {}),
+    sign: async (closes) => {
+      const proof = await (over.sign ?? (async () => PROOF))(closes)
+      if (over.meanwhile) qc.setQueryData(queryKeys.strategy('k'), over.meanwhile)
+      return proof
+    },
     read: async () => {
       reads++
       return after
@@ -121,16 +128,19 @@ describe('the first 70 / 30', () => {
   })
   // Once it was signed, only Mamoru's word that it was not sent makes a refusal of it.
   test('that was refused, and nobody knows yet whether it left: it is checked, and then the stage that is open says why', async () => {
-    for (const closed of [false, true]) {
+    for (const [closed, meanwhile] of [[false], [true], [false, seen(4, 'vault')]] as const) {
+      const left: number[] = []
       const stage = new AbortController()
       let known: (v: unknown) => void = () => undefined
-      const { result } = await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE, { before: 3, signal: stage.signal, came: () => new Promise((r) => (known = r)) })
+      const { result } = await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), NONE, { before: 3, ...(meanwhile ? { meanwhile } : {}), onSend: (newest) => left.push(newest), signal: stage.signal, came: () => new Promise((r) => (known = r)) })
       expect(result).toMatchObject({ lost: true, message: lostCopy.checking('strategy') })
       if (closed) stage.abort()
       known({ state: 'never' })
       await new Promise((r) => setTimeout(r, 5))
       // Closed over it: Home says that it was not sent.
-      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, op: P0, newestWhenSigned: 3, message: 'said PAUSE_STATE_CHANGED' }, []])
+      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, op: P0, newestWhenSigned: meanwhile ? 4 : 3, message: 'said PAUSE_STATE_CHANGED' }, []])
+      // The stage notes the same.
+      expect(left).toEqual([meanwhile ? 4 : 3])
       pendingApproval.set('k', null)
       for (const l of lostSends.get('k')) lostSends.drop(l.id)
     }

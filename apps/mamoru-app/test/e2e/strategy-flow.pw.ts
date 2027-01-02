@@ -8,7 +8,7 @@ import { FIXTURE_ACCOUNT_KEY } from '../../src/web/fixtures/empty-account.ts'
 test.skip(process.env.MAMORU_FIXTURE_LIVE !== '1', 'needs the fixture dev server with the live gate (see the comment at the top)')
 
 /** `over`: the WebAuthn challenge, in hex. `calls`: how much the app had asked the Worker for by then. */
-type Prompts = { asked: { ids: number; gesture: boolean; over: string; calls: number }[]; answer: 'yes' | 'closed' }
+type Prompts = { asked: { ids: number; gesture: boolean; over: string; calls: number }[]; answer: 'yes' | 'closed' | 'open' }
 declare global {
   var passkey: Prompts
   var strategyCalls: string[] | undefined
@@ -22,6 +22,7 @@ const scripted = (page: Page) =>
     navigator.credentials.get = async (o?: CredentialRequestOptions) => {
       globalThis.passkey.asked.push({ ids: o?.publicKey?.allowCredentials?.length ?? 0, gesture: navigator.userActivation.isActive, over: [...new Uint8Array(o!.publicKey!.challenge as ArrayBuffer)].map((b) => b.toString(16).padStart(2, '0')).join(''), calls: globalThis.strategyCalls?.length ?? 0 })
       await new Promise((r) => setTimeout(r, 200))
+      while (globalThis.passkey.answer === 'open') await new Promise((r) => setTimeout(r, 50))
       if (globalThis.passkey.answer === 'closed') throw new DOMException('closed', 'NotAllowedError')
       const bytes = () => new Uint8Array([1, 2, 3]).buffer
       return { id: 'Zml4dHVyZQ', response: { authenticatorData: bytes(), clientDataJSON: bytes(), signature: bytes() } } as unknown as Credential
@@ -693,8 +694,8 @@ test('the strategy under review is chosen on another device: it is the one in fo
 })
 
 // That one was there before the approval, so it does not take its place: what the person approved was refused, and they hear it.
-for (const deaf of [false, true])
-  test(`100% vault is chosen on another device while the first 70 / 30 is read, which is then refused, and the stage closed before its answer is checked${deaf ? ', which cannot be' : ''}: Home says why`, async ({ page }) => {
+for (const [deaf, prompt] of [[false, false], [true, false], [false, true], [true, true]] as const)
+  test(`100% vault is chosen on another device while ${prompt ? 'the prompt of the first 70 / 30 is open' : 'the first 70 / 30 is read'}, which is then refused, and the stage closed before its answer is checked${deaf ? ', which cannot be' : ''}: Home says why`, async ({ page }) => {
     test.setTimeout(60_000)
     const world = (w: { deaf: boolean } | 'vault') =>
       page.evaluate((w) => {
@@ -710,11 +711,20 @@ for (const deaf of [false, true])
     await expect(approve(page)).toBeEnabled()
     const reads = async () => (await calls(page)).filter((c) => c === 'strategy').length
     const before = await reads()
+    if (prompt) {
+      // A prompt is good for a minute.
+      await page.clock.fastForward('00:40')
+      await page.evaluate(() => void (globalThis.passkey.answer = 'open'))
+      await hold(page)
+      await expect.poll(async () => (await prompts(page)).length).toBe(1)
+    }
     await world('vault')
     // The strategy is read each minute.
-    await page.clock.fastForward('01:01')
+    await page.clock.fastForward(prompt ? '00:25' : '01:01')
     await expect.poll(reads).toBeGreaterThan(before)
-    await hold(page)
+    await expect(row(page)).toContainText('100% vault')
+    if (prompt) await page.evaluate(() => void (globalThis.passkey.answer = 'yes'))
+    else await hold(page)
     await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
     await world({ deaf: true })
     // Refused, and the strategy is being read: no time goes by until the stage is closed.
