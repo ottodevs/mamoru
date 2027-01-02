@@ -614,12 +614,12 @@ if (wtop === 'flight' || wtop === 'done') {
 
 // ?lost=landed|failed|never|unchecked (dev only, otto/mamoru#680): the answer to what the owner approved never comes, and for 6 s it is
 // being worked on, also for a page that is loaded again or another tab. Then `landed`: it was taken; `failed`: so, and it did not go
-// through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute.
+// through; `never`: it was not sent. `unchecked`: nobody can say; &then=sent|failed|in-hand|never: 200 s after it left, somebody can. &slowly: that the answer never comes is known after a minute. &later=<ms>: in place of the 6 s.
 // ?sent=failed: answered, and it did not go through. ?sent=refused: refused, and nothing left. ?slowsend=<ms>: the answer takes so long.
 // ?sent=fails: it was taken, and 3 s later it did not go through. ?sent=first-fails: so the first one, after 14 s, and the ones after it do.
 const answerAs = typeof location === 'undefined' ? null : new URLSearchParams(location.search)
 const lostAs = answerAs?.get('lost') ?? null
-const LATER_MS = 6_000
+const LATER_MS = Number(answerAs?.get('later') ?? 6_000)
 const unanswered = <T>(): Promise<T> => later(null, answerAs?.has('slowly') ? 60_000 : 800).then(() => Promise.reject(new ApiRequestError(504, { error: 'Mamoru is checking it. Look at your account before you approve again.', code: 'SEND_UNKNOWN' })))
 const SEND_MS = Number(answerAs?.get('slowsend') ?? 0)
 const NO = { exit: { error: 'another operation of this account is still being settled from the chain: try again in a minute', code: 'OWNER_OP_SETTLING' }, other: { error: 'You can withdraw less than that right now.', code: 'INSUFFICIENT_FUNDS' } }

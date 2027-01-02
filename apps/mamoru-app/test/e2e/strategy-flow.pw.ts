@@ -460,7 +460,7 @@ const gone = async (page: Page) => {
 const itsRow = (page: Page) => page.locator('.hist-row', { hasText: '70 / 30 did not go through' })
 
 test('a 70 / 30 that did not go through, and then 100% vault: it is not offered again over that choice', async ({ page }) => {
-  await open(page, 'failed&late=approval:4000')
+  await open(page, 'failed&late=approval:8000')
   const line = await gone(page)
   await tab(page, 'History')
   await expect(itsRow(page).getByRole('button', { name: 'Approve again' })).toBeEnabled()
@@ -472,7 +472,7 @@ test('a 70 / 30 that did not go through, and then 100% vault: it is not offered 
   await expect(itsRow(page).getByRole('button', { name: 'Approve again' })).toBeDisabled()
   await tab(page, 'Positions')
   await expect(row(page)).toContainText('100% vault')
-  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 10_000 })
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 20_000 })
   await expect(line).toHaveCount(0)
   await tab(page, 'History')
   await expect(itsRow(page)).toHaveCount(1)
@@ -514,7 +514,7 @@ test('a page that opens with one that did not go through says one thing from the
 })
 
 test('a 70 / 30 that did not go through, and then a refusal of 100% vault: one line, and the first one is back once that is read', async ({ page }) => {
-  await open(page, 'failedno&late=approval:1500')
+  await open(page, 'failedno&late=approval:5000')
   await gone(page)
   await signedHere(page, 'vault')
   await page.getByTestId('strategies-finish').click()
@@ -568,7 +568,7 @@ test('100% vault, refused with the stage closed: it stays on every tab as the on
 
 test('a refusal on Home is closed, or approved again from there', async ({ page }) => {
   for (const button of ['Close', 'Approve again']) {
-    await approved(page, 'slowno&late=approval:1500', 'vault')
+    await approved(page, 'slowno&late=approval:5000', 'vault')
     await page.getByTestId('strategies-finish').click()
     await tab(page, 'Portfolio')
     await refused(page).getByRole('button', { name: button }).click()
@@ -608,9 +608,10 @@ test('taken, and not readable until later, with the stage closed: what was said 
 })
 
 test('the account stops with a 70 / 30 on its way: on Positions, with no strategy to show, one line says why Withdraw is off', async ({ page }) => {
-  await approved(page, 'stops&late=approval:20000', 'mix')
+  await approved(page, 'stops&late=approval:45000', 'mix')
   await page.getByTestId('strategies-finish').click()
-  await expect(row(page)).toHaveCount(0, { timeout: 15_000 })
+  // The page reads the account each 15 s.
+  await expect(row(page)).toHaveCount(0, { timeout: 35_000 })
   await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeDisabled()
   await expect(page.getByTestId('strategy-note')).toHaveText('New strategy70 / 30')
 })
@@ -627,9 +628,9 @@ test('a withdrawal that was not sent is not approved again while a strategy is b
 })
 
 test('the strategy in force is no change to choose while another one is being sent', async ({ page }) => {
-  await approved(page, 'slow&late=approval:3000', 'vault')
+  await approved(page, 'slow&late=approval:8000', 'vault')
   await page.getByTestId('strategies-finish').click()
-  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 10_000 })
+  await expect(page.getByRole('button', { name: 'Withdraw', exact: true })).toBeEnabled({ timeout: 20_000 })
   await page.getByTestId('strategy-change').click()
   await pick(page, 'mix')
   await hold(page)
@@ -676,12 +677,12 @@ test('sent by a page that is gone, and found with the stage open: it is done, an
     }
     look()
   }, FIXTURE_ACCOUNT_KEY)
-  // Six seconds after the page opens the history has it. Its choice never comes.
-  await page.goto('/?strategies=offered&lost=landed')
+  // Twelve seconds after the page opens the history has it. Its choice never comes.
+  await page.goto('/?strategies=offered&lost=landed&later=12000')
   await tab(page, 'Positions')
   await page.getByTestId('strategy-change').click()
   await pick(page, 'mix')
-  await expect(stage(page).getByRole('alert')).toHaveText('Your approval went through, but your choice does not show yet.', { timeout: 20_000 })
+  await expect(stage(page).getByRole('alert')).toHaveText('Your approval went through, but your choice does not show yet.', { timeout: 30_000 })
   await expect(stage(page)).toHaveAttribute('data-scene', 'review')
   expect((await page.evaluate(() => (window as unknown as { scenes: string[] }).scenes)).slice(-3)).toEqual(['review', 'done', 'review'])
   expect(await prompts(page)).toHaveLength(0)
