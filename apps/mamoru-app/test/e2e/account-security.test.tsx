@@ -108,6 +108,9 @@ describe('one notice at a time (#616)', () => {
     expect(at(accountSecurity(status(0), false), unread)).toBeNull()
     expect(at(accountSecurity(status(0), false), { strategies: null })).toBe('security')
     expect(at(accountSecurity(status(2), false), { strategies: null })).toBeNull()
+    // #682: nor is it known yet whether an approval did not go through.
+    for (const level of [0, 2] as const) expect(at(accountSecurity(status(level), false), { line: null })).toBeNull()
+    expect(at(accountSecurity(status(0), false), { line: null, signature: true })).toBe('signature')
     expect(at(accountSecurity(status(0), false), { signature: true, strategies: null })).toBe('signature')
     expect(at(undefined, { ...unread, recovery: true })).toBe('recovery')
     expect(at(accountSecurity(status('waiting'), true), unread)).toBe('security')

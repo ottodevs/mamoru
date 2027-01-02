@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { FundingView, OpView } from '@mamoru/domain'
 import { historyRows } from '../../src/web/lib/history.ts'
-import { maxOptions, pickTier, savingsMax, savingsShortMessage, WITHDRAW_NOTE_MS, withdrawInFlight, withdrawNoteLine, withdrawRequest, withdrawSteps, withdrawTiersFor } from '../../src/web/lib/withdraw-tiers.ts'
+import { maxOptions, pickTier, savingsMax, savingsShortMessage, withdrawRequest, withdrawSteps, withdrawTiersFor } from '../../src/web/lib/withdraw-tiers.ts'
 
 // otto/mamoru#202 (withdraw_tiers): the savings figure, the path a typed amount takes at its boundaries, the steps of a
 // withdrawal and where they show (the notice area while it settles, one History row after).
@@ -101,23 +101,6 @@ describe('withdrawSteps', () => {
     const steps = withdrawSteps(withdrawal({ state: 'confirmed', txHash: TX }))
     expect(steps[1]!.text).toBe('Unwound 35% of your USDC / WETH position')
     expect(steps.every((s) => s.state === 'done')).toBe(true)
-  })
-})
-
-describe('the notice area', () => {
-  const now = Date.parse(at(0))
-  test('shows a tiered withdrawal while it settles', () => {
-    expect(withdrawInFlight([withdrawal()], now)?.opId).toBe('own-3-transfer')
-    expect(withdrawNoteLine(withdrawal())).toBe('120.00 USDC to 0xcccc…cccc · 5 steps')
-  })
-  test('keeps it for two minutes after it confirms, then leaves it to History', () => {
-    const done = withdrawal({ state: 'confirmed', txHash: TX })
-    expect(withdrawInFlight([done], now + WITHDRAW_NOTE_MS - 1)).not.toBeNull()
-    expect(withdrawInFlight([done], now + WITHDRAW_NOTE_MS)).toBeNull()
-  })
-  test('never a failed one (the retry note has it) nor one without a tier (flag off)', () => {
-    expect(withdrawInFlight([withdrawal({ state: 'failed' })], now)).toBeNull()
-    expect(withdrawInFlight([withdrawal({ tier: undefined })], now)).toBeNull()
   })
 })
 

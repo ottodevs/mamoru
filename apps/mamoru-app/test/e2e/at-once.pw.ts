@@ -34,7 +34,9 @@ const total = (page: Page) => page.getByTestId('total')
 const button = (page: Page) => page.getByRole('button', { name: 'Withdraw', exact: true }).locator('visible=true').first()
 const sheet = (page: Page) => page.locator('dialog[open]')
 const tab = (page: Page, name: string) => page.getByRole('link', { name: new RegExp(`^${name}`) }).locator('visible=true').first()
-const notes = (page: Page) => page.getByTestId(/^(sending|lost|retry|withdraw)-note$/)
+/** What needs the person, and what is on its way: a box, and the line under the title. */
+const notes = (page: Page) => page.getByTestId(/^(lost|retry)-note$/)
+const way = (page: Page) => page.getByTestId('tab-doing')
 async function review(page: Page) {
   await button(page).click()
   await page.getByPlaceholder('0.00').fill('10')
@@ -59,8 +61,8 @@ test('a withdrawal is on its way as it is signed, and its answer changes nothing
   await done(page)
   await expect(total(page)).toContainText(AFTER, { timeout: 1_000 })
   // Why there is no other one yet, in one line.
-  await expect(notes(page)).toHaveCount(1)
-  await expect(notes(page)).toHaveText('On its way10.00 USDC')
+  await expect(way(page)).toHaveText(WAY)
+  await expect(page.getByTestId('frame-notes')).toHaveCount(0)
   await expect(button(page)).toBeDisabled()
   await tab(page, 'History').click()
   const row = page.locator('.hist-row').first()
@@ -71,9 +73,9 @@ test('a withdrawal is on its way as it is signed, and its answer changes nothing
   // The answer, and then the reading that has it: the line and the row say the same, and until then not that it is done.
   await expect(row).toContainText('Withdrew 10.00 USDC', { timeout: 18_000 })
   await expect(row).not.toContainText('On its way')
-  await expect(notes(page)).toHaveCount(0)
   expect([await page.locator('.hist-row').count(), await row.evaluate((el) => (el as HTMLElement & { same?: true }).same)]).toEqual([rows, true])
   await tab(page, 'Portfolio').click()
+  await expect(way(page)).toHaveText('')
   await expect(button(page)).toBeEnabled()
   await expect(total(page)).toContainText(AFTER)
   await page.waitForTimeout(3_000)
@@ -151,16 +153,16 @@ test('another tab keeps it once it was answered, whatever it reads of the histor
   await done(page)
   for (const p of [other, deaf]) {
     await expect(total(p)).toContainText(AFTER)
-    await expect(notes(p)).toHaveText('On its way10.00 USDC')
+    await expect(way(p)).toHaveText(WAY)
   }
   // Answered, and read or not. The one that can read the history does so without being asked.
   await expect(button(page)).toBeEnabled({ timeout: 5_000 })
-  await expect(notes(other)).toHaveCount(0, { timeout: 15_000 })
+  await expect(way(other)).toHaveText('', { timeout: 15_000 })
   await tab(other, 'History').click()
   await expect(other.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC')
   await expect(other.locator('.hist-row').filter({ hasText: '10.00 USDC' })).toHaveCount(1)
   for (const p of [other, deaf]) expect(await totals(p)).toEqual([BEFORE, AFTER])
-  await expect(notes(deaf)).toHaveText('On its way10.00 USDC')
+  await expect(way(deaf)).toHaveText(WAY)
 })
 
 test('with no history read yet, its answer changes nothing either', async ({ page }) => {
@@ -170,7 +172,7 @@ test('with no history read yet, its answer changes nothing either', async ({ pag
   await done(page)
   await expect(button(page)).toBeDisabled()
   await expect(button(page)).toBeEnabled({ timeout: 5_000 })
-  await expect(notes(page)).toHaveText('On its way10.00 USDC')
+  await expect(way(page)).toHaveText(WAY)
   await tab(page, 'History').click()
   await expect(page.locator('.hist-row').first()).toContainText('Withdrew 10.00 USDC', { timeout: 25_000 })
   expect(await totals(page)).toEqual([BEFORE, AFTER])
@@ -181,8 +183,8 @@ test('a history that could not be read after the answer is read again until it h
   await expect(total(page)).toContainText(BEFORE)
   await withdraw(page)
   await done(page)
-  await expect(notes(page)).toHaveText('On its way10.00 USDC')
-  await expect(notes(page)).toHaveCount(0, { timeout: 25_000 })
+  await expect(way(page)).toHaveText(WAY)
+  await expect(way(page)).toHaveText('', { timeout: 25_000 })
   await tab(page, 'History').click()
   await expect(page.locator('.hist-row').filter({ hasText: 'Withdrew 10.00 USDC' })).toHaveCount(1)
   expect(await totals(page)).toEqual([BEFORE, AFTER])
@@ -214,7 +216,7 @@ test('the first one fails and this page hears of it after the next one was appro
   await page.clock.fastForward(15_000)
   await withdraw(page)
   await done(page)
-  await expect(notes(page)).toHaveText('On its way20.00 USDC')
+  await expect(way(page)).toHaveText('20.00 USDC on its way.')
   await page.clock.fastForward(50_000)
   await expect(page.getByTestId('retry-note')).toHaveText(/^Your withdrawal did not go through\. Your 10\.00 USDC are still in your account\./)
 })
@@ -236,7 +238,7 @@ test('a page loaded again and another tab show the same', async ({ page, context
     // The tabs took the demo out of the address.
     if (p === page) await page.goto(demo)
     await expect(total(p)).toContainText(AFTER)
-    await expect(notes(p)).toHaveCount(1)
+    await expect(way(p)).toHaveText(WAY)
     await expect(button(p)).toBeDisabled()
     await tab(p, 'History').click()
     await expect(p.locator('.hist-row').first()).toContainText('Withdrawal of 10.00 USDC')
@@ -340,77 +342,76 @@ test('a renewal that is refused: its band is back, and one line says why', async
   await expect(notes(page)).toContainText('Your renewal was not sent.')
 })
 
-/** Once, and in view as it is approved: on a phone the status line is on top, on every tab; on a wide page it is where it always is. */
+/** Once, in view as it is approved, and the same on Portfolio and Positions. */
 async function said(page: Page, text: string) {
   const line = page.getByText(text).locator('visible=true')
   await expect(line).toHaveCount(1, { timeout: 1_000 })
   await expect(line).toBeInViewport({ timeout: 1_000 })
-  const top = page.getByTestId('engine-line-top')
-  if (page.viewportSize()!.width >= 760) return expect(top).toBeHidden()
-  await expect(top).toHaveText(text)
+  await expect(way(page)).toHaveText(text)
   for (const name of ['Positions', 'Portfolio']) {
     await tab(page, name).click()
     await expect(line).toHaveCount(1)
-    await expect(top).toBeInViewport()
+    await expect(way(page)).toHaveText(text)
   }
 }
 
-/**
- * What the line on top does as `act` closes the sheet, with its time in the hand of the test: a busy machine draws few frames, so none is counted.
- * `steps`: how far the buttons of the page are from where they were as it begins, half way and at its end, and `after`, once it is over. `ms`: how
- * long it takes. `sheet`: how long the sheet takes that is leaving in that moment; null where none is.
- */
-async function lineComes(page: Page, act: () => Promise<void>): Promise<{ steps: [number, number, number]; ms: number; sheet: number | null; after: number }> {
-  await page.evaluate(() => {
-    const at = () => new Map([...document.querySelectorAll('main button, main a, nav a')].filter((e) => !e.closest('dialog')).map((e) => [e, e.getBoundingClientRect()] as const).filter(([, r]) => r.width > 0))
-    let first = at()
-    document.addEventListener('click', () => void (first = at()), { capture: true, once: true })
-    const moved = () => Math.max(...[...at()].map(([e, r]) => Math.abs((first.get(e) ?? r).top - r.top)))
-    const took = (a: Animation | undefined) => Number(a?.effect?.getComputedTiming().duration ?? 0)
-    new MutationObserver((_, o) => {
-      const line = document.querySelector('.soft')
-      if (!line) return
-      o.disconnect()
-      const leaves = document.querySelector('dialog[popover]')
-      const a = line.getAnimations()[0]
-      const ms = took(a)
-      a?.pause()
-      const steps = [0, 0.5, 1].map((part) => {
-        if (a) a.currentTime = part * ms
-        return moved()
-      })
-      if (a) a.currentTime = 0
-      a?.play()
-      const sheet = leaves && took(leaves.getAnimations().find((x) => (x as CSSAnimation).animationName === 'sheet-leave'))
-      Object.assign(window, { came: Promise.resolve(a?.finished).then(() => ({ steps, ms, sheet, after: moved() })) })
-    }).observe(document.body, { childList: true, subtree: true })
+/** From now on, how far from its place the title, or any button of the page, has been. */
+const watch = (page: Page) =>
+  page.evaluate(() => {
+    const at = () => new Map([...document.querySelectorAll('h1, main button, main a')].filter((e) => !e.closest('dialog')).map((e) => [e, e.getBoundingClientRect()] as const).filter(([, r]) => r.width > 0))
+    const first = at()
+    const w = window as unknown as { moved: number }
+    w.moved = 0
+    const look = () => {
+      for (const [e, r] of at()) w.moved = Math.max(w.moved, Math.abs(r.top - (first.get(e) ?? r).top))
+      requestAnimationFrame(look)
+    }
+    look()
   })
-  await act()
-  await page.waitForFunction(() => 'came' in window)
-  return page.evaluate(() => (window as unknown as { came: ReturnType<typeof lineComes> }).came)
-}
-test('the line on top comes with the sheet that leaves: no button moves after it', async ({ page }) => {
-  await open(page, `${V7}&slowsend=6000`)
+const moved = (page: Page) => page.evaluate(() => (window as unknown as { moved: number }).moved)
+test('nothing moves when a withdrawal is on its way, nor when it is there', async ({ page }) => {
+  await open(page, `/?strategies=vault&slowsend=3000`)
+  await expect(page.getByTestId('security-note')).toBeVisible()
+  await expect(button(page)).toBeEnabled()
+  await expect(page.getByTestId('vs-idle-toggle')).toBeVisible()
+  await watch(page)
   await withdraw(page)
-  await expect(sheet(page)).toContainText(WAY)
-  const m = await lineComes(page, () => done(page))
-  await expect(notes(page)).toHaveCount(1)
-  const [begins, half, ends] = m.steps
-  expect(ends).toBeGreaterThan(10)
-  expect(begins).toBeLessThan(1)
-  expect([half > 1, half < ends]).toEqual([true, true])
-  // As long as the sheet takes to leave, which is 260 ms on a phone and 160 on a wide page, and nothing moves once it is over.
-  expect([m.ms, m.sheet]).toEqual(page.viewportSize()!.width >= 760 ? [160, 160] : [260, 260])
-  expect(Math.abs(m.after - ends)).toBeLessThan(1)
+  await done(page)
+  await expect(way(page)).toHaveText(WAY)
+  await expect(way(page)).toHaveText('', { timeout: 20_000 })
+  await page.waitForTimeout(1_000)
+  expect(await moved(page)).toBeLessThan(1)
+  await expect(page.getByTestId('security-note')).toBeVisible()
 })
-test('with reduced motion the line is there at once', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await open(page, `${V7}&slowsend=6000`)
+test('it did not go through: that is the one notice, and the page moves once for it', async ({ page }) => {
+  await open(page, `/?strategies=vault&sent=failed&slowsend=2500`)
+  const backup = page.getByTestId('security-note')
+  await expect(backup).toBeVisible()
   await withdraw(page)
-  await expect(sheet(page)).toContainText(WAY)
-  const m = await lineComes(page, () => done(page))
-  expect(m.after).toBeGreaterThan(10)
-  expect(m.ms).toBeLessThanOrEqual(1)
+  await done(page)
+  await expect(way(page)).toHaveText(WAY)
+  await expect(backup).toBeVisible()
+  await expect(page.getByTestId('frame-notes')).toHaveCount(0)
+  await page.evaluate(() => {
+    const tops = ((window as unknown as { tops: number[] }).tops = [] as number[])
+    const look = () => {
+      const top = document.querySelector<HTMLElement>('.tab-head')!.offsetTop
+      if (tops.at(-1) !== top) tops.push(top)
+      requestAnimationFrame(look)
+    }
+    look()
+  })
+  await expect(notes(page)).toContainText('Your withdrawal did not go through.', { timeout: 15_000 })
+  await expect(backup).toHaveCount(0)
+  await expect(way(page)).toHaveText('')
+  await page.waitForTimeout(1_000)
+  expect(await page.evaluate(() => (window as unknown as { tops: number[] }).tops.length)).toBe(2)
+  // Opened again: it is there, and the one that waits behind it was never shown first.
+  for (const name of ['Positions', 'History', 'Portfolio']) {
+    await tab(page, name).click()
+    await expect(notes(page)).toHaveCount(1)
+    await expect(backup).toHaveCount(0)
+  }
 })
 // Each is taken, and fails with its sheet open.
 for (const [what, query, doing, failed] of [
@@ -447,15 +448,13 @@ async function start(page: Page, query: string) {
 test('Start: Mamoru is starting from the signature on, until it runs', async ({ page }) => {
   await start(page, 'slowsend=5000')
   await said(page, 'Mamoru is starting.')
-  const title = () => page.locator('h1').first().evaluate((e) => e.getBoundingClientRect().top)
-  const top = await title()
+  await watch(page)
   for (let i = 0; i < 30; i++) {
     await expect(page.getByTestId('start')).toHaveCount(0, { timeout: 1 })
     await page.waitForTimeout(300)
   }
   await expect(page.getByText('Mamoru is starting.')).toHaveCount(0)
-  // A wide page has no line on top, and no place for it either.
-  if (page.viewportSize()!.width >= 760) expect(await title()).toBe(top)
+  expect(await moved(page)).toBeLessThan(1)
 })
 test('Start that is refused: its band is back, and one line says why', async ({ page }) => {
   await start(page, 'slowsend=2000&sent=refused')
@@ -476,7 +475,10 @@ test('Stop: it is stopping, and never said to have stopped before the account sa
   await sheet(page).locator('button.cta').click()
   await sheet(page).getByRole('button', { name: /passkey/i }).click()
   await expect(sheet(page).getByRole('status')).toHaveText('Mamoru is stopping.', { timeout: 1_000 })
+  await watch(page)
   await done(page)
+  await expect(way(page)).toHaveText('Mamoru is stopping.')
+  expect(await moved(page)).toBeLessThan(1)
   await said(page, 'Mamoru is stopping.')
   await expect(page.locator('main')).not.toContainText(/Mamoru (has )?stopped|is stopped/i)
   // The money stays in the total meanwhile.

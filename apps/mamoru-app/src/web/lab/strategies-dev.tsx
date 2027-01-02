@@ -62,7 +62,7 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
         ))}
       </div>
       <StrategyRow strategy={null} state="set" onChange={() => show({ scene: 'choose' })} />
-      <StrategyRow strategy={null} next="mix" state="signing" onChange={() => show({ scene: 'choose' })} />
+      <StrategyRow strategy={null} next="mix" state="moving" onChange={() => show({ scene: 'choose' })} />
       <StrategyRow strategy="vault" state="moving" onChange={() => show({ scene: 'choose' })} />
       <Strategies
         open={bench !== null}

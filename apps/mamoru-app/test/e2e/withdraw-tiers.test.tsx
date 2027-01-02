@@ -4,14 +4,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
+import { OpDetail } from '../../src/web/components/activity-detail.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
-// otto/mamoru#202 (withdraw_tiers): a withdrawal the owner signed shows in the notice area while it settles, only with the
-// flag; without it Home is what it was.
+// otto/mamoru#202 (withdraw_tiers): a withdrawal that names how it is paid has its steps in History. On Home it is one on its way, like any other.
 
 const TX = `0x${'1'.repeat(64)}` as `0x${string}`
 const inFlight: OpView = {
@@ -49,18 +49,22 @@ async function home(session: SessionView, ops: OpView[]) {
   )
 }
 
-describe('withdraw progress in the notice area (otto/mamoru#202)', () => {
-  test('flag on: the note, its line and its steps, with the transaction', async () => {
-    const { html, text } = await home({ ...fixtureSession, withdrawTiers: true }, [inFlight])
-    expect(html).toContain('data-testid="withdraw-note"')
-    expect(text).toContain('120.00 USDC to 0xcccc…cccc · 4 steps')
-    expect(text).toContain('Unwind 35% of your USDC / WETH position')
-    expect(html).toContain(`/tx/${TX}`)
+describe('a withdrawal by its steps (otto/mamoru#202)', () => {
+  test('on its way: one line under the title, with the flag and without it, and no box (otto/mamoru#682)', async () => {
+    for (const session of [{ ...fixtureSession, withdrawTiers: true }, fixtureSession]) {
+      const { html, text } = await home(session, [inFlight])
+      expect(text).toContain('Portfolio 120.00 USDC on its way.')
+      expect(html).not.toContain('data-testid="frame-notes"')
+    }
   })
 
-  test('flag off: no note, Home as it was', async () => {
-    const { html } = await home(fixtureSession, [inFlight])
-    expect(html).not.toContain('data-testid="withdraw-note"')
-    expect(html).not.toContain('withdraw-progress')
+  test('its steps are in its entry of History, each with the transaction, also where all of it comes out of savings', () => {
+    const steps = (op: OpView) => render(<OpDetail op={op} />)
+    const { html, text } = steps(inFlight)
+    expect(text).toContain('1 of 4 Take 40.00 USDC out of Morpho vault')
+    expect(text).toContain('2 of 4 Unwind 35% of your USDC / WETH position')
+    expect(html).toContain(`/tx/${TX}`)
+    expect(steps({ ...inFlight, tier: 'savings', unwind: [], swapBack: [] }).text).toContain('1 of 2 Take 40.00 USDC out of Morpho vault')
+    expect(steps({ ...inFlight, tier: undefined }).html).not.toContain('data-testid="withdraw-steps"')
   })
 })

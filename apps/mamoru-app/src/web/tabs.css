@@ -31,6 +31,9 @@
 .tab-title h1 { margin: 0; font-family: var(--font-serif); font-weight: 400; font-size: 44px; line-height: 1.1; letter-spacing: -.01em; }
 .tab-title p { margin: 6px 0 0; font-family: var(--font-mono); font-size: 14px; color: var(--color-muted); }
 .tab-head .tr-acts { margin: 0; }
+/* otto/mamoru#682: what is on its way, in the place of that line; the status line that would say the same is not seen, and keeps its room. */
+.tab-doing .progress-dot { display: inline-block; margin-right: 10px; vertical-align: .1em; }
+.hush { visibility: hidden; }
 @media (max-width: 759px) {
   .tab-head { flex-direction: column; align-items: stretch; gap: 18px; margin-top: 8px; }
   .tab-head + .panel-v2, .tab-history > .panel-v2 { margin-top: 24px; }
@@ -89,23 +92,6 @@
 /* The frame's notices (gate of PR 475): funds, signature or an action waiting, on every tab, above the header. */
 .frame-notes { margin: 4px 0 32px; }
 @media (max-width: 759px) { .frame-notes { margin-bottom: 24px; } }
-/* otto/mamoru#682: a line that comes and goes by itself (components/soft.tsx), for as long as a sheet takes to leave (sheet.css). */
-.soft { display: grid; grid-template-rows: 1fr; transition: grid-template-rows 160ms cubic-bezier(0.32, 0.72, 0, 1); }
-.soft > div { min-height: 0; overflow: hidden; }
-.soft.goes { grid-template-rows: 0fr; }
-@starting-style { .soft.is-soft { grid-template-rows: 0fr; } }
-/* Its margins are its own here, where the title's would have gone into them. */
-.soft .frame-notes { margin-bottom: 12px; }
-.soft:has(+ .frame-notes) .frame-notes { margin-bottom: 4px; }
-/* On a phone the status line is under the fold: what was just asked for is said on top, and only there. */
-.soft .pf-pulse { margin: 0; }
-@media (min-width: 760px) { .on-phone, .soft:has(> div > .on-phone) { display: none; } }
-@media (max-width: 759px) {
-  .soft { transition-duration: 260ms; }
-  .soft .frame-notes { margin-bottom: 16px; }
-  .page.home .off-phone { display: none; }
-}
-
 /* otto/mamoru#517 (6, mock v26): one loading look on every tab, the same skeleton and shimmer; the content then fades in
    the same way on each (Stats' .sx-body included). */
 /* A screen of it at least, as what comes in its place: the footer is under the fold from the first frame, and stays there. */

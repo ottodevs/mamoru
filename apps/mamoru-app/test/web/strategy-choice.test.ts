@@ -49,16 +49,16 @@ describe('the strategy in force (ST-14)', () => {
   test('while its transaction is on its way it waits; one that failed, or an old one, does not', () => {
     const sent = op({ opId: 'own-7-renew', kind: 'renew', strategyMove: true, choice: { id: 7, strategy: 'policy' } })
     const at = (p: Partial<OpView>) => strategyNow(view(chose('policy')), pools, [{ ...sent, ...p }], NOW).state
-    expect(at({ state: 'submitted' })).toBe('signing')
+    expect(at({ state: 'submitted' })).toBe('moving')
     // Not in force until then.
-    expect(strategyNow(view(chose('policy')), pools, [{ ...sent, state: 'submitted' }], NOW)).toEqual({ strategy: null, next: 'mix', state: 'signing' })
-    expect(at({ state: 'confirmed', updatedAt: ago(1) })).toBe('signing')
+    expect(strategyNow(view(chose('policy')), pools, [{ ...sent, state: 'submitted' }], NOW)).toEqual({ strategy: null, next: 'mix', state: 'moving' })
+    expect(at({ state: 'confirmed', updatedAt: ago(1) })).toBe('moving')
     expect(at({ state: 'confirmed', updatedAt: ago(30) })).toBe('set')
     expect(at({ state: 'failed', updatedAt: ago(1) })).toBe('set')
     // Not named yet: it is this one's if it was sent after the choice.
     const { choice: _c, ...unnamed } = sent
     const now = (min: number) => strategyNow(view(chose('policy', 1)), pools, [{ ...unnamed, state: 'confirmed', updatedAt: ago(min) }], NOW).state
-    expect([now(0.5), now(1.8)]).toEqual(['signing', 'set'])
+    expect([now(0.5), now(1.8)]).toEqual(['moving', 'set'])
     // Another choice's transaction is not this one's.
     expect(at({ state: 'submitted', choice: { id: 5, strategy: 'policy' } })).toBe('set')
     // Chosen over it before it confirmed (S-12): the newest choice wins.
@@ -90,7 +90,7 @@ describe('one that is being sent', () => {
     }
   })
   test('the first 70 / 30 waits for its transaction; with nothing to move, no money is said to move', () => {
-    expect(strategyNow(view(chose('vault')), pools, [], NOW, sent('mix'))).toEqual({ strategy: null, next: 'mix', state: 'signing' })
+    expect(strategyNow(view(chose('vault')), pools, [], NOW, sent('mix'))).toEqual({ strategy: null, next: 'mix', state: 'moving' })
     expect(strategyNow(view(), vault, [], NOW, sent('vault'))).toEqual({ strategy: null, next: 'vault', state: 'set' })
   })
   test('a stopped account shows none', () => {

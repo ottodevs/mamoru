@@ -102,9 +102,9 @@ export const strategiesCopy = {
     expired: 'That approval expired. Nothing has moved. Approve it again.',
   },
   /** Positions (ST-14): what is in force, and the way to change it. */
-  row: { label: 'Strategy', pools: 'Your pools', none: 'Not set', moving: 'Mamoru is making the change', signing: 'Waiting for your approval to confirm', change: 'Change' },
-  /** On top of Portfolio, beside the name of the one that is being sent. */
-  sent: 'New strategy',
+  row: { label: 'Strategy', pools: 'Your pools', none: 'Not set', moving: 'Mamoru is making the change', change: 'Change' },
+  /** Under the title of Portfolio and History, while it is being sent. */
+  sent: (name: string) => `New strategy: ${name}.`,
   /** On the choice, for the one the account already runs. */
   current: 'Your strategy now',
   /** After an answer that did not say, or one that says it is too late (ST-03). */

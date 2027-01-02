@@ -450,6 +450,7 @@ function Nav() {
       <Spec name="TabHead" file="components/tabs.tsx" wide>
         <div className="grid gap-4">
           <TabHead tab="portfolio" actions={{ onAdd: noop, onWithdraw: noop, addOff: false, withdrawOff: false }} />
+          <TabHead tab="portfolio" doing="50.00 USDC on its way." />
           <TabHead tab="history" />
         </div>
       </Spec>

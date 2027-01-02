@@ -137,16 +137,15 @@ owner picks another.
   it ends a pause of a guardian, and offers nothing to sign when the operator did not say either.
 - **ST-13b** An exception to "what is shown is what the Worker answers", of 1 January 2027. The owner's rule of that day is that the
   whole interface is optimistic: what a person approved shows at once, and a wait that changes nothing for them is not shown
-  (otto/mamoru#682). So from the signature until the answer the app shows the strategy that was chosen, with its true state: the
-  stage goes to its close, the notice is gone, and Positions has its name and says what it says after the answer, that the change
-  is being made or that the approval waits to confirm. It is not in force yet: no money is counted as placed there and no share
+  (otto/mamoru#682). So from the signature until the answer the app shows the strategy that was chosen: the stage goes to its close,
+  the notice is gone, and Positions has its name and says that the change is being made, as it does after the answer. It is not in force yet: no money is counted as placed there and no share
   changes before it is read. If it is refused or its answer is lost, the earlier strategy is back and one line says why; a stage
   that is still open goes back to the review. The same goes for a transaction that was taken and then failed, which its own line in the history
   says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
   owner closes it, approves again or reads it in the stage; a recovery, signers or a guardian that Mamoru does not know and a signature it waits for come first. A transaction that failed is not offered again once another strategy was
   chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
-  waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History one
-  line has the name of the new strategy, so that it is plain why. Stop does not wait.
+  waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History the
+  line under the title has the name of the new strategy, so that it is plain why. Stop does not wait.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm. A stopped account has no strategy
   in force and shows none; started again, `100% vault` is back and `70 / 30` waits for its policy to be signed again.

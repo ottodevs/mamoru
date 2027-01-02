@@ -138,7 +138,7 @@ describe('the strategy on Positions (ST-14)', () => {
   test('its name, what is going on and the way to change it', () => {
     expect(render(<StrategyRow strategy={null} state="set" onChange={() => {}} />).text).toBe('Strategy Your pools Change')
     expect(render(<StrategyRow strategy="vault" state="moving" onChange={() => {}} />).text).toBe('Strategy 100% vault Mamoru is making the change Change')
-    expect(render(<StrategyRow strategy={null} next="mix" state="signing" onChange={() => {}} />).text).toBe('Strategy 70 / 30 Waiting for your approval to confirm Change')
+    expect(render(<StrategyRow strategy={null} next="mix" state="moving" onChange={() => {}} />).text).toBe('Strategy 70 / 30 Mamoru is making the change Change')
   })
   test('a choice that is not in force is not called pools', () => {
     expect(render(<StrategyRow strategy={null} state="set" lapsed onChange={() => {}} />).text).toBe('Strategy Not set Change')

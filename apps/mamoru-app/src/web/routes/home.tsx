@@ -6,17 +6,15 @@ import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, quer
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
-import { WithdrawProgress } from '../components/withdraw-progress.tsx'
 import { openSecurityPanel, recoveryOffered, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
 import { type CancelledRequest, RecoveryNotice, recoveryBand, toldBy, useRecoveryRequests } from '../components/recovery-notice.tsx'
-import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
+import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
 import { Modal } from '../components/ui.tsx'
 import { InfoTip } from '../components/info-tip.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
-import { Soft } from '../components/soft.tsx'
 import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, TabSkeleton, writeHistorySeen, type Tab } from '../components/tabs.tsx'
 import { StatsContent, statsDrawnBefore } from './stats.tsx'
 import { SiteFooter } from '../components/site-footer.tsx'
@@ -32,7 +30,7 @@ import { clearOf, fromKept, keepAccount, keptShown, SAY_AGE_MS, setClear } from 
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
 import { isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend } from '../lib/lost-answer.ts'
 import { homeNotice, ownersFirst } from '../lib/notices.ts'
-import { activationLive, everStarted, failedLine, madeAgain, needsRetry, ownSeq, STRATEGY_FAILED, takenOut, underWay, withdrawalLine } from '../lib/ops.ts'
+import { activationLive, everStarted, failedLine, madeAgain, needsRetry, ownSeq, STRATEGY_FAILED, underWay, withdrawalLine } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, lastLines, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
@@ -684,7 +682,7 @@ function HeldRow({ h, i, share }: { h: Holding; i: number; share: number | null 
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ asked = null, askedOnTop = false, stuckInFrame = false, rejoin = null, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** On a phone it is said on top, and not here too. */ askedOnTop?: boolean; /** otto/mamoru#682: what the owner just asked for, before anything the engine says. */ asked?: EngineStatus | null; /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ asked = null, hush = false, stuckInFrame = false, rejoin = null, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** What is being done is said under the title: the status line says nothing meanwhile, and keeps its room. */ hush?: boolean; /** otto/mamoru#682: what the owner just asked for, before anything the engine says. */ asked?: EngineStatus | null; /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -770,7 +768,7 @@ export function Working({ asked = null, askedOnTop = false, stuckInFrame = false
       <div className="panel-body">
         <div className="panel-inner">
       {line ? (
-        <p className={`progress wc-status is-${shown!.tier}${askedOnTop ? ' off-phone' : ''}`} role="status" aria-live="polite" data-testid="progress">
+        <p className={`progress wc-status is-${shown!.tier}${hush ? ' hush' : ''}`} role="status" aria-live="polite" data-testid="progress">
           <span className="progress-dot" aria-hidden="true" />
           {line}
         </p>
@@ -2643,7 +2641,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     signature: cases.length > 0 || (fundsRead ? false : null),
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !strategyView.keptPools && !mine?.readOnly : null,
     recoveryOffered: recoveryOffered(mine),
-    line: lostLines.length > 0 || unsaid !== null || retries.some(({ op }) => op.strategyMove) || (choicesPending && !!lastMove?.strategyMove && needsRetry(lastMove) && !moveOver(lastMove)),
+    line: lostLines.length > 0 || unsaid !== null || retries.length > 0 || (opsPending || (choicesPending && !!lastMove?.strategyMove && needsRetry(lastMove) && !moveOver(lastMove)) ? null : false),
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
@@ -2730,7 +2728,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no actions, banners, notices or signatures.
   const quiet = tab === 'stats' || !!exampleFrame
   const askedShown = read ? askedStatus(opList, read) : null
-  const engineStatusShown = whole ? (askedShown ?? shownStatus(plan, whole.f, rejoin)) : null
+  // otto/mamoru#682: what is on its way is no notice. It takes the place of the line under the title, so nothing moves when it comes or goes: the
+  // money first, then what Mamoru was asked for, then a strategy. Not on a tab where its own row says it: History for an approval, Positions for a strategy.
+  const wayOut = inDialog === 'transfer' ? null : goingOut(opList)
+  const approvalDoing = tab === 'history' ? null : wayOut ? withdrawalLine(wayOut) : askedShown?.tier === 'acting' && inDialog === null ? askedShown.line : null
+  const doing = approvalDoing ?? (sentStrategy && !(tab === 'positions' && strategyRow) ? strategiesCopy.sent(strategiesCopy.of[sentStrategy.strategy].name) : null)
+  // Said there, it is not said by the status line too, which keeps its room.
+  const askedOnTop = !!askedShown && doing === askedShown.line
+  const engineStatusShown = whole ? ((askedOnTop ? null : askedShown) ?? shownStatus(plan, whole.f, rejoin)) : null
   const engineShown = engineStatusShown?.line ?? null
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
@@ -2741,28 +2746,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
   // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
   const unpricedIdle = whole ? whole.s.idleTokens.filter((t) => t.unpriced).map((t) => t.token) : []
-  // otto/mamoru#682: what is on its way out, once its sheet is closed.
-  const wayOut = inDialog === 'transfer' ? null : goingOut(opList)
   const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
-  // otto/mamoru#202 (withdraw_tiers): the withdrawal the owner signed, in the notice area while it settles.
-  const tierWithdrawal = withdrawTiersOn && sessionRead ? withdrawInFlight(opsNow) : null
   const note = (key: string, body: ReactNode, testid = 'frame-note') => (
     <div key={key} className="wc-note" data-testid={testid}>
       {body}
     </div>
   )
-  // The withdrawal by its steps, where it has them: on its way, and for two minutes after.
-  const steps = tierWithdrawal && (!wayOut || wayOut.opId === tierWithdrawal.opId) && inDialog !== 'transfer' ? tierWithdrawal : null
-  // otto/mamoru#682: on a phone the status line is under the fold, so what was just asked for is on top, and there only. Not for as long as it waits for money.
-  const askedOnTop = askedShown?.tier === 'acting' && inDialog === null ? askedShown : null
-  const wayLine = steps
-    ? note('w', <><span className="wc-note-k">{tierCopy.noteKicker(steps.state === 'confirmed')}</span><WithdrawProgress op={steps} /></>, 'withdraw-note')
-    : wayOut
-      ? note('w', <><span className="wc-note-k">{tierCopy.noteKicker(false)}</span><span className="text-[0.85rem]" role="status">{maskText(takenOut(wayOut))}</span></>, 'sending-note')
-      : // A strategy that is being sent holds Withdraw for as long. On Positions its own row says it, where there is one.
-        sentStrategy && !(tab === 'positions' && strategyRow)
-        ? note('w', <><span className="wc-note-k">{strategiesCopy.sent}</span><span className="text-[0.85rem]" role="status">{strategiesCopy.of[sentStrategy.strategy].name}</span></>, 'strategy-note')
-        : null
   const frameNotes: ReactNode[] = [
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
@@ -2857,7 +2846,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [aging])
   const ageOf = (at: number) => (Date.now() - at > SAY_AGE_MS && Number.isFinite(at) ? homeCopy.pastReading(agoText(new Date(at).toISOString())) : undefined)
   const keptAgo = ageOf(keptAt)
-  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} sub={keptAgo} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
+  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} sub={keptAgo} doing={doing === null ? null : maskText(doing)} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).
   const exampleNote = example ? (
     <div className="wc-notes frame-notes" data-testid="example-frame">
@@ -2880,16 +2869,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
       {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card. */}
       {read && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
-      <Soft on={!!wayLine || !!askedOnTop} others={frameNotes.length + (signs ? 1 : 0)}>
-        <div className={`wc-notes frame-notes${wayLine ? '' : ' on-phone'}`} data-testid="way-notes">
-          {wayLine}
-          {askedOnTop ? (
-            <div className="on-phone">
-              <EngineLine top line={maskText(askedOnTop.line)} tier={askedOnTop.tier} />
-            </div>
-          ) : null}
-        </div>
-      </Soft>
       {frameNotes.length ? (
         <div className="wc-notes frame-notes" data-testid="frame-notes">
           {frameNotes}
@@ -2968,7 +2947,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
           {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} /> : null}
-          {engineShown ? <EngineLine line={maskText(engineShown)} tier={engineStatusShown!.tier} onTop={!!askedOnTop} /> : null}
+          {engineShown ? <EngineLine line={maskText(engineShown)} tier={engineStatusShown!.tier} hush={askedOnTop} /> : null}
         </>
         )
       ) : tab === 'positions' ? (
@@ -2985,7 +2964,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             {noPositions ? (
               <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} />
             ) : (
-              <Working asked={askedShown} askedOnTop={!!askedOnTop} plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+              <Working asked={askedOnTop ? null : askedShown} hush={askedOnTop} plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
             )}
           </>
         )
