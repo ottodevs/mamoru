@@ -95,8 +95,10 @@ const TABLE: [...Row, End][] = [
   ['unsure, and it ran', 'confirmed', 'not read', 'a minute after', ['on 70 / 30', ...NOT_ON_IT], 'same'],
   // By what was read before the account was: 70 / 30 would be a transaction again.
   ['unsure, and it ran', 'confirmed', ['nothing chosen', 'an earlier one'], 'a minute after', 'not yet', 'same'],
+  // Nobody knows what the account does: it may run 70 / 30, or be read on its old policy next.
+  ['unsure, and it ran', 'confirmed', ['nothing chosen', 'an earlier one', 'an older one of the same'], 'a minute after', 'not read by its operator', 'same'],
   // One that does not run has nothing to approve, so there is nothing to wait for.
-  ['unsure, and it ran', 'confirmed', ['nothing chosen', 'an earlier one', 'an older one of the same'], 'a minute after', OFF, 'not received'],
+  ['unsure, and it ran', 'confirmed', ['nothing chosen', 'an earlier one', 'an older one of the same'], 'a minute after', 'does not run', 'not received'],
   ['unsure, and it ran', 'confirmed', ['nothing chosen', 'an earlier one'], 'a minute after', 'on 70 / 30', 'not received'],
   // Said so, it stays until the owner has read it. Its choice may still be stored.
   ['refused, with a transaction', 'confirmed', ['not read', 'nothing chosen', 'an earlier one'], '*', ['on 70 / 30', ...NOT_ON_IT], 'same'],

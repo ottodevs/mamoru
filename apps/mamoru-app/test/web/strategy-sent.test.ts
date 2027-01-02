@@ -128,10 +128,28 @@ describe('how an approval ended, by what was read after it', () => {
     expect(over).toEqual({ state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.unchanged })
     // A pause, or an approval that ended, leaves it on its policy, so there 70 / 30 is an assertion too.
     for (const off of [{ paused: true }, { expired: true }]) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...f, approval: { ...f.approval!, ...off } } })).toEqual(over)
-    // One that does not run, or that its operator does not read, has nothing to approve: it is over all the same.
-    for (const off of [{ active: false }, { active: false, approval: null }, { source: 'chain' }] as const) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...strategyFunding('pools'), ...off } })).toEqual(over)
+    // One that does not run has nothing to approve: it is over all the same.
+    for (const off of [{ active: false }, { active: false, approval: null }] as const) expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...strategyFunding('pools'), ...off } })).toEqual(over)
     // Its own choice, stored after all, and another one that was made meanwhile.
     expect([ended(over, { view: chose(4, 'policy'), ops, f }), ended(over, { view: chose(4, 'vault'), ops, f })]).toEqual([done, null])
+  })
+  test('one that ran, with the account read without its operator when its minute ends: it is still checked, and the next reading of the operator says it', () => {
+    const ran: Pending = { ...move, ran: T + 10_000 }
+    const ops = [op('confirmed')]
+    const older = { id: 2, strategy: 'policy' as const, policyId: MIX_POLICY, approvedAt: new Date(T - 3_600_000).toISOString() }
+    const over = { state: 'refused', strategy: 'mix', at: 900, op: id(T), message: copy.unchanged }
+    // As the Worker answers then: it runs, or not, is not known.
+    const chain = { ...strategyFunding('mix'), active: false, approval: undefined, source: 'chain' } as FundingView
+    for (const [view, then] of [
+      // An older 70 / 30 is stored, and by then it is what the account does; or it is stopped.
+      [{ choice: older, keptPools: false, choices: [older] }, [[strategyFunding('mix'), { ...done }], [{ ...strategyFunding('mix'), active: false }, over]]],
+      // None is stored. On its old policy 70 / 30 would be a second transaction, so nothing is offered; on its own it is a choice alone.
+      [NONE, [[strategyFunding('pools'), ran], [strategyFunding('mix'), over]]],
+    ] as [StrategyView, [FundingView, Pending][]][]) {
+      // At the minute, and however long its operator does not answer.
+      for (const asked of [T + 70_000, T + 900_000, T + 9_000_000]) expect(ended(ran, { asked, view, ops, f: chain })).toBe(ran)
+      for (const [f, says] of then) expect(ended(ended(ran, { asked: T + 70_000, view, ops, f: chain })!, { asked: T + 900_000, view, ops, f })).toEqual(says)
+    }
   })
   test('another strategy that was chosen after it leaves nothing to say of it: of one that may still arrive, only after its minute', () => {
     const mix = chose(4, 'policy')

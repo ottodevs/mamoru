@@ -128,7 +128,8 @@ function choiceEnd(p: Extract<Left, { before: number }>, view: Read['view']): Pe
  * Of a transaction the history says whether it ran, and nothing else calls it off: one that was sent is waited for until the strategy has it. Another
  * strategy chosen after it leaves nothing to say: the Worker keeps no choice of a transaction after that one. One that ran without its choice, which a
  * strategy that was asked for a minute after that does not have, left the account as it was: 70 / 30 is approved again, and by then that is a choice alone
- * (spec 019 ST-02), or nothing is chosen for as long as the account does not run. Stored later still, it is done all the same.
+ * (spec 019 ST-02), or nothing is chosen for as long as the account does not run. That is the operator's to say: a reading of the chain does not know it.
+ * Stored later still, it is done all the same.
  */
 function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: number): Pending | null {
   const op = ops.find((o) => o.prepareId === p.op)
@@ -157,8 +158,8 @@ function moveEnd(p: Extract<Left, { op: string }>, { view, f, ops }: Read, now: 
   if ((ran && at.strategy === p.strategy) || (taken(view, p) && (op !== undefined || there))) return { state: 'done', ...its }
   if (!ran || p.state === 'refused') return p
   if (p.ran === undefined) return { ...p, ran: now }
-  // Not before an account that runs is read on its policy: until then it would be a transaction again. One that does not run has nothing to approve, and nothing to wait for.
-  return view && view.askedAt >= p.ran + LEFT_MS && !(canChoose(f) && needsMove(p.strategy, f)) ? { state: 'refused', ...its, message: copy.unchanged } : p
+  // Not before its operator says what the account does, and on its policy if it runs: until then it would be a transaction again. One that does not run has nothing to approve, and nothing to wait for.
+  return view && view.askedAt >= p.ran + LEFT_MS && f.source !== 'chain' && !(canChoose(f) && needsMove(p.strategy, f)) ? { state: 'refused', ...its, message: copy.unchanged } : p
 }
 /** `read` null: someone else says how it ended, or nothing was read. */
 export function useSettle(accountKey: string, read: Read | null): void {

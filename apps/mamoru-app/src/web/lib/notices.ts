@@ -43,11 +43,11 @@ export function homeNotice(o: { sec: AccountSecurity | undefined; recovery: bool
 
 /**
  * What came to nothing, or could not be checked, in the order in which it is said, one at a time. First what nothing else says: the ones whose answer was
- * lost, which History does not have and which go by themselves after a day, the one that goes first before the others; then a strategy that was refused,
- * for as long as the page is open. History has the rest: the last one first.
+ * lost, which History does not have and which go by themselves a day after they are first on the screen, the one that is on the screen
+ * and then the one that goes first; then a strategy that was refused, for as long as the page is open. History has the rest: the last one first.
  */
-export const failuresInOrder = <L extends Pick<LostSend, 'state' | 'at' | 'overAt'>, R, O extends { op: Pick<OpView, 'updatedAt'> }>(f: { lost: readonly L[]; refused: R | null; rows: readonly O[] }): ({ lost: L } | { refused: R } | O)[] => [
-  ...[...f.lost].sort((a, b) => lineUntil(a) - lineUntil(b)).map((lost) => ({ lost })),
+export const failuresInOrder = <L extends Pick<LostSend, 'state' | 'at' | 'overAt' | 'seenAt'>, R, O extends { op: Pick<OpView, 'updatedAt'> }>(f: { lost: readonly L[]; refused: R | null; rows: readonly O[] }): ({ lost: L } | { refused: R } | O)[] => [
+  ...[...f.lost].sort((a, b) => Number(b.seenAt !== undefined) - Number(a.seenAt !== undefined) || lineUntil(a) - lineUntil(b)).map((lost) => ({ lost })),
   ...(f.refused ? [{ refused: f.refused }] : []),
   ...[...f.rows].sort((a, b) => Date.parse(b.op.updatedAt) - Date.parse(a.op.updatedAt)),
 ]

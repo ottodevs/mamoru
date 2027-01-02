@@ -85,7 +85,7 @@ describe('the one notice', () => {
 
 describe('what came to nothing, one at a time', () => {
   const day = 24 * 60 * 60_000
-  const lost = (name: string, at: number, overAt?: number) => ({ name, state: 'unchecked' as const, at, ...(overAt === undefined ? {} : { overAt }) })
+  const lost = (name: string, at: number, overAt?: number, seenAt?: number) => ({ name, state: 'unchecked' as const, at, ...(overAt === undefined ? {} : { overAt }), ...(seenAt === undefined ? {} : { seenAt }) })
   const row = (name: string, at: number) => ({ name, op: { updatedAt: new Date(at).toISOString() } })
   const order = (o: Partial<Parameters<typeof failuresInOrder<ReturnType<typeof lost>, { name: string }, ReturnType<typeof row>>>[0]>) =>
     failuresInOrder({ lost: [], refused: null, rows: [], ...o }).map((f) => ('lost' in f ? f.lost.name : 'refused' in f ? f.refused.name : f.name))
@@ -97,6 +97,15 @@ describe('what came to nothing, one at a time', () => {
   test('so none of those waits behind a failure that came after it', () => {
     expect(order({ lost: [lost('a renewal that was not sent', 0)], rows: [row('a Stop', 6 * day)] })).toEqual(['a renewal that was not sent', 'a Stop'])
     expect(order({ refused: { name: 'a strategy' }, rows: [row('a Stop', 6 * day)] })).toEqual(['a strategy', 'a Stop'])
+  })
+  test('and the one that is on the screen stays there, whatever ends before it, until its day is over', () => {
+    // Both were read, the first one first; one of six days ago that nobody read, which goes in some hours; and one of now.
+    expect(order({ lost: [lost('of now', 0, 6 * day), lost('read later', 0, 2 * day, 6 * day), lost('of six days ago', 0, 1), lost('read', 0, 3 * day, 5.5 * day)] })).toEqual(['read', 'read later', 'of six days ago', 'of now'])
+    for (const [a, b] of [[0, 0], [0, 5 * day], [5 * day, 0]] as const) {
+      const first = failuresInOrder({ lost: [lost('a', 0, a), lost('b', 0, b)], refused: null, rows: [] })[0] as { lost: ReturnType<typeof lost> }
+      const marked = [lost('a', 0, a), lost('b', 0, b)].map((l) => (l.name === first.lost.name ? { ...l, seenAt: 6.9 * day } : l))
+      expect(order({ lost: marked })[0]).toBe(first.lost.name)
+    }
   })
   test('and what was given is left as it was', () => expect([all.lost[0]!.name, all.rows[0]!.name]).toEqual(['later', 'a withdrawal']))
 })

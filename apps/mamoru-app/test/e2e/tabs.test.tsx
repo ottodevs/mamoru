@@ -310,6 +310,16 @@ describe('notices about funds, a signature or a pending action are in the frame,
     // A running account: no band for it, flag or not.
     expect((await page('/', { ...saved, stoppedInBand: true }, still())).html).not.toContain('data-testid="stopped"')
   })
+  test('whoever only looks at the account reads what did not go through, and is offered nothing to approve again, in the notice or in History', async () => {
+    const at = new Date(Date.now() - 3_600_000).toISOString()
+    for (const kind of ['transfer', 'exit', 'activate', 'renew'] as const) {
+      const failed = { opId: `own-20-${kind}`, kind, state: 'failed', ...(kind === 'transfer' ? { amountUsdc: '5000000' } : {}), updatedAt: at } as OpView
+      for (const path of TABS) {
+        const { html, text } = await page(path, { ...saved, readOnly: true }, still(), [failed, ...v23Ops()])
+        expect([kind, path, inFrame(html, 'retry-note'), text.includes('Approve again')]).toEqual([kind, path, true, false])
+      }
+    }
+  })
   test('an operation to approve again: on every tab while it is the last of its kind the owner sent, for a week', async () => {
     const failed = { opId: 'own-20-transfer', kind: 'transfer', state: 'failed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 3_600_000).toISOString() } as OpView
     for (const path of TABS) expect(inFrame((await page(path, saved, still(), [failed, ...v23Ops()])).html, 'retry-note')).toBe(true)

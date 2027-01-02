@@ -485,6 +485,8 @@ describe('what came of it', () => {
     expect([toDoAgain(failed, [next(6), failed], () => true), toDoAgain(next(6), [next(6)])]).toEqual([true, false])
     const stop = { ...failed, opId: 'own-4-exit', kind: 'exit' } as OpView
     expect([toDoAgain(stop, [stop]), toDoAgain(stop, [next(4, { opId: 'own-5-exit', kind: 'exit' }), stop])]).toEqual([true, false])
+    // One that does not say its place among them is never the last one, or nothing would come after it. A withdrawal is by itself.
+    expect([toDoAgain({ ...stop, opId: 'own-exit' }, [stop]), toDoAgain({ ...failed, opId: 'own-transfer' }, [failed])]).toEqual([false, true])
   })
   test('a Stop that did not go through says that Mamoru goes on', () => {
     expect(failedLine(op({ opId: 'own-9-exit', kind: 'exit', state: 'failed' }))).toBe('Mamoru did not stop.')

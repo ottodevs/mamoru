@@ -481,6 +481,66 @@ test('one that failed under an open dialog, and then waited behind another one, 
   }
   await expect(notes(page)).toHaveCount(0)
 })
+/** What ended `over` ms ago without being sent, as another tab writes it down; `seen`: how long ago it was first on the screen. */
+const ended = (page: Page, id: string, kind: 'exit' | 'renew', over: number, seen?: number) =>
+  page.evaluate(
+    ([id, kind, over, seen]) => {
+      const now = Date.now()
+      localStorage.setItem(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: 'acct_fixture_01', kind, at: now - over - 60_000, state: 'never', overAt: now - over, ...(seen === null ? {} : { seenAt: now - seen }) }))
+      dispatchEvent(new StorageEvent('storage', { key: `mamoru:lost:${id}` }))
+    },
+    [id, kind, over, seen ?? null] as const,
+  )
+const seenAt = (page: Page, id: string) => page.evaluate((id) => (JSON.parse(localStorage.getItem(`mamoru:lost:${id}`) ?? '{}') as { seenAt?: number }).seenAt ?? null, id)
+const STOP = 'Mamoru did not get your approval to stop.'
+const RENEWAL = 'Your renewal was not sent.'
+test('one that waited behind another one for its whole day is said after it, in every tab, and its own day begins then', async ({ page, context }) => {
+  const day = 24 * 60 * 60_000
+  await open(page, V7)
+  await expect(total(page)).toContainText(BEFORE)
+  // Both ended over a day ago, a minute apart. The first one has been on the screen since, and its day is over in some seconds.
+  await ended(page, 'p_5a7e', 'exit', day + 3_600_000, day - 12_000)
+  await ended(page, 'q_5a7e', 'renew', day + 3_540_000)
+  await expect(notes(page)).toContainText(STOP)
+  await expect(notes(page)).toHaveCount(1)
+  await page.reload()
+  await expect(notes(page)).toContainText(STOP)
+  expect(await seenAt(page, 'q_5a7e')).toBeNull()
+  await page.waitForTimeout(12_000)
+  await page.reload()
+  await expect(notes(page)).toContainText(RENEWAL)
+  await expect(notes(page)).toHaveCount(1)
+  const first = await seenAt(page, 'q_5a7e')
+  expect(Date.now() - first!).toBeLessThan(15_000)
+  const other = await context.newPage()
+  await open(other, V7)
+  await expect(notes(other)).toContainText(RENEWAL)
+  await page.reload()
+  await expect(notes(page)).toContainText(RENEWAL)
+  expect([await seenAt(other, 'q_5a7e'), await seenAt(page, 'q_5a7e')]).toEqual([first, first])
+  await other.close()
+})
+test('one under an open sheet, or that ended while Stats was open, was not on the screen yet', async ({ page }) => {
+  await open(page, V7)
+  await expect(total(page)).toContainText(BEFORE)
+  await button(page).click()
+  await expect(sheet(page)).toBeVisible()
+  await ended(page, 'p_5a7e', 'exit', 60_000)
+  await expect(notes(page)).toContainText(STOP)
+  await page.waitForTimeout(1_000)
+  expect(await seenAt(page, 'p_5a7e')).toBeNull()
+  await page.keyboard.press('Escape')
+  await expect.poll(() => seenAt(page, 'p_5a7e'), { timeout: 2_000 }).not.toBeNull()
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await tab(page, 'Stats').click()
+  await expect(way(page)).toHaveCount(0)
+  await ended(page, 'q_5a7e', 'renew', 60_000)
+  await page.waitForTimeout(1_000)
+  expect(await seenAt(page, 'q_5a7e')).toBeNull()
+  await tab(page, 'Portfolio').click()
+  await expect(notes(page)).toContainText(RENEWAL)
+  await expect.poll(() => seenAt(page, 'q_5a7e'), { timeout: 2_000 }).not.toBeNull()
+})
 test('one that failed while Stats was open, which has no notices, is still said after another one', async ({ page, context }) => {
   await open(page, `${V7}&sent=fails`)
   await withdraw(page)

@@ -2628,9 +2628,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   })
   const failure = notice === 'failed' ? failures[0]! : null
   useEffect(() => {
-    // Under an open dialog, or on a tab with no notices, nobody has seen it.
-    const seen = failure && 'op' in failure && !quiet && !document.querySelector('dialog[open]')
-    heard.current = heardOf(heard.current, opList, seen ? [failure.op] : [])
+    // Under an open dialog, with the example, on a tab with no notices or in a window that is not in front, nobody has seen it.
+    const seen = quiet || (depositFirstOn && example) || document.hidden || document.querySelector('dialog[open]') ? null : failure
+    heard.current = heardOf(heard.current, opList, seen && 'op' in seen ? [seen.op] : [])
+    if (seen && 'lost' in seen) lostSends.seen(seen.lost.id)
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =
@@ -2706,7 +2707,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const dots = { positions: moving, history: tab !== 'history' && !opsKept && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain || !!sentStrategy || lostSends.checking(accountKey, 'transfer') }
   // A withdrawal is approved again when the button is on. Nor is a strategy approved again while another one may still arrive.
-  const canRetry = (kind: Retried): boolean | null => (kind === 'strategy' ? (canChooseNow ? !sentStrategy && !undecided(strategyHere) && !lostSends.checking(accountKey, 'strategy') : null) : kind === 'renew' ? approvalAsk || null : kind === 'activate' ? canStart || canRestart || null : kind !== 'transfer' || !actionsOff.withdrawOff)
+  const canRetry = (kind: Retried): boolean | null => (mine?.readOnly ? null : kind === 'strategy' ? (canChooseNow ? !sentStrategy && !undecided(strategyHere) && !lostSends.checking(accountKey, 'strategy') : null) : kind === 'renew' ? approvalAsk || null : kind === 'activate' ? canStart || canRestart || null : kind !== 'transfer' || !actionsOff.withdrawOff)
   // otto/mamoru#682: a withdrawal opened on the last visit's figures waits for a first reading that this button would open on.
   const waitsOnCopy = dialog === 'withdraw' && (kept || (onCopy && actionsOff.withdrawOff))
   if (waitsOnCopy !== onCopy) setOnCopy(waitsOnCopy)

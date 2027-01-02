@@ -35,6 +35,8 @@ export type LostSend = {
    */
   state: 'asked' | 'sent' | 'lost' | 'never' | 'unchecked'
   overAt?: number
+  /** When its line was first on the screen of this browser. */
+  seenAt?: number
   /** Why it was refused, in the words of the answer: told with "not sent", and never before that is known. */
   why?: string
   /** One that could not be checked, whose line was closed: it is said no more, and another one of its kind still asks about it first. */
@@ -135,8 +137,11 @@ const AT_ONCE_MS = 1_000
 /** So many answers in a row that do not say it, and nobody waits any more. It is still asked about, more seldom. */
 const UNREADABLE = 3
 const LATER_MS = MINUTE
-const DAY_MS = 24 * 60 * MINUTE
+const HOUR_MS = 60 * MINUTE
+const DAY_MS = 24 * HOUR_MS
 const KEEP_MS = 7 * DAY_MS
+/** Seven days from when it left, and from its end once that is known; and never less than the day that its line has. */
+const keptUntil = (l: Pick<LostSend, 'state' | 'at' | 'overAt' | 'seenAt'>): number => (isOver(l) ? Math.max((l.overAt ?? l.at) + KEEP_MS, (l.seenAt ?? 0) + DAY_MS) : l.at + KEEP_MS)
 
 /** The ids begin with the time of their prepare (apps/mamoru-operator/src/approvals.ts), so their order is that of the approvals. */
 const later = (a: string | undefined, b: string): boolean => a?.length === 44 && b.length === 44 && a > b
@@ -154,10 +159,10 @@ const pageOnly = new Map<string, string>()
 /** Null: nothing that this version knows, and it is left as it is. An amount or a time that cannot be is not worth the approval. */
 function parse(key: string, raw: string, now: number): LostSend | null {
   try {
-    const { amountUsdc, overAt, why, ...l } = JSON.parse(raw) as LostSend
+    const { amountUsdc, overAt, seenAt, why, ...l } = JSON.parse(raw) as LostSend
     if (KEY + l.id !== key || typeof l.accountKey !== 'string' || !l.accountKey || !STATES.includes(l.state) || !(isMove(l.kind) || Object.hasOwn(ROW, l.kind))) return null
     const was = (t: unknown): t is number => Number.isFinite(t) && (t as number) >= 0 && (t as number) <= now + MINUTE
-    return { ...l, at: was(l.at) ? l.at : now - SENT_MS, ...(typeof amountUsdc === 'string' && /^\d{1,40}$/.test(amountUsdc) ? { amountUsdc } : {}), ...(typeof why === 'string' && why && why.length < 400 ? { why } : {}), ...(was(overAt) ? { overAt } : {}) }
+    return { ...l, at: was(l.at) ? l.at : now - SENT_MS, ...(typeof amountUsdc === 'string' && /^\d{1,40}$/.test(amountUsdc) ? { amountUsdc } : {}), ...(typeof why === 'string' && why && why.length < 400 ? { why } : {}), ...(was(overAt) ? { overAt } : {}), ...(was(seenAt) ? { seenAt } : {}) }
   } catch {
     return null
   }
@@ -185,15 +190,15 @@ function rows(): [string, string][] {
 }
 type Snapshot = { raw: string; until: number; all: readonly LostSend[]; answered: readonly Answered[]; by: Map<string, readonly LostSend[]>; way: Map<string, readonly (LostSend | Answered)[]> }
 let snap: Snapshot = { raw: '[]', until: Infinity, all: [], answered: [], by: new Map(), way: new Map() }
-/** What is kept now: read each time, as another tab writes too, and each goes after seven days, or one where it is answered. */
+/** What is kept now: read each time, as another tab writes too, and each goes after seven days (`keptUntil`), or one where it is answered. */
 function kept(): Snapshot {
   const now = Date.now()
   const found = rows()
   const raw = JSON.stringify([found, [...here]])
   if (raw !== snap.raw || now >= snap.until) {
-    const all = found.map(([k, v]) => parse(k, v, now)).filter((l): l is LostSend => !!l && now - l.at < KEEP_MS).sort((a, b) => a.at - b.at)
+    const all = found.map(([k, v]) => parse(k, v, now)).filter((l): l is LostSend => !!l && now < keptUntil(l)).sort((a, b) => a.at - b.at)
     const answered = found.map(([k, v]) => parseAnswered(k, v, now)).filter((l) => l !== null)
-    snap = { raw, until: Math.min(...all.map((l) => l.at + KEEP_MS), ...answered.map((l) => l.at + DAY_MS)), all, answered, by: new Map(), way: new Map() }
+    snap = { raw, until: Math.min(...all.map(keptUntil), ...answered.map((l) => l.at + DAY_MS)), all, answered, by: new Map(), way: new Map() }
   }
   return snap
 }
@@ -267,6 +272,11 @@ export const lostSends = {
   drop: (id: string): void => remove((l) => l.id === id),
   /** Its line was read. What nobody could say is still not known. */
   close: (id: string): void => (byId(id)?.state === 'unchecked' ? change(id, { closed: true }) : lostSends.drop(id)),
+  /** Its line is on the screen: its day begins, once, for every tab. */
+  seen(id: string): void {
+    const l = byId(id)
+    if (l && isOver(l) && l.seenAt === undefined) change(id, { seenAt: Date.now() })
+  },
   /** Another approval of this kind is asked for: that the last one was not sent goes. What nobody could say stays until another one is approved. */
   dropNever: (accountKey: string, kind: LostSend['kind']): void => remove((l) => l.state === 'never' && alike({ accountKey, kind })(l)),
   /** Signed out or locked: nobody is asked any more. What may still be on its way stays, without how much it was or what was said of it. */
@@ -450,27 +460,31 @@ async function ask(api: ApiClient, qc: QueryClient, l: LostSend, clock: Clock): 
     if (mine !== epoch) return null
   }
 }
-/** Nobody could say: it is asked about for as long as that is said, and what came of it takes its place. */
+/** Every minute on the day that it ended, and then, where nobody has read its line yet, once an hour. */
+const laterMs = (l: LostSend | undefined, now: number): number => (l && now - (l.overAt ?? l.at) >= DAY_MS ? HOUR_MS : LATER_MS)
+/** Nobody could say: it is asked about for as long as that is said, or still to be said, and what came of it takes its place. */
 async function askLater(api: ApiClient, qc: QueryClient, id: string, clock: Clock): Promise<void> {
   const mine = epoch
-  for (let next = clock.now() + LATER_MS; ; ) {
+  const turn = () => clock.now() + laterMs(byId(id), clock.now())
+  for (let next = turn(); ; ) {
     const l = byId(id)
     if (mine !== epoch || !l || clock.now() >= lineUntil(l)) return
     if (l.state === 'lost') {
       // Another one of its kind asked about it, and it is being worked on.
       if (!(await ask(api, qc, l, clock))) return
-      next = clock.now() + LATER_MS
+      next = turn()
       continue
     }
     if (l.state !== 'unchecked') return
-    await pause(next - clock.now(), clock)
-    if (mine !== epoch || byId(id)?.state !== 'unchecked') continue
-    // Whatever woke it, its turn is not before then.
-    if (clock.now() < next) continue
-    next = clock.now() + LATER_MS
+    // Whatever wakes it, its turn is not before then.
+    if (clock.now() < next) {
+      await pause(next - clock.now(), clock)
+      continue
+    }
+    next = turn()
     const said = await question(api, qc, l)
     if (said === 'out') return
-    if (said === 'never') return byId(id)?.closed ? lostSends.drop(id) : change(id, { state: 'never', overAt: clock.now() })
+    if (said === 'never') return byId(id)?.closed ? lostSends.drop(id) : change(id, { state: 'never', overAt: clock.now(), seenAt: undefined })
     if (typeof said === 'object') return answered(l, said.found)
   }
 }
@@ -500,7 +514,7 @@ export async function beforeNext(api: ApiClient, qc: QueryClient, accountKey: st
     }
     if (said === 'never') lostSends.drop(l.id)
     if (said === 'in-hand') {
-      put({ ...(byId(l.id) ?? l), state: 'lost', overAt: undefined, closed: undefined })
+      put({ ...(byId(l.id) ?? l), state: 'lost', overAt: undefined, seenAt: undefined, closed: undefined })
       askNow()
       // Nobody asks about one whose day is over.
       goOnLooking(api, qc, [accountKey])
@@ -540,7 +554,10 @@ async function takeOver(api: ApiClient, qc: QueryClient, id: string, accountKey:
  */
 export function goOnLooking(api: ApiClient, qc: QueryClient, accountKeys: readonly string[], clock: Clock = CLOCK): void {
   const now = Date.now()
-  for (const [key, raw] of rows()) if (now - (parse(key, raw, now)?.at ?? now) >= KEEP_MS || (raw.includes('"state":"answered"') && !parseAnswered(key, raw, now))) forgetKey(key)
+  for (const [key, raw] of rows()) {
+    const l = parse(key, raw, now)
+    if (l ? now >= keptUntil(l) : raw.includes('"state":"answered"') && !parseAnswered(key, raw, now)) forgetKey(key)
+  }
   for (const l of accountKeys.flatMap((k) => lostSends.get(k))) {
     if (l.state === 'never' || asking.has(l.id)) continue
     const mine = epoch
@@ -760,8 +777,8 @@ export function useLostMove(accountKey: string, kind: MoveKind, busy: boolean): 
   const l = useLostSends(accountKey).find((x) => x.kind === kind && x.state !== 'asked')
   return { checking: busy ? !!l && !isOver(l) : lostSends.checking(accountKey, kind), said: l && isOver(l) ? lostLine(l) : null, clear: () => lostSends.dropNever(accountKey, kind) }
 }
-/** One that is over goes after a day, as the account it speaks of is the one of then. */
-export const lineUntil = (l: Pick<LostSend, 'state' | 'at' | 'overAt'>): number => (isOver(l) ? (l.overAt ?? l.at) + DAY_MS : Infinity)
+/** One that is over goes a day after it was first on the screen, as the account it speaks of is the one of then. One that nobody has read goes with what is kept of it. */
+export const lineUntil = (l: Pick<LostSend, 'state' | 'at' | 'overAt' | 'seenAt'>): number => (isOver(l) ? (l.seenAt === undefined ? keptUntil(l) : l.seenAt + DAY_MS) : Infinity)
 /** Whether Home says it: what an account has open, or ended without, that no screen is saying. A move from Ethereum has a notice of its own. */
 export const onHome = (l: LostSend, said: readonly string[], now: number = Date.now()): boolean =>
   (l.state === 'lost' || isOver(l)) && !l.closed && !isMove(l.kind) && !said.includes(l.id) && now < lineUntil(l)

@@ -201,10 +201,11 @@ export const laterOnes = (op: OpView, ops: readonly OpView[]): OpView[] => ops.f
 export const madeAgain = (op: OpView, ops: readonly OpView[]): boolean => laterOnes(op, ops).some((o) => (preparedAt(o.prepareId) ?? Infinity) > Date.parse(op.updatedAt))
 /**
  * What failed and is still to be approved again: the owner's last one of its kind, by the order they were sent and never by when their state last
- * changed. Each withdrawal is another one, unless it was approved because this one failed. `owed`: one that is still to be said, whatever came after it.
+ * changed: one with no number has no place in it, and is none. Each withdrawal is another one, unless it was approved because this one failed.
+ * `owed`: one that is still to be said, whatever came after it.
  */
 export const toDoAgain = (op: OpView, ops: readonly OpView[], owed: (op: OpView) => boolean = () => false): boolean =>
-  needsRetry(op) && (!laterOnes(op, ops).length || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, ops))))
+  needsRetry(op) && ((ownSeq(op.opId) !== null && !laterOnes(op, ops).length) || (op.kind === 'transfer' && (owed(op) || !madeAgain(op, ops))))
 
 export const TERMINAL = new Set<OpView['state']>(['confirmed', 'failed'])
 
