@@ -520,6 +520,21 @@ test('one that waited behind another one for its whole day is said after it, in 
   expect([await seenAt(other, 'q_5a7e'), await seenAt(page, 'q_5a7e')]).toEqual([first, first])
   await other.close()
 })
+test('two that nobody read, in the last of their seven days: the second one is still said after the first', async ({ page }) => {
+  const week = 7 * 24 * 60 * 60_000
+  await open(page, V7)
+  await expect(total(page)).toContainText(BEFORE)
+  await ended(page, 'p_5a7e', 'exit', week - 8_000)
+  await ended(page, 'q_5a7e', 'renew', week - 9_000)
+  await expect(notes(page)).toContainText(STOP)
+  // Their seven days are over by now, and the page that opens then has both.
+  await page.waitForTimeout(10_000)
+  await page.reload()
+  await expect(notes(page)).toContainText(STOP)
+  await expect(notes(page)).toHaveCount(1)
+  await notes(page).getByRole('button', { name: 'Close' }).click()
+  await expect(notes(page)).toContainText(RENEWAL)
+})
 test('one under an open sheet, or that ended while Stats was open, was not on the screen yet', async ({ page }) => {
   await open(page, V7)
   await expect(total(page)).toContainText(BEFORE)

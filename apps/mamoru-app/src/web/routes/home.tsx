@@ -2631,7 +2631,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     // Under an open dialog, with the example, on a tab with no notices or in a window that is not in front, nobody has seen it.
     const seen = quiet || (depositFirstOn && example) || document.hidden || document.querySelector('dialog[open]') ? null : failure
     heard.current = heardOf(heard.current, opList, seen && 'op' in seen ? [seen.op] : [])
-    if (seen && 'lost' in seen) lostSends.seen(seen.lost.id)
+    if (seen && 'lost' in seen) lostSends.seen(seen.lost.id, failures.flatMap((f) => ('lost' in f ? [f.lost.id] : [])))
   })
   // otto/mamoru#512, #497: one band for every request, whatever its network.
   const recoveryNote =

@@ -740,6 +740,43 @@ describe('the next one of its kind, after one that could not be checked', () => 
     expect(kept().length).toBe(0)
   })
 
+  test('it left more than seven days ago: found in hand, it is looked for and nothing else is prepared for seven days more, and its end is said as any other', async () => {
+    const [t, day] = [Date.now(), 24 * 60 * MIN]
+    try {
+      for (const [says, state] of [[sent(), undefined], [NEVER, 'never']] as const) {
+        keep({ at: t - 8 * day, overAt: t - 2 * day, closed: undefined })
+        let now: unknown = HAND
+        const P = await page()
+        // The search asks at once, and then it sleeps until somebody wants to know.
+        const a = account(clock(), () => now)
+        expect(await P.beforeNext(a.api, a.qc, K, 'transfer')).toBe('Mamoru is checking your withdrawal.')
+        expect([P.lostSends.checking(K, 'transfer'), kept().map((l) => l.state), P.lostSends.get(K).map((l) => P.onHome(l, []))]).toEqual([true, ['lost'], [true]])
+        // Nor does the next tap sign another one, here or in a page that opens now.
+        for (const Q of [P, await page()]) expect((await caught(approve(Q, { c: clock(), a, more: { id: idAt(2) } }))).message).toBe('Mamoru is checking your withdrawal.')
+        await until(() => a.asked.length >= 3)
+        setSystemTime(t + 7 * day - MIN)
+        expect(P.lostSends.checking(K, 'transfer')).toBe(true)
+        setSystemTime(t)
+        now = says
+        P.askNow()
+        await until(() => !P.lostSends.checking(K, 'transfer'))
+        expect(kept().map((l) => l.state) as unknown[]).toEqual(state ? [state] : [])
+        if (state) expect([P.onHome(kept()[0]!, [], t + 7 * day - MIN), P.onHome(kept()[0]!, [], t + 7 * day + MIN)]).toEqual([true, false])
+        P.lostSends.forget()
+        store.clear()
+      }
+      // Nobody says what came of it: it goes seven days after it was found.
+      keep({ at: t - 8 * day, overAt: t - 2 * day })
+      const P = await page()
+      const a = account(clock(), () => HAND)
+      await P.beforeNext(a.api, a.qc, K, 'transfer')
+      setSystemTime(t + 7 * day + MIN)
+      expect(P.lostSends.checking(K, 'transfer')).toBe(false)
+    } finally {
+      setSystemTime()
+    }
+  })
+
   test('nobody is asked about another thing, another account, or one that is known', async () => {
     keep({ kind: 'renew' })
     keep({ id: idAt(2), accountKey: 'acct_b' })
@@ -1037,7 +1074,7 @@ describe('the page is lost on the way', () => {
       const l = await read({ at })
       expect([at, l.amountUsdc, l.at >= now - 3 * MIN && l.at <= Date.now() - 3 * MIN]).toEqual([at, '50000000', true])
     }
-    for (const t of ['x', null, -1, now + 60 * MIN]) for (const field of ['overAt', 'seenAt']) expect([field, t, await read({ state: 'never', [field]: t })]).toEqual([field, t, { ...good, state: 'never' }] as never)
+    for (const t of ['x', null, -1, now + 60 * MIN]) for (const field of ['overAt', 'seenAt', 'since']) expect([field, t, await read({ state: 'never', [field]: t })]).toEqual([field, t, { ...good, state: 'never' }] as never)
     // A clock that was ahead does not make it wait.
     const c = clock()
     const a = account(c, () => NEVER)
@@ -1283,6 +1320,37 @@ describe('a line that says what came of it', () => {
       store.set(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: K, kind: 'exit', at: Date.now(), state }))
       L.lostSends.seen(id)
       expect([state, kept()[0]!.seenAt]).toEqual([state, undefined])
+    }
+  })
+  test('two that nobody read, in an account that is opened in the last of their seven days: the second has its seven days from when the first is on the screen', async () => {
+    const [t, day] = [Date.now(), 24 * 60 * MIN]
+    const keep = (id: string, more: Partial<LostSend> = {}) => store.set(`mamoru:lost:${id}`, JSON.stringify({ id, accountKey: K, kind: 'exit', at: t - 7 * day, state: 'never', overAt: t - 6.5 * day, ...more }))
+    const [one, two, open_, read] = [1, 2, 3, 4].map(idAt) as [string, string, string, string]
+    keep(one)
+    keep(two)
+    keep(open_, { at: t, state: 'lost', overAt: undefined })
+    keep(read, { overAt: t - 6.9 * day, seenAt: t - 0.5 * day })
+    const all = [one, two, open_, read]
+    const ends = () => L.lostSends.get(K).filter((l) => l.state === 'never').map((l) => (L.lineUntil(l) - t) / day)
+    try {
+      expect(ends()).toEqual([0.5, 0.5, 0.5])
+      setSystemTime(t)
+      L.lostSends.seen(one, all)
+      expect(ends()).toEqual([1, 7, 0.5])
+      // Once, for every tab, as the day of the first one.
+      const second = await page()
+      setSystemTime(t + 60 * MIN)
+      second.lostSends.seen(one, all)
+      expect(ends()).toEqual([1, 7, 0.5])
+      // What is not over has no line that waits.
+      expect(L.lostSends.get(K).find((l) => l.id === open_)?.since).toBeUndefined()
+      // The first is over and the account is opened again: the second has its own whole day.
+      setSystemTime(t + 6 * day)
+      expect(L.lostSends.get(K).filter((l) => l.state === 'never' && L.onHome(l, [])).map((l) => l.id)).toEqual([two])
+      L.lostSends.seen(two, [two])
+      expect(L.lostSends.get(K).filter((l) => l.id === two).map((l) => (L.lineUntil(l) - t) / day)).toEqual([7])
+    } finally {
+      setSystemTime()
     }
   })
   test('goes when another one worked after it, from here or from another device, or when it is in the history after all', async () => {
