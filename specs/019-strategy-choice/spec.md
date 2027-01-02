@@ -146,7 +146,7 @@ owner picks another.
   says; one that lost its turn to a Stop says that. What the stage did not get to say stays on Home, as its one notice, until the
   owner closes it, approves again or reads it in the stage; only a recovery and signers that Mamoru does not know come before it. A transaction that failed is not offered again once another strategy was
   chosen after it was prepared, and its notice, once closed, is not back at the next visit; its line in the history stays. An answer is
-  waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: outside Positions, which has its row, the
+  waited for three minutes at most. Meanwhile no other strategy can be approved, and Withdraw waits: on Portfolio and History the
   line under the title has the name of the new strategy, so that it is plain why. While nobody can say how it ended, that line says that it is being checked. It is no notice, and holds
   none back. Stop does not wait.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the

@@ -91,6 +91,8 @@ describe('one that is being sent', () => {
   })
   test('the first 70 / 30 waits for its transaction; with nothing to move, no money is said to move', () => {
     expect(strategyNow(view(chose('vault')), pools, [], NOW, sent('mix'))).toEqual({ strategy: null, next: 'mix', state: 'moving' })
+    // The transaction is a change also where the money is in its place already.
+    expect(strategyNow(view(), { ...mix, approval: pools.approval! }, [], NOW, sent('mix'))).toEqual({ strategy: null, next: 'mix', state: 'moving' })
     expect(strategyNow(view(), vault, [], NOW, sent('vault'))).toEqual({ strategy: null, next: 'vault', state: 'set' })
   })
   test('a stopped account shows none', () => {

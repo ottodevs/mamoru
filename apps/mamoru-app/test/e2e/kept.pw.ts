@@ -402,6 +402,16 @@ test('an approval that is still looked for holds Withdraw from the first paint',
   await expect(total(page)).toContainText('1,039.16')
 })
 
+test('how old the figures are comes before what is being checked, as nothing else says it', async ({ page }) => {
+  await visit(page, '/?dashboard=v7&kept', AGO)
+  await page.evaluate(() => localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey: 'acct_fixture_01', kind: 'transfer', amountUsdc: '10000000', at: Date.now() - 30_000, state: 'lost' })))
+  await page.goto(`/?dashboard=v7&kept&lost=unchecked${SLOW}`)
+  await expect(head(page)).toContainText(OLD, { timeout: 5_000 })
+  await expect(page.getByTestId('tab-doing')).toHaveText('')
+  await expect(page.getByTestId('tab-doing')).toHaveText(/^(Mamoru is checking|Checking) your withdrawal\./, { timeout: 12_000 })
+  await expect(head(page)).not.toContainText(OLD)
+})
+
 test('a session that ended takes it away', async ({ page }) => {
   await visit(page, '/?dashboard=v7&kept')
   await page.goto('/?kept&fresh&slowreads=500')

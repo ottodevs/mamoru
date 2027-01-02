@@ -120,6 +120,8 @@ describe('how an approval ended, by what was read after it', () => {
     const ran = ended(move, { asked: T + 3_600_000, ops, f })!
     expect(ran).toEqual({ ...move, ran: T + 3_600_000 })
     expect([T + 3_600_000, T + 3_659_999].map((asked) => ended(ran, { asked, ops, f }))).toEqual([ran, ran])
+    // Nor one that was read before, however late it is by now.
+    expect(settle(ran, { view: { ...NONE, askedAt: T + 3_659_999 }, f, ops }, T + 9_000_000)).toBe(ran)
     // The account is not read on its policy yet: 70 / 30 would be another transaction.
     expect(ended(ran, { asked: T + 3_660_000, ops })).toBe(ran)
     expect(ended(ran, { asked: T + 3_660_000, ops, f: { ...f, source: 'chain' } })).toBe(ran)

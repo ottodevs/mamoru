@@ -395,6 +395,14 @@ test('nothing moves when a withdrawal is on its way, nor when it is there', asyn
   expect(await moved(page)).toBeLessThan(1)
   await expect(page.getByTestId('security-note')).toBeVisible()
 })
+test('with the amounts hidden, the line does not say how much', async ({ page }) => {
+  await open(page, `/?strategies=vault&slowsend=6000`)
+  await withdraw(page)
+  await done(page)
+  await expect(way(page)).toHaveText(WAY)
+  await page.getByTestId('mask-toggle').locator('visible=true').first().click()
+  await expect(way(page)).toHaveText(/^\D+\.\D+ USDC on its way\.$/)
+})
 test('it did not go through: that is the one notice, and the page moves once for it', async ({ page }) => {
   await open(page, `/?strategies=vault&sent=failed&slowsend=2500`)
   const backup = page.getByTestId('security-note')
@@ -513,6 +521,10 @@ test('Stop: it is stopping, and never said to have stopped before the account sa
   await done(page)
   await expect(way(page)).toHaveText('Mamoru is stopping.')
   expect(await moved(page)).toBeLessThan(1)
+  // What the page says at its end of a running account is not read meanwhile, and keeps its room.
+  const status = page.getByTestId('engine-line')
+  await expect(status).toHaveCSS('visibility', 'hidden')
+  expect((await status.boundingBox())!.height).toBeGreaterThan(10)
   await said(page, 'Mamoru is stopping.')
   await expect(page.locator('main')).not.toContainText(/Mamoru (has )?stopped|is stopped/i)
   // The money stays in the total meanwhile.
