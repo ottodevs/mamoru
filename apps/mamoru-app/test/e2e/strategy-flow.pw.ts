@@ -403,6 +403,8 @@ test('the first 70 / 30, its answer lost with the stage closed: the earlier one 
   await page.getByTestId('strategy-change').click()
   await pick(page, 'mix')
   await hold(page)
+  // Closed before the passkey has answered is a no: it is closed once the signature is on its way.
+  await expect.poll(async () => (await calls(page)).at(-1)).toBe('move')
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('lost-note')).toHaveCount(1)
   await expect(page.getByTestId('lost-note')).toContainText('Mamoru is checking your new strategy.')
