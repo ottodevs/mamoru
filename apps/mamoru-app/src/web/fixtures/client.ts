@@ -1,4 +1,4 @@
-import { overCap, PRODUCTION_BANNER, SESSION_MARK, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
+import { overCap, PRODUCTION_BANNER, SESSION_MARK, type AppConfig, type BridgeOutRoute, BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ApiRequestError, type ApiClient, type VsIdleView } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
@@ -59,11 +59,18 @@ let followAsked = 0
 let refusedBehind = 0
 /** The signer that the other network still waits for. */
 const EARLIER = `0x5a7e${'e1'.repeat(18)}` as Hex0x
+/** ?route=deposited (dev only, otto/mamoru#692): the last move from Ethereum, at any state of it; `expired` stays so. ?wrongchain=arbitrum: 4 USDC where Mamoru can move nothing from. */
+const routeParam = liveGate && typeof location !== 'undefined' ? (new URLSearchParams(location.search).get('route') as BridgeOutRoute['state'] | null) : null
+const onArbitrum = liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('wrongchain') === 'arbitrum'
 const param = (name: string) => liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).has(name)
 const fresh = param('fresh')
 // ?overcap (dev only): the armed approval met a 26.92 USDC deposit, over the 25 USDC cap. Nothing started.
 const overcap = param('overcap')
 const OVER_CAP_USDC = '26920000'
+// ?belowmin (dev only, otto/mamoru#692): 6.93 USDC arrived, and Mamoru starts from 20.
+const belowMin = param('belowmin')
+// ?unpriced (dev only, otto/mamoru#692): it runs, and holds cbBTC while nobody can say its price.
+const unpriced = param('unpriced')
 const capState = (usdc: string) => ({ usdc, overCap: overCap(BigInt(usdc), BigInt(fixtureFunding.capUsdc)) })
 // ?placing (dev only): a running account in the middle of an entry. One position is open, a swap to USDT waits for
 // its mint, the engine is on its way to the next step.
@@ -239,7 +246,7 @@ const downNow = (name: string): boolean => {
 const read = <T>(name: 'session' | 'funding' | 'ops', value: () => T): Promise<T> =>
   new Promise((done) => setTimeout(done, Number(lateBy[name] ?? slowReadsMs))).then(() => (downNow(name) ? Promise.reject(new ApiRequestError(503, { error: 'Mamoru is not answering.', code: 'OPERATOR_UNAVAILABLE' })) : delay(value())))
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(strategies ? { strategies: true, ...recoverySet().session } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, passkeyBackup: liveState.passkeyBackup, passkeyRef: 'fixture', ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(strategies ? { strategies: true, ...recoverySet().session } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: param('team') ? (FIXTURE_ADDRESS.toLowerCase() as Hex0x) : FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: RECOVERY_SAFE, ...recoverySet().session } : {}), ...(securityFixture && param('offer') ? { guardianRecovery: true, recoveryAlertBanner: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 /** otto/mamoru#682: as the Worker does, the session says its mark and the browser holds it. */
 const marked = (s: SessionView): SessionView => {
   if (!param('kept') || typeof document === 'undefined') return s
@@ -252,6 +259,8 @@ const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // &vsidlefailafter=<n> (otto/mamoru#633): its first n reads answer, every later one fails (503), as a read does when the phone
 // comes back to the page with its network still waking.
 const vsIdleDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidledelay') ?? 0) || 0 : 0
+/** ?awayafter=<ms> (dev only, otto/mamoru#692): how long the other networks take to answer. */
+const awayDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('awayafter') ?? 0) || 0 : 0
 let vsIdleFailsLeft = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefail') ?? 0) || 0 : 0
 let vsIdleAnswers = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('vsidlefailafter') ?? 0) || 0 : 0
 const vsIdleFailAfter = vsIdleAnswers > 0
@@ -461,9 +470,7 @@ const reportFail = userReport && param('reportfail')
 // Monad (the money map's transfer), so the dashboard shows as usual. With &renewdue: a signature waits on top.
 const depositFirst = param('depositfirst')
 // ?stopped (dev only, otto/mamoru#516): an account that ran and was stopped (Stop sent): 19.90 USDC idle, no position.
-// &band: the stopped_in_signature_band flag on, so it shows in the signature band instead of a frame note.
 const stoppedOn = param('stopped')
-const stoppedBand = stoppedOn && param('band')
 const stoppedOps = (): OpView[] => [
   { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', txHash: `0x${'2'.repeat(64)}`, updatedAt: '2026-11-20T09:04:00.000Z' },
   { opId: 'own-2-exit', kind: 'exit', state: 'confirmed', txHash: `0x${'3'.repeat(64)}`, updatedAt: '2026-12-01T17:30:00.000Z' },
@@ -494,7 +501,7 @@ const dfFunding = (): Partial<FundingView> => ({
     : {}),
 })
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (statusLine ? statusLineAccount(statusLine as 'a' | 'b') : dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(belowMin ? { usdc: '6930000', deployed: false, deployMinUsdc: '20000000', capUsdc: '100000000' } : {}), ...(unpriced ? { active: true, deployed: true, cbbtc: '50000' } : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (statusLine ? statusLineAccount(statusLine as 'a' | 'b') : dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
   ops: (dfWithdrawn
     ? dfOps()
     : stoppedOn
@@ -516,7 +523,7 @@ const liveState = {
   ethereumUsdc: '150000000',
   // ?wrongchaineth (#211): 0.05537835 ETH on Ethereum until the owner converts it.
   ethereumEth: param('wrongchaineth') ? '55378350000000000' : '0',
-  bridge: { route: null, enabled: true } as BridgeOutView,
+  bridge: { route: routeParam ? { state: routeParam, amountUsdc: '150000000', outputUsdc: '149980000', at: new Date().toISOString(), bridge: 'cctp' } : null, enabled: true } as BridgeOutView,
   // ?sibling (dev only, #311): Mamoru can take over what is on Ethereum with one approval (with ?wrongchaineth for the ETH).
   sibling: { state: 'none', offered: param('sibling') } as EthereumSiblingView,
   owner: !fresh,
@@ -534,7 +541,7 @@ if (historyOn && !historyV2)
 
 // ?deposit (dev only, otto/mamoru#340): 6 s in, 25 USDC lands from a wallet with nothing of the account moving. Home
 // shows the new balance and the history row (arriving) within one funding poll, with no refresh; 40 s in, its block
-// is final and the row reads as added.
+// is final and the row reads as added. ?deposit=<ms>: that much in.
 if (param('deposit'))
   setTimeout(() => {
     liveState.funding = { ...liveState.funding, usdc: (BigInt(liveState.funding.usdc) + 25_000_000n).toString(), block: liveState.funding.block + 3 }
@@ -543,7 +550,7 @@ if (param('deposit'))
       const d = liveState.ops.find((o) => o.kind === 'deposit')
       if (d) d.state = 'confirmed'
     }, 34_000)
-  }, 6000)
+  }, Number(new URLSearchParams(location.search).get('deposit')) || 6000)
 
 function fixtureTx(summary: string[]): OwnerTxToSign {
   liveState.n += 1
@@ -769,7 +776,7 @@ export const fixtureClient: ApiClient = {
   config: () => later(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}), ...(kitCopyOn ? { recoveryKitCopy: true as const } : {}), ...(recoverParam === null ? {} : { recovery: true as const }) } : fixtureConfig, configDelayMs),
   session: () => read('session', () => (liveState.owner ? marked(sessionNow()) : null)),
   dashboard: () => delay(emptyAccount),
-  pools: () => delay(poolsResponse),
+  pools: () => (unpriced ? Promise.reject(new ApiRequestError(503, { error: 'No prices right now.', code: 'POOLS_UNAVAILABLE' })) : delay(poolsResponse)),
   apy: () =>
     delay({
       pool: 'conservador-live-v2',
@@ -829,16 +836,18 @@ export const fixtureClient: ApiClient = {
         : read('funding', () => (isMonad(k) ? monadState.funding : (strategies?.funding() ?? rowanView() ?? liveState.funding))),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>
-    delay({
+    later({
       address: FIXTURE_ADDRESS,
       accountChainId: 8453,
-      chains: param('wrongchain') || param('wrongchaineth')
+      chains: onArbitrum
+        ? [{ chainId: 42161, name: 'Arbitrum', status: 'observed' as const, block: 300_000_000, usdc: '4000000', eth: '0', observedAt: new Date().toISOString() }]
+        : param('wrongchain') || param('wrongchaineth')
         ? [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: param('wrongchain') ? liveState.ethereumUsdc : liveState.ethereumUsdc === '150000000' ? '0' : liveState.ethereumUsdc, eth: liveState.ethereumEth, observedAt: new Date().toISOString() }]
         : depositFirst
           ? // ?depositfirst: Ethereum read and empty, so the deposit card shows (a chain not observed keeps the dashboard).
             [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: '0', eth: '0', observedAt: new Date().toISOString() }]
           : [{ chainId: 1, name: 'Ethereum', status: 'not_observed' as const, observedAt: new Date().toISOString() }],
-    }),
+    }, awayDelayMs),
   // otto/mamoru#129: a few cents of uncollected fees, nothing collected yet (true of every live account on 15 Oct).
   // ?stalestats (otto/mamoru#518): the 30-day APR withheld now, its last published value from yesterday.
   // &aprgap (otto/mamoru#518): one incomplete day inside the series; &aprshort: too few days for the 30-day APR.

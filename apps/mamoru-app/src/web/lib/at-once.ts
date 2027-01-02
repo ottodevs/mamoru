@@ -48,6 +48,13 @@ export function goingOut(ops: readonly OpView[], now: number = Date.now()): OpVi
 export const askedFor = (ops: readonly OpView[], kind: OpView['kind'], f: { block: number }, now: number = Date.now()): boolean =>
   ops.some((o) => o.kind === kind && ownSeq(o.opId) !== null && (o.state === 'confirmed' ? !!o.block && o.block > f.block : o.code !== CHECKING && underWay(o, now)))
 
+/** A withdrawal is on its way, or went out after the reading `f`: the account has less than it says. */
+export const leftAfter = (ops: readonly OpView[], f: { block: number }, now: number = Date.now()): boolean => askedFor(ops, 'transfer', { block: f.block > 0 ? f.block : Infinity }, now)
+/** USDC that a wallet sent from this page is not in the reading `f` yet: with no block, it is still on its way. */
+export const stillComing = (sent: { block?: number } | null, f: { block: number } | null | undefined): boolean => sent !== null && !(sent.block !== undefined && !!f && f.block >= sent.block)
+/** USDC arrived after the reading `f`: the account has more than it says. */
+export const arrivedAfter = (ops: readonly OpView[], f: { block: number }): boolean => f.block > 0 && ops.some((o) => o.kind === 'deposit' && !!o.block && o.block > f.block)
+
 /** Something of the owner's ended after the block of the last reading: the account is read again soon, as while it was on its way. */
 export const behind = (ops: readonly OpView[], block: number | undefined, now: number = Date.now()): boolean =>
   block !== undefined && ops.some((o) => ownSeq(o.opId) !== null && o.state === 'confirmed' && !!o.block && o.block > block && now - Date.parse(o.updatedAt) < OPEN_MS)

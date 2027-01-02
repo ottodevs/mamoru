@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { OpView } from '@mamoru/domain'
-import { historyOps, opLine } from '../../src/web/lib/ops.ts'
+import { historyOps, opLine, stoppedBy, waitsForMoney } from '../../src/web/lib/ops.ts'
 
 const AT = '2026-10-10T12:00:00.000Z'
 const base = (patch: Partial<OpView>): OpView => ({ opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: AT, ...patch })
@@ -117,6 +117,25 @@ describe('a bridge to the Monad sleeve (otto/mamoru#215)', () => {
     expect(opLine(bridge('burned'))).toBe('Moving 1,500.00 USDC to Monad (arrives in about 20 minutes)')
     expect(opLine(bridge('minted'))).toBe('Moved 1,500.00 USDC to Monad')
     expect(progressLine({ step: 'bridging', pool: 'pool:WMON/USDC/3000', since: AT, bridge: { chainId: 143, amountUsdc: '1500000000', state: 'burned' } })).toBe('Moving 1,500.00 USDC to Monad (arrives in about 20 minutes)')
+  })
+})
+
+// otto/mamoru#692: the notice of a stopped account is closed for that Stop, and an approval of Start that waits for money is not "starting".
+describe('the last Stop, and a Start that waits for money', () => {
+  const at = (n: number, kind: OpView['kind'], patch: Partial<OpView> = {}) => base({ opId: `own-${n}-${kind}`, kind, ...patch })
+  test('the last of the two that went through, by its number and not by its place in the list', () => {
+    expect(stoppedBy([at(9, 'exit'), at(12, 'exit'), at(10, 'activate')])).toBe('own-12-exit')
+    expect(stoppedBy([at(12, 'exit'), at(13, 'exit', { state: 'failed' }), at(14, 'activate', { state: 'submitted' }), at(20, 'transfer')])).toBe('own-12-exit')
+    // Its Stop was not seen: the Start that it ended says which one it is.
+    expect(stoppedBy([at(1, 'activate'), at(2, 'transfer')])).toBe('own-1-activate')
+    // One without a number comes after the ones that have it.
+    expect([stoppedBy([base({ opId: 'op-5a7e' }), at(3, 'exit')]), stoppedBy([base({ opId: 'op-5a7e' })]), stoppedBy([])]).toEqual(['own-3-exit', 'op-5a7e', null])
+  })
+  test('it waits for money only while it is approved and for that', () => {
+    const armed = at(3, 'activate', { state: 'proposed', code: 'ARMED' })
+    // One that runs now waits for nothing.
+    expect(waitsForMoney([at(3, 'activate', { state: 'submitted', txHash: `0x${'5a7e'.repeat(16)}`, updatedAt: new Date().toISOString() })])).toBe(false)
+    expect([waitsForMoney([armed]), waitsForMoney([{ ...armed, state: 'confirmed' }]), waitsForMoney([{ ...armed, state: 'failed' }]), waitsForMoney([{ ...armed, code: undefined, prepareId: 'p1' }]), waitsForMoney([])]).toEqual([true, false, false, false, false])
   })
 })
 

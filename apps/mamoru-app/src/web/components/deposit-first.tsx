@@ -4,7 +4,7 @@
 import { Link } from '@tanstack/react-router'
 import type { EmptyAccount } from '../lib/empty-account.ts'
 import { usdPlain } from '../lib/money.ts'
-import { DepositDetails } from '../routes/add-money.tsx'
+import { addCopy, DepositDetails } from '../routes/add-money.tsx'
 import '../deposit-first.css'
 
 export const depositFirstCopy = {
@@ -12,7 +12,7 @@ export const depositFirstCopy = {
   neverSub: 'Your account is ready. Send it USDC on Base.',
   withdrawnTitle: 'Your account is empty',
   withdrawnSub: 'Everything was withdrawn. Send USDC on Base to start again.',
-  minimum: (min: bigint) => `Mamoru starts from ${usdPlain(min)} USDC.`,
+  minimum: addCopy.minimum,
   afterTitle: 'After your deposit',
   afterArrive: 'Your USDC shows here once it lands on Base.',
   afterApprove: 'Mamoru starts after one approval with your passkey.',

@@ -19,7 +19,7 @@ export const ROW = { activate: 'activate', transfer: 'transfer', exit: 'exit', r
 type OpKind = keyof typeof ROW
 /** Those of Ethereum, which have no row in the history: their own status says it. */
 const MOVE = { bridge: 'bridge-out', convert: 'eth-convert', sibling: 'ethereum-sibling' } as const satisfies Record<string, ApprovedMove['kind']>
-type MoveKind = keyof typeof MOVE
+export type MoveKind = keyof typeof MOVE
 
 export type LostSend = {
   /** The approval (OwnerTxToSign.prepareId). */
@@ -61,9 +61,9 @@ const WHAT: Record<LostSend['kind'], string> = {
   strategy: 'your new strategy',
   sale: 'your sale on Monad',
   return: 'your move from Monad',
-  bridge: 'your last approval',
-  convert: 'your last approval',
-  sibling: 'your last approval',
+  bridge: 'your move from Ethereum',
+  convert: 'your ETH conversion',
+  sibling: 'your approval on Ethereum',
 }
 const NEVER: Record<LostSend['kind'], string> = {
   transfer: 'Your withdrawal was not sent.',
@@ -95,6 +95,8 @@ export const lostCopy = {
   checking: (kind: LostSend['kind']) => `Mamoru is checking ${WHAT[kind]}.`,
   /** Under a title, when that takes long. */
   still: (kind: LostSend['kind']) => `Still checking ${WHAT[kind]}.`,
+  /** The same of what goes from Ethereum, as long as it has not taken long. */
+  move: (kind: MoveKind) => `Checking ${WHAT[kind]}.`,
   never: (kind: LostSend['kind'], amount?: string) => (kind === 'transfer' && amount ? `Your withdrawal of ${usd(amount)} USDC was not sent.` : NEVER[kind]),
   unchecked: (kind: LostSend['kind']) => `Mamoru could not check ${WHAT[kind]}. Look at ${isMove(kind) ? 'your account' : 'History'} before you approve it again.`,
   /** The move that was asked about, when its notice already shows a newer one. */
@@ -107,7 +109,7 @@ export const lostCopy = {
   /** How much and since when, beside the line. */
   meta: (l: Pick<LostSend, 'at' | 'amountUsdc'>): string => [l.amountUsdc ? `${usd(l.amountUsdc)} USDC` : null, clockTime(new Date(l.at).toISOString())].filter(Boolean).join(' · '),
 }
-export const isMove = (kind: LostSend['kind']): kind is MoveKind => Object.hasOwn(MOVE, kind)
+export const isMove = (kind: string): kind is MoveKind => Object.hasOwn(MOVE, kind)
 /** otto/mamoru#682: those that the account's history has from the moment they leave. The others have a screen of their own that follows them. */
 export const inHistory = (kind: LostSend['kind']): kind is 'activate' | 'transfer' | 'exit' | 'renew' => kind === 'activate' || kind === 'transfer' || kind === 'exit' || kind === 'renew'
 const sentence = (t: string): string => t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.')
@@ -784,9 +786,9 @@ export function useLostMove(accountKey: string, kind: MoveKind, busy: boolean): 
 }
 /** One that is over goes a day after it was first on the screen, as the account it speaks of is the one of then. One that nobody has read goes with what is kept of it. */
 export const lineUntil = (l: Pick<LostSend, 'state' | 'at' | 'overAt' | 'seenAt' | 'since'>): number => (isOver(l) ? (l.seenAt === undefined ? keptUntil(l) : l.seenAt + DAY_MS) : Infinity)
-/** Whether Home says it: what an account has open, or ended without, that no screen is saying. A move from Ethereum has a notice of its own. */
+/** Whether Home says it: what an account has open, or ended without, that no screen is saying. What goes from Ethereum has its own line while it is checked (elsewhereNow). */
 export const onHome = (l: LostSend, said: readonly string[], now: number = Date.now()): boolean =>
-  (l.state === 'lost' || isOver(l)) && !l.closed && !isMove(l.kind) && !said.includes(l.id) && now < lineUntil(l)
+  (isMove(l.kind) ? isOver(l) : l.state === 'lost' || isOver(l)) && !l.closed && !said.includes(l.id) && now < lineUntil(l)
 export function useLostLines(accountKeys: readonly (string | undefined)[]): readonly LostSend[] {
   const [a, b] = [useLostSends(accountKeys[0]), useLostSends(accountKeys[1])]
   const said = useSaid()

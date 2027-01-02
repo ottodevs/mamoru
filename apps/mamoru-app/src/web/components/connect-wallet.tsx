@@ -7,6 +7,9 @@ import { type InjectedWallet } from '../lib/wallets.ts'
 
 const load = () => import('../lib/wallet-client.ts')
 
+/** What came of a transfer: where it is, false when it did not reach the account, and null when nobody knows. */
+export type Landed = { tx: Hex; block: number } | false | null
+
 type Conn = { wallet: InjectedWallet; account: Hex; balance: bigint | null }
 
 function message(e: unknown): string {
@@ -29,8 +32,9 @@ function WalletIcon({ w }: { w: InjectedWallet }) {
  * Connect a browser wallet and send USDC on Base to the account address. Hidden when no wallet is found.
  * otto/mamoru#191: once Base confirms the transfer, the dark notice says so wherever the owner is by then, and
  * `onConfirmed` closes this screen, only while it is still the one open. Until then the sent line stays.
+ * `onSent` (otto/mamoru#692): it left the wallet; with what came of it, whoever closes this screen meanwhile.
  */
-export function ConnectWallet({ to, wallets, onConfirmed }: { to: string; wallets: InjectedWallet[]; onConfirmed?: () => void }) {
+export function ConnectWallet({ to, wallets, onConfirmed, onSent }: { to: string; wallets: InjectedWallet[]; onConfirmed?: () => void; onSent?: (landed: Promise<Landed>) => void }) {
   const [picking, setPicking] = useState(false)
   const [conn, setConn] = useState<Conn | null>(null)
   const [busy, setBusy] = useState<null | 'connecting' | 'sending'>(null)
@@ -77,9 +81,11 @@ export function ConnectWallet({ to, wallets, onConfirmed }: { to: string; wallet
       setTx(hash)
       setBusy(null)
       // No receipt in time (or no read): the sent line stays, and the balance poll still shows the arrival.
-      const landed = await c.confirmed(hash, conn.account, to as Hex, raw).catch(() => null)
+      const landing: Promise<Landed> = c.confirmed(hash, conn.account, to as Hex, raw).catch(() => null)
+      onSent?.(landing)
+      const landed = await landing
       if (landed) {
-        toastConfirmed(landed, raw)
+        toastConfirmed(landed.tx, raw)
         if (mounted.current) onConfirmed?.()
       } else if (landed === false && mounted.current) {
         setTx(null)

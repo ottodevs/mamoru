@@ -25,12 +25,12 @@ import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Holding, type Split } from '../lib/money.ts'
-import { askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, less, lessIdle, outs, owedTo, rowKey, signedNow, splitLess, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../lib/at-once.ts'
+import { arrivedAfter, askedFor, behind, goingOut, heardOf, isGuess, isRow, isSent, lastClear, leftAfter, less, lessIdle, outs, owedTo, rowKey, signedNow, splitLess, stillComing, stillIn, stillToSay, vsIdleLess, withSent, type Heard, type Reading, type Signed } from '../lib/at-once.ts'
 import { clearOf, fromKept, keepAccount, keptShown, SAY_AGE_MS, setClear } from '../lib/kept.ts'
 import { useLastLook, type HeadActions } from '../lib/last-look.ts'
-import { inHistory, isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend } from '../lib/lost-answer.ts'
-import { closedNotices, failuresInOrder, homeNotice, onItsWay, ownersFirst } from '../lib/notices.ts'
-import { activationLive, everStarted, failedLine, needsRetry, STRATEGY_FAILED, toDoAgain, underWay, withdrawalLine } from '../lib/ops.ts'
+import { inHistory, isMove, isOver, lostCopy, lostLine, lostSends, overtaken, useLostLines, useLostSearch, useLostSends, useOnTheWay, useSaid, type LostSend, type MoveKind } from '../lib/lost-answer.ts'
+import { closedNotices, elsewhereId, failuresInOrder, homeLine, homeNotice, lineCopy, onItsWay, OVER, ownersFirst } from '../lib/notices.ts'
+import { activationLive, everStarted, failedLine, needsRetry, stoppedBy, STRATEGY_FAILED, toDoAgain, underWay, waitsForMoney, withdrawalLine } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, lastLines, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, EntryDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
@@ -51,13 +51,14 @@ import { clockTime, localTime } from '../lib/time.ts'
 import { BASE_SLEEVE, explorerAddress, explorerTx, knownChain, sleeveChain, useChain } from '../lib/chain.tsx'
 import { JPYT_CAPTION, receiveLine, withdrawOptions } from '../lib/withdraw-assets.ts'
 import { DepositDetails, hasMoney } from './add-money.tsx'
-import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
+import type { Landed } from '../components/connect-wallet.tsx'
+import { askLabel, BRIDGE_CHAIN_ID, elsewhereCopy, elsewhereNow, ElsewhereRow, ElsewhereSheet, fundsElsewhere, goneFrom, moveUnderway, startsFromEthereum } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
 import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
-import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
+import { halfWay, useOneApproval, type OneApproval } from '../lib/one-approval.ts'
 import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, RollPct, RollUsd, useArrival } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
@@ -65,7 +66,7 @@ import { LeaveMonadCard } from '../components/leave-monad.tsx'
 import { leaveSteps } from '../lib/leave-monad.ts'
 import { isVaultTarget } from '../lib/policies.ts'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
-import { moneyCopy, StuckNote, totalScopeNote, unreadChains } from '../components/money-map.tsx'
+import { betweenLine, moneyCopy, StuckNote, totalScopeNote, travelling, unreadChains } from '../components/money-map.tsx'
 import { TransferRow } from '../components/transfer-row.tsx'
 
 /** otto/mamoru#617: the stage of the strategies, in a chunk of its own: most visits never open it. */
@@ -78,14 +79,13 @@ export const homeCopy = {
   pastReading: (ago: string) => `Last reading ${ago} ago`,
   /** otto/mamoru#633: the vs USDC figures are the last good read, the latest one failed. */
   vsIdleOld: (ago: string) => `vs USDC: last read ${ago} ago`,
-  pastTitle: 'Mamoru cannot read your account right now.',
-  pastBody: 'Your money stays in your account. The balance above is the last reading; actions return when the live read does. Retrying.',
   // otto/mamoru#238: the operator does not answer, so the Worker read the account on-chain. Nothing about the engine is known.
-  chainTitle: 'Mamoru is not answering, so actions are paused.',
-  chainBodyListed: (ago: string) => `Your money stays in your account. The total is read from your account now: your idle money and the positions Mamoru recorded ${ago} ago. Fees not yet settled are left out. Retrying.`,
-  chainBodyUnknown: 'Your money stays in your account. Positions could not be read, so the total shows only the money sitting idle and may be less than your account holds. Retrying.',
-  chainReading: 'Read from your account',
-  chainIdleOnly: 'Idle money only, positions not read',
+  // otto/mamoru#692: said beside the total, as it is about the total. That Mamoru does not answer is the line under the title.
+  chainListed: (ago: string) => `Your money stays in your account. Positions are from ${ago} ago, without fees not yet settled.`,
+  chainUnknown: 'Your money stays in your account. Positions could not be read, so this total may be short.',
+  noBalance: 'Could not load your balance. Your money stays in your account.',
+  noPositions: 'Your money stays in your account. Positions could not be read.',
+  /** In a sheet, which covers that line. */
   noReading: 'Could not load your balance. Your money stays in your account. Retrying.',
   // otto/mamoru#682: in the sheet of a withdrawal that was opened before this visit had read the account.
   readingBalance: 'Reading your balance',
@@ -180,7 +180,7 @@ export const homeCopy = {
   heldNoHistory: 'Out of range. Mamoru has not measured this pool\'s fees yet, so it does not move the position for now. It earns again if the price comes back.',
   noRate: 'n/a: no rate source for this pool yet.',
   unpriced: (tokens: string) => `n/a: no USDC price for ${tokens} in this view yet, so its value, its share and the account rates show n/a.`,
-  unpricedIdle: (tokens: string) => `${tokens} not priced yet, not counted in the total`,
+  unpricedIdle: (tokens: string[]) => (tokens.length === 1 ? `${tokens[0]} has no price yet, so it is not in this total.` : `${tokens.join(', ')} have no price yet, so they are not in this total.`),
   nothingPlaced: 'Nothing in a position right now.',
   placing: 'Placing your money. The next step starts in a few seconds.',
   // otto/mamoru#191: right after a deposit the dashboard names the amount on its way in.
@@ -276,10 +276,7 @@ export const homeCopy = {
   // otto/mamoru#149: a grant that has used 80% or all of what the approval allows.
   usageSoon: (what: string, pair: string) => `Mamoru has used most of what this approval allows for ${what} in ${pair}. Renew it now so that does not stop.`,
   usageSpent: (what: string, pair: string) => `Mamoru has used all that this approval allows for ${what} in ${pair}, so it has stopped doing that. Renew it to start again.`,
-  overCapTitle: (o: OverCap) => `This account is over the ${usdPlain(o.capUsdc)} USDC cap, so Mamoru has not started.`,
-  overCapBody: (o: OverCap) => `It holds ${usd(o.usdc)} USDC. Nothing was moved. Withdraw at least ${usd(ceilCents(BigInt(o.excessUsdc)))} USDC to an address you control, then start Mamoru.`,
-  belowTitle: (min: bigint) => `Mamoru starts from ${usdPlain(min)} USDC.`,
-  belowBody: (usdc: bigint, missing: bigint) => `This account holds ${usd(usdc)} USDC, so it has not started. Add at least ${usd(ceilCents(missing))} USDC more.`,
+  overCap: (o: OverCap) => `This account is over the ${usdPlain(o.capUsdc)} USDC limit, so Mamoru has not started.`,
   overCapAct: (o: OverCap) => `Withdraw ${usd(ceilCents(BigInt(o.excessUsdc)))} USDC`,
 }
 
@@ -388,7 +385,7 @@ export function Balance({
       ) : null}
       {chain ? (
         <p className="past-reading" data-testid="chain-reading">
-          {chain.positions === 'listed' ? homeCopy.chainReading : homeCopy.chainIdleOnly}
+          {chain.positions === 'listed' && chain.listedAt ? homeCopy.chainListed(agoText(chain.listedAt)) : homeCopy.chainUnknown}
         </p>
       ) : null}
     </>
@@ -682,7 +679,7 @@ function HeldRow({ h, i, share }: { h: Holding; i: number; share: number | null 
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ asked = null, hush = false, stuckInFrame = false, rejoin = null, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** What is being done is said under the title: the status line says nothing meanwhile, and keeps its room. */ hush?: boolean; /** otto/mamoru#682: what the owner just asked for, before anything the engine says. */ asked?: EngineStatus | null; /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ asked = null, hush = false, rejoin = null, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** What is being done is said under the title: the status line says nothing meanwhile, and keeps its room. */ hush?: boolean; /** otto/mamoru#682: what the owner just asked for, before anything the engine says. */ asked?: EngineStatus | null; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -698,7 +695,7 @@ export function Working({ asked = null, hush = false, stuckInFrame = false, rejo
   const workingPct = totalForShare !== null && totalForShare > 0n && inPlace > 0n ? Math.min(100, (Number(inPlace) / Number(totalForShare)) * 100) : null
   // An operation in flight says what it is; between operations the engine says whether more is coming and when it looks next.
   const maskText = useMaskText()
-  const shown = asked ?? shownStatus(plan, f, rejoin)
+  const shown = asked ?? shownStatus(plan, f, rejoin, transfers.some(travelling))
   const shownLine = shown?.line ?? null
   // otto/mamoru#486 (12): the engine's sentence names amounts ("Putting 41.20 USDC to work"); masked with the total.
   const line = shownLine === null ? null : maskText(shownLine)
@@ -735,7 +732,7 @@ export function Working({ asked = null, hush = false, stuckInFrame = false, rejo
         <TransferRow flight={t} />
       </div>
     )),
-    ...(bridgeStuck(bridge) && !stuckInFrame
+    ...(bridgeStuck(bridge)
       ? [
           <div key="stuck" className="wc-note" data-testid="wc-note">
             <StuckNote reason={bridge.stuckReason} from={homeChain} to={bridge.chainId} burnTx={bridge.burnTx} landed={bridge.state === 'burned'} />
@@ -1044,8 +1041,9 @@ export function idleFacts(f: FundingView, rejoin: string | null = null) {
  *    pool, money in flight, a token left to buy or sell, a position out of range by its value). Every idle amount is counted
  *    once (see `ledger`). What no reason covers, from 0.10 USDC up, is "not placed yet": the fact alone.
  * `rejoin`: the pool of a range move of the last hours, so money left out of its new range is named as rejoining it.
+ * `crossingSaid`: the money between two networks has its own row or line (otto/mamoru#692), so where it is the largest reason none is named here.
  */
-export function engineStatus(f: FundingView, rejoin: string | null = null): EngineStatus | null {
+export function engineStatus(f: FundingView, rejoin: string | null = null, crossingSaid = false): EngineStatus | null {
   if (!f.active || !f.engine) return null
   const b = basics(f)
   const { usdcNow, sav, idleAll, idle, overAmt, cap } = b
@@ -1079,7 +1077,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const { reasons, budget, floorAmt, hold, waits } = ledger(f, rejoin)
   // What the money map lists in flight (only its rows; a gap the map does not explain is not called a transfer).
   const moving = (f.money?.inFlight ?? []).filter((t) => t.stage !== 'failed' && t.stage !== 'minted' && /^\d+$/.test(t.amountUsdc)).reduce((a, t) => a + BigInt(t.amountUsdc), 0n)
-  if (moving >= MIN_ENTRY_USDC) reasons.push({ amount: moving, text: homeCopy.waits(usd(moving), homeCopy.whyBridge) })
+  if (moving >= MIN_ENTRY_USDC) reasons.push({ amount: moving, text: crossingSaid ? '' : homeCopy.waits(usd(moving), homeCopy.whyBridge) })
   // Any network's position out of range keeps the working state away; its hold code is read only on the account's own chain.
   // otto/mamoru#402: the precise codes DECIDE_RANGE_WAIT / _WEEKLY_CAP / _EXIT_ONLY read as the generic line, as on the row.
   // It competes by its value with the other reasons (otto/mamoru#655).
@@ -1109,8 +1107,8 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   // A reason wins a tie; the fact alone speaks when it is the larger amount, so nothing from 0.10 USDC up is left unnamed.
   const plain = notPlaced >= MIN_ENTRY_USDC && (main === null || notPlaced > main.amount)
   const reasonLine = plain ? homeCopy.notPlaced(usd(notPlaced)) : main ? main.text : ''
-  // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token without a price is a notice in the
-  // tabs' frame; a few wei of a priced token value at 0 and are rounding, so value 0 alone is not read as unpriced here.
+  // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token without a price is said beside the
+  // total; a few wei of a priced token value at 0 and are rounding, so value 0 alone is not read as unpriced here.
   if (!main && !plain && (f.positions.length === 0 || unlisted) && idle < MIN_ENTRY_USDC && waits.length === 0 && !hold) return null
   if (!main && !plain && unlisted) return null
   // otto/mamoru#655 (Ot, 30 Dec): what waits under a savings minimum is not apart: it cannot be placed yet.
@@ -1122,16 +1120,16 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
 }
 
 /** otto/mamoru#549: the line Working capital and Portfolio show: the plan or step in flight, else the engine's. */
-export function shownStatus(plan: Plan | null, f: FundingView, rejoin: string | null = null): EngineStatus | null {
+export function shownStatus(plan: Plan | null, f: FundingView, rejoin: string | null = null, crossingSaid = false): EngineStatus | null {
   if (plan) return { line: plan.line, tier: 'acting' }
-  const step = progressLine(f.progress)
-  return step ? { line: step, tier: 'acting' } : engineStatus(f, rejoin)
+  const step = crossingSaid && f.progress?.bridge ? null : progressLine(f.progress)
+  return step ? { line: step, tier: 'acting' } : engineStatus(f, rejoin, crossingSaid)
 }
 
 /** otto/mamoru#682: what the owner just asked for, until the reading that has it. Never that it stopped: that waits for the account. */
-export function askedStatus(ops: readonly OpView[], f: FundingView): EngineStatus | null {
+export function askedStatus(ops: readonly OpView[], f: FundingView, /** It holds more or less than Mamoru starts with. */ held = false): EngineStatus | null {
   if (f.active && askedFor(ops, 'exit', f)) return { line: homeCopy.stopping, tier: 'acting' }
-  if (f.active || !askedFor(ops, 'activate', f)) return null
+  if (f.active || !askedFor(ops, 'activate', f) || (held && waitsForMoney(ops))) return null
   return hasMoney(f) ? { line: homeCopy.starting, tier: 'acting' } : { line: homeCopy.startsWhen, tier: 'waiting' }
 }
 
@@ -1813,21 +1811,6 @@ function StartDialog({ accountKey, s, ops, open, onClose }: { accountKey: string
   )
 }
 
-/** The deposit is above the cap: say what happened and offer the one thing that fixes it. */
-export function OverCapRow({ over, onWithdraw }: { over: OverCap; onWithdraw: () => void }) {
-  return (
-    <section className="card flex flex-wrap items-center justify-between gap-3" data-testid="over-cap" role="status">
-      <span className="max-w-[40rem]">
-        <span className="title">{homeCopy.overCapTitle(over)}</span>
-        <span className="sub">{homeCopy.overCapBody(over)}</span>
-      </span>
-      <button type="button" className="act" onClick={onWithdraw}>
-        {homeCopy.overCapAct(over)}
-      </button>
-    </section>
-  )
-}
-
 /** The day an approval ends, as the v20 band writes it: "6 Dec"; the year only when it is not this one. */
 export function approvalDay(validUntil: number): string {
   const d = new Date(validUntil * 1000)
@@ -1911,7 +1894,7 @@ export function ApprovalRow({ approval, onOpen, pos = null }: { approval: NonNul
  * end), Leave Monad, then an approval that changes the mix (Monad, vault, new limits, a cap raise, missing grants).
  */
 export type SignCase = 'approval' | 'stopped' | 'start' | 'one' | 'leave'
-/** otto/mamoru#516: `stopped`, a stopped account's restart (behind the /ops flag stopped_in_signature_band), comes after an approval that has stopped Mamoru, Start and its one approval, and before renewals due. */
+/** otto/mamoru#516: `stopped`, a stopped account's restart, comes after an approval that has stopped Mamoru, Start and its one approval, and before renewals due. */
 export function signCases(c: { approval: NonNullable<FundingView['approval']> | null; stopped?: boolean; start: boolean; one: boolean; leave: boolean }): SignCase[] {
   const a = c.approval
   const stopped = !!a && (!!a.paused || !!a.expired || !!a.usage?.spent)
@@ -2063,9 +2046,9 @@ export function ActivateScope({ summary }: { summary: string[] }) {
   )
 }
 
-/** otto/mamoru#516: a stopped account in the NEEDS YOUR SIGNATURE band; SIGN opens the same restart as the frame note did. */
-export function StoppedRow({ onRestart, pos = null }: { onRestart: () => void; pos?: BannerPos | null }) {
-  return <SignBanner testid="stopped" sentence={homeCopy.stoppedNote} sub={signBannerCopy.oneTap} onSign={onRestart} btnTestid="restart" pos={pos} />
+/** otto/mamoru#516: a stopped account in the NEEDS YOUR SIGNATURE band; SIGN opens its restart. Close (otto/mamoru#692): it may stay so for months. */
+export function StoppedRow({ onRestart, onClose, pos = null }: { onRestart: () => void; onClose: () => void; pos?: BannerPos | null }) {
+  return <SignBanner testid="stopped" sentence={homeCopy.stoppedNote} sub={signBannerCopy.oneTap} onSign={onRestart} onClose={onClose} btnTestid="restart" pos={pos} />
 }
 
 function StartRow({ accountKey, funded, one, pos }: { accountKey: string; funded: boolean; one: OneApproval; /** Null: another signature holds the band; the row keeps its state, hidden. */ pos: BannerPos | null }) {
@@ -2115,10 +2098,10 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
 }
 
 /** otto/mamoru#680: what Home says of an approval whose answer was lost, once it is known that it was not sent, or that nobody can say. */
-export function LostNote({ l, can, onRetry, onClose }: { l: LostSend; can: (kind: Retried) => boolean | null; onRetry: (kind: Retried) => void; onClose: () => void }) {
+export function LostNote({ l, can, onRetry, onClose }: { l: LostSend; can: (kind: Retried | MoveKind) => boolean | null; onRetry: (kind: Retried | MoveKind) => void; onClose: () => void }) {
   const maskText = useMaskText()
   // One that could not be checked is not offered again from here, nor one that has a screen of its own.
-  const kind = l.state === 'never' && (inHistory(l.kind) || l.kind === 'strategy') ? l.kind : null
+  const kind = l.state === 'never' && (inHistory(l.kind) || l.kind === 'strategy' || isMove(l.kind)) ? l.kind : null
   return (
     <span className="flex flex-wrap items-center justify-between gap-3" role="status" data-over={l.state}>
       <span className="text-[0.85rem]">{maskText(lostLine(l))}</span>
@@ -2149,6 +2132,8 @@ function AgainButton({ on, onAgain, className = '' }: { on: boolean | null; onAg
 const READ_AGAIN_MS = 5_000
 /** An approval of the last visit holds the row that asks for the next one this long, where this visit's history does not come (otto/mamoru#682). */
 const HOLD_ROW_MS = 5_000
+/** otto/mamoru#692: other networks may take many seconds to answer. Once the account is read, the notices that come after theirs wait this much for them. */
+const AWAY_MS = 2_000
 
 /**
  * The signed-in app (otto/mamoru#510): one view for the four tabs, so the account's reads, an open dialog and a prepared
@@ -2191,7 +2176,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const checking = (kind: LostSend['kind']) => lost.some((l) => l.kind === kind && !isOver(l))
   const inFlight = lost.some((l) => !isOver(l)) || opList.some((o) => o.kind !== 'deposit' && underWay(o))
   // What was on its way in an earlier visit says nothing of now.
-  const pollFast = opsKept ? onTheWay.some((l) => l.state !== 'answered' || underWay(l.op)) : inFlight || behind(opList, qc.getQueryData<FundingView>(queryKeys.funding(accountKey))?.block)
+  const readBlock = qc.getQueryData<FundingView>(queryKeys.funding(accountKey))?.block
+  // otto/mamoru#692: USDC that a wallet sent from here, until the account is read with it. No block: it is still on its way.
+  const [coming, setComing] = useState<{ block?: number } | null>(null)
+  const comesIn = useCallback((landed: Promise<Landed>) => {
+    setComing({})
+    void landed.then((at) => setComing(at ? { block: at.block } : null))
+  }, [])
+  const pollFast = (opsKept ? onTheWay.some((l) => l.state !== 'answered' || underWay(l.op)) : inFlight || behind(opList, readBlock)) || (coming?.block !== undefined && (readBlock ?? 0) < coming.block)
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, pollFast)
   // otto/mamoru#682: painted from the last visit while this one's reads are on their way. The figures, the positions and the
   // history show it; nothing is offered or asked on it: that waits for `read`, this visit's own.
@@ -2258,7 +2250,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const refusalOf = (opId: string | undefined): Pending | null => (opId !== undefined && strategyHere?.state === 'refused' && strategyHere.line === opId ? strategyHere : null)
   const closeNotice = (opId: string) => {
     closedNotices.add(accountKey, opId)
-    setClosed((all) => [...all, opId])
+    setClosed((all) => [...all.filter((id) => id !== opId), opId])
     const was = refusalOf(opId)
     if (was) pendingApproval.end(accountKey, was, null)
   }
@@ -2267,7 +2259,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   // What a dialog is about is said there while it is open, and here once it is closed: never in both.
   const inDialog = dialog === 'withdraw' ? 'transfer' : dialog === 'stop' ? 'exit' : dialog === 'start' ? 'activate' : null
-  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey]).filter((l) => l.kind !== inDialog)
+  /** otto/mamoru#692: the network whose money has its sheet open, and what the button that opened it asked for. */
+  const [awayAt, setAwayAt] = useState<number | null>(null)
+  const begin = useRef<MoveKind | null>(null)
+  const openAway = (chainId: number, act: MoveKind | null) => {
+    begin.current = act
+    setAwayAt(chainId)
+  }
+  const lostLines = useLostLines([accountKey, monadSleeve?.accountKey]).filter((l) => l.kind !== inDialog && !(isMove(l.kind) && awayAt !== null))
   const [renewAsked, setRenewAsked] = useState(false)
   const renewShown = useRef(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
@@ -2393,21 +2392,32 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Positions not read: no Working card ("nothing placed" would be a claim) and no rates, only the idle money.
   const noPositions = fromChain && f?.chainRead?.positions !== 'listed'
   const stopped = !!read && !fromChain && !read.active && whole!.f.positions.length === 0 && !inFlight && ranBefore
-  // Over the cap, the withdraw that clears it is the one notice-worthy thing (a Start would refuse anyway); this
-  // state wins over an armed activation. Only a withdraw already on its way hides it. Start itself stays offered
-  // next to it (otto/mamoru#135 review): the notice is a read on the same poll as everything else here, up to
-  // 60 s behind a withdraw that already cleared the cap, and the operator's own prepare is what actually refuses
-  // one that has not.
-  const withdrawing = checking('transfer') || opList.some((o) => o.kind === 'transfer' && underWay(o))
-  const over = withdrawing ? null : overCapOf(read)
-  const below = belowMinimumOf(read)
-  // otto/mamoru#135: offered on the operator's own state, not on the poll's idle balance, which can be behind the
-  // deposit that makes a restart possible, or the withdraw that clears a cap; the start's prepare reads the
-  // chain and says why when it cannot.
-  const canRestart = stopped
-  const canStart = !!read && !fromChain && !read.active && !inFlight && !armed && !stopped
+  // otto/mamoru#692: with more than Mamoru starts with, or less, neither Start nor the restart is offered: the operator refuses both, and the
+  // withdrawal or the deposit that it takes is what is said. The reading can be a minute behind that money: once the account is read with it
+  // (it is read often until then), Start is back by itself.
+  const withdrawing = checking('transfer') || (!!read && leftAfter(opList, read))
+  const overNow = overCapOf(read)
+  const belowNow = belowMinimumOf(read)
+  // One approval covers what is on Ethereum too: with enough there, the account starts with less than that on Base.
+  const chainKey = chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
+  const sibling = useEthereumSibling(chainKey)
+  const otherChains = useOtherChains(chainKey)
+  const bridgeOut = useBridgeOut(chainKey)
+  const lostMoves = useLostSends(chainKey).filter((l) => l.state === 'lost')
+  const shortNow = belowNow && !(sibling.data?.offered && startsFromEthereum(otherChains.isError ? undefined : otherChains.data)) ? belowNow : null
+  const heldBack = !!overNow || !!shortNow
+  // Nothing is said of it while the money that changes it is on its way, nor until the account is read with it. Start waits for that reading.
+  const over = withdrawing ? null : overNow
+  const below = withdrawing || stillComing(coming, read) || (!!read && arrivedAfter(opList, read)) ? null : shortNow
+  const canRestart = stopped && !heldBack
+  const unstarted = !!read && !fromChain && !read.active && !inFlight && !armed && !stopped
+  const canStart = unstarted && !heldBack
   const one = useOneApproval(accountKey, true)
-  const oneOpen = !!one.parts && !one.finished
+  const oneOpen = halfWay(one, heldBack)
+  // otto/mamoru#692: the money on other networks: what is asked about it, the line of what goes from there, and the words beside the total. An amount
+  // seen before a check that failed is not claimed to be there now; a move on its way stays so while one read of it fails.
+  const startPending = unstarted || oneOpen
+  const away = elsewhereNow({ view: otherChains.isError ? undefined : otherChains.data, move: bridgeOut.data, canMove: !bridgeOut.isError && bridgeOut.data?.enabled === true, sibling: sibling.data, startPending, lost: lostMoves })
   // otto/mamoru#135 review: whether this card offers Stop or a restart turns on f.positions, part of the
   // operator's cache (up to 60 s behind) — never invalidated by an engine move this client did not just submit
   // itself (another tab's stop, say). The moment the account looks idle, ask for a fresh (<=2 s) read instead
@@ -2451,14 +2461,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const manual = useThrottledRefresh(refreshAll, funding.dataUpdatedAt)
 
   // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
-  // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
+  // seen at its address on another network, or on its way from there, is money: the read its notice shows (same query).
   // Base sleeve only: the card, its copy and the reads below are about Base and the chains it watches.
   const depositFirstOn = sessionData?.depositFirst === true && chain.chainId === BASE_SLEEVE.chainId
   // otto/mamoru#202: two Max options on Withdraw and its progress in the notice area; off, today's screen.
   const withdrawTiersOn = withdrawTiersFor(placed?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
   const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
-  const otherChains = useOtherChains(otherKey)
-  const bridgeOut = useBridgeOut(otherKey)
   const route = bridgeOut.data?.route ?? null
   // Fail closed: a read not answered yet or failed is not "nothing there". The move from Ethereum answers 404 where the
   // operator has no Ethereum route at all, which is the one failure that means none.
@@ -2534,46 +2542,32 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
   // everything (otto/mamoru#470).
-  const workingShown = !!f && !noPositions
-  const transfers = (read?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
-  const readingNotes =
-    past || read?.source === 'chain' ? (
-      <>
-        {past ? (
-          <section className="card" data-testid="past-notice" role="status">
-            <span className="title">{homeCopy.pastTitle}</span>
-            <span className="sub">{homeCopy.pastBody}</span>
-          </section>
-        ) : null}
-        {read?.source === 'chain' ? (
-          <section className="card" data-testid="chain-notice" role="status">
-            <span className="title">{homeCopy.chainTitle}</span>
-            <span className="sub">{read.chainRead?.positions === 'listed' && read.chainRead.listedAt ? homeCopy.chainBodyListed(agoText(read.chainRead.listedAt)) : homeCopy.chainBodyUnknown}</span>
-          </section>
-        ) : null}
-      </>
-    ) : null
-  const capNotes = over ? (
-    <OverCapRow over={over} onWithdraw={() => withdraw(usdInput(ceilCents(BigInt(over.excessUsdc))))} />
-  ) : below ? (
-    <section className="card flex flex-wrap items-center justify-between gap-3" data-testid="below-minimum" role="status">
-      <span className="max-w-[40rem]">
-        <span className="title">{homeCopy.belowTitle(below.minUsdc)}</span>
-        <span className="sub">{homeCopy.belowBody(below.usdc, below.missingUsdc)}</span>
-      </span>
-      <button type="button" className="act" onClick={addMoney}>
-        {homeCopy.add}
-      </button>
-    </section>
-  ) : null
+  const workingShown = !!f && !noPositions && !empty
+  // The one from Ethereum is said from its own read, which knows how it goes, and for which this one can be late. Sent from another device, it is not
+  // known there until it is asked for again.
+  const ownRoute = !!route && (moveUnderway(route) || Date.parse(route.at) > funding.dataUpdatedAt - 60_000)
+  const inFlightNow = (read?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
+  const transfers = ownRoute ? inFlightNow.filter((t) => t.from !== BRIDGE_CHAIN_ID) : inFlightNow
+  const routeUnknown = !ownRoute && chainKey !== undefined && inFlightNow.some((t) => t.from === BRIDGE_CHAIN_ID)
+  useEffect(() => {
+    if (routeUnknown) for (const key of [queryKeys.bridgeOut, queryKeys.otherChains]) void qc.invalidateQueries({ queryKey: key(accountKey) })
+  }, [routeUnknown, funding.dataUpdatedAt, qc, accountKey])
+  // otto/mamoru#692: an account that was over the limit, or had money on another network, and not any more, as it was seen there or it left: if it is so
+  // again, it is said again.
+  const notSo = [...(!!read && !fromChain && !overNow ? [OVER] : []), ...goneFrom(otherChains.isError ? undefined : otherChains.data, away).map(elsewhereId)].filter((id) => closed.includes(id)).join(' ')
+  useEffect(() => {
+    if (!notSo) return
+    for (const id of notSo.split(' ')) closedNotices.forget(accountKey, id)
+    setClosed((all) => all.filter((id) => !notSo.split(' ').includes(id)))
+  }, [notSo, accountKey])
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
   const asked = read?.active ? read.approval : null
-  const approvalAsk = !!asked && !over && !below && approvalOpen && (asked.renewDue || !!asked.paused || !!asked.expired || (asked.missing ?? 0) > 0 || !!asked.usage || !!asked.upgrade || !!asked.capRaise) && !renewing && !leaveRenews
+  const approvalAsk = !!asked && approvalOpen && (asked.renewDue || !!asked.paused || !!asked.expired || (asked.missing ?? 0) > 0 || !!asked.usage || !!asked.upgrade || !!asked.capRaise) && !renewing && !leaveRenews
   // otto/mamoru#680: not while one of its steps is looked for. Its screen, when it is open, says it itself.
   const leaveAsk = !!read && !!monadSleeve && !!baseAddress && !!leave && !checking('renew') && !monadLost.some((l) => !isOver(l))
-  // otto/mamoru#516: behind the /ops flag stopped_in_signature_band, a stopped account's restart is a signature in the band, not a frame note.
-  const stoppedInBand = canRestart && mine?.stoppedInBand === true
-  const cases = read ? signCases({ approval: approvalAsk ? asked! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
+  // otto/mamoru#692: closed, it is the line under the title, and Start is under the positions.
+  const stopId = stopped ? stoppedBy(opList) : null
+  const cases = read ? signCases({ approval: approvalAsk ? asked! : null, stopped: canRestart && !(stopId !== null && closed.includes(stopId)), start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
   const signFirst = cases[0] ?? null
   // otto/mamoru#512: only while the flag covers the account: a read cached before it went off shows nothing.
   const recoveryAsks = mine?.accountKey && mine.recoveryAlertBanner === true ? (recoveries.data?.requests ?? []) : []
@@ -2615,13 +2609,28 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const choosable = !!strategyView && !past && canChoose(read)
   // otto/mamoru#634: neither is known before its own reads are in (or gave up).
   const fundsRead = !!read || liveDown
+  const awayIn = !otherChains.isLoading && (fundsElsewhere(otherChains.data).length === 0 || !(bridgeOut.isLoading || sibling.isLoading))
+  const [awayLate, setAwayLate] = useState<string | null>(null)
+  const awayWaits = fundsRead && !awayIn
+  useEffect(() => {
+    if (!awayWaits) return
+    const t = setTimeout(() => setAwayLate(accountKey), AWAY_MS)
+    return () => clearTimeout(t)
+  }, [awayWaits, accountKey])
+  const awayRead = awayIn || awayLate === accountKey
   const strategyRead = sessionRead && (!strategiesOn || (fundsRead && !strategy.isPending && !opsPending))
   const canChooseNow = choosable && !mine?.readOnly
+  /** One of an earlier visit did not go through: what comes after it waits for this visit's history, and not for long. */
+  const failureFirst = oldFailure && !ops.isError && !heldEnough
+  const awayAsk = away.asks.find((a) => !closed.includes(elsewhereId(a.c.chainId))) ?? null
   const notice = homeNotice({
     sec: security.sec,
     recovery: asks.waiting.length > 0 || asks.off.length > 0,
     failed: failures.length > 0 || (opsPending || (choicesPending && !!lastMove && !moveOver(lastMove)) ? null : false),
-    signature: cases.length > 0 ? (oldFailure && !ops.isError && !heldEnough ? null : true) : fundsRead ? false : null,
+    over: over && !closed.includes(OVER) ? (failureFirst ? null : true) : false,
+    signature: cases.length > 0 ? (failureFirst ? null : true) : fundsRead ? false : null,
+    // Behind a guardian nobody knows, so not before that is read.
+    elsewhere: !awayRead || security.pending ? null : awayAsk !== null,
     // Nor is one asked for while nobody can say what came of the last one.
     strategies: strategyRead ? choosable && !empty && !strategyView.choice && !sentStrategy && !undecided(strategyHere) && !checking('strategy') && !strategyView.keptPools && !mine?.readOnly : null,
     recoveryOffered: recoveryOffered(mine),
@@ -2655,7 +2664,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // it stays, or a passkey answer on its way would be lost.
   const signWaits = notice === 'recovery' || (notice === 'security' && ownersFirst(security.sec))
   const ownersPending = !sessionRead || security.pending || recoveries.isLoading
-  const renewOpen = renewAsked && dialog === null && !example && (renewShown.current || !(signWaits || ownersPending))
+  const renewOpen = renewAsked && dialog === null && awayAt === null && !example && (renewShown.current || !(signWaits || ownersPending))
   // After the commit: a render React throws away has shown nothing.
   useLayoutEffect(() => {
     renewShown.current = renewOpen
@@ -2664,7 +2673,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const signBanner = !read || !signs ? null : signFirst === 'approval' ? (
     <ApprovalRow key={approvalRowKey(read.approval!)} approval={read.approval!} onOpen={openApproval} pos={signPos} />
   ) : signFirst === 'stopped' ? (
-    <StoppedRow onRestart={start} pos={signPos} />
+    <StoppedRow onRestart={start} onClose={() => stopId !== null && closeNotice(stopId)} pos={signPos} />
   ) : signFirst === 'one' ? (
     <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
   ) : null
@@ -2690,7 +2699,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   // otto/mamoru#510: POSITIONS has a dot while money is moving (a transfer between networks, a move the engine works
   // through, an operation in progress); HISTORY while there are rows newer than this viewer's last visit to History.
-  const moving = !!f && (transfers.length > 0 || !!plan || !!f.progress || !!f.engine?.placing)
+  const moving = !!f && (transfers.length > 0 || away.going !== null || !!plan || !!f.progress || !!f.engine?.placing)
   const latestAt = ops.isSuccess ? (histRows.reduce<string | null>((a, r) => (r.entry.type === 'op' && isSent(r.entry.op) ? a : a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
@@ -2716,7 +2725,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const report = tab === 'portfolio' && placed?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} off={!sessionRead} /> : undefined
   // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no actions, banners, notices or signatures.
   const quiet = tab === 'stats' || !!exampleFrame
-  const askedShown = read ? askedStatus(opList, read) : null
+  const askedShown = read ? askedStatus(opList, read, heldBack) : null
   // Over a quarter of an hour old, what was kept says so, in the line that is there anyway: nothing under it moves. The oldest of what this tab
   // still shows: the reads come apart, and one of them may not come. Earnings that could not be read say their own age.
   const ofKept = tab === 'stats' ? [] : tab === 'history' ? [opsKept && ops.dataUpdatedAt] : [kept && !!f && !past && funding.dataUpdatedAt, vsKept && !past && !!vsShown.view && !vsShown.oldSince && vsIdle.dataUpdatedAt, opsKept && !!plan && ops.dataUpdatedAt]
@@ -2725,7 +2734,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const aging = Number.isFinite(keptAt)
   // So does the line of what is being checked, which says something else when that takes long.
   const checks = [...lostLines.filter((l) => !isOver(l)), ...(ended?.state === 'unsure' ? [{ kind: 'strategy' as const, at: ended.since }] : [])]
-  const ticks = aging || checks.length > 0
+  const ticks = aging || checks.length > 0 || away.checking
   useEffect(() => {
     if (!ticks) return
     const t = setInterval(minute, 60_000)
@@ -2733,32 +2742,43 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   }, [ticks])
   const ageOf = (at: number) => (Date.now() - at > SAY_AGE_MS && Number.isFinite(at) ? homeCopy.pastReading(agoText(new Date(at).toISOString())) : undefined)
   const keptAgo = ageOf(keptAt)
-  // otto/mamoru#682: what is on its way is no notice, and takes the place of the line under the title (lib/notices.ts). How old the figures are comes
-  // before it, as nothing else says that.
-  const doing =
-    keptAgo !== undefined
-      ? null
-      : onItsWay({
-          history: tab === 'history',
-          out: inDialog === 'transfer' ? null : goingOut(opList),
-          asked: askedShown?.tier === 'acting' && inDialog === null ? askedShown.line : null,
-          strategy: sentStrategy && !(tab === 'positions' && strategyRow) ? sentStrategy.strategy : null,
-          checks,
-        })
+  const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
+  // otto/mamoru#682, #692: what is on its way, and how the account is, are no notice, and take the place of the line under the title (lib/notices.ts).
+  const between = tab === 'positions' && workingShown ? null : betweenLine(transfers, stuck?.chainId ?? null)
+  // otto/mamoru#692: on Positions, a row for each other network that has something, or that it goes from, which opens what there is to know and to do.
+  const going = away.going?.replace(/\.$/, '')
+  const awayRows = [...(going && !away.there.some((c) => c.chainId === BRIDGE_CHAIN_ID) ? [{ id: BRIDGE_CHAIN_ID, name: elsewhereCopy.ethereum, text: going }] : []), ...away.there.map((c) => ({ id: c.chainId, name: c.name, text: (c.chainId === BRIDGE_CHAIN_ID && going) || elsewhereCopy.row(c) }))].map((r) => (
+    <ElsewhereRow key={r.id} name={r.name} text={maskText(r.text)} onOpen={() => openAway(r.id, null)} />
+  ))
+  const line = homeLine({
+    down: liveDown || read?.source === 'chain',
+    old: keptAgo,
+    way: onItsWay({
+      history: tab === 'history',
+      out: inDialog === 'transfer' ? null : goingOut(opList),
+      asked: askedShown?.tier === 'acting' && inDialog === null ? askedShown.line : null,
+      strategy: sentStrategy && !(tab === 'positions' && strategyRow) ? sentStrategy.strategy : null,
+      checks,
+    }),
+    // Positions has each one in a row that opens, and why one is late.
+    ethereum: tab === 'positions' && f ? null : away.going,
+    between,
+    needs: over && notice !== 'over' && !failureFirst ? lineCopy.over(usd(ceilCents(BigInt(over.excessUsdc)))) : below ? lineCopy.below(usd(ceilCents(below.missingUsdc))) : null,
+    stopped: stopped && !(signs && signFirst === 'stopped'),
+  })
+  const doing = line && line.kind !== 'age' ? line.text : null
   // Said there, or by its dialog, it is not said by the status line too, which keeps its room.
   const askedOnTop = !!askedShown && (doing === askedShown.line || (askedShown.tier === 'acting' && inDialog !== null))
-  const engineStatusShown = whole ? ((askedOnTop ? null : askedShown) ?? shownStatus(plan, whole.f, rejoin)) : null
+  const engineStatusShown = whole ? ((askedOnTop ? null : askedShown) ?? shownStatus(plan, whole.f, rejoin, between !== null && doing === between)) : null
   const engineShown = engineStatusShown?.line ?? null
-  // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
-  const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
+  // No live read and no past one: said where the balance would be. Waiting for the first read: a placeholder in the tab.
+  const noBalance = !f && liveDown && !past
   // otto/mamoru#517 (6): the tabs' one loading look, the same on Portfolio, Positions, History and Stats.
   const skeleton = !f && !liveDown ? <TabSkeleton /> : null
   const arrives = useArrival(skeleton !== null || emptyPending)
-  // otto/mamoru#510 (gate of PR 475): every notice about the owner's funds, a signature or an action waiting for them is
-  // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
-  // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
-  const unpricedIdle = whole ? whole.s.idleTokens.filter((t) => t.unpriced).map((t) => t.token) : []
-  const stuck = read?.progress?.bridge && bridgeStuck(read.progress.bridge) ? read.progress.bridge : null
+  // otto/mamoru#510 (gate of PR 475): a notice is in the frame, on all four tabs, never inside one tab. otto/mamoru#692: only what the person can
+  // act on is one, and one at a time; what the total lacks is said beside it.
+  const unpricedIdle = read && whole ? [...new Set(whole.s.idleTokens.filter((t) => t.unpriced).map((t) => t.token))] : []
   const note = (key: string, body: ReactNode, testid = 'frame-note') => (
     <div key={key} className="wc-note" data-testid={testid}>
       {body}
@@ -2766,7 +2786,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   )
   /** What came to nothing, with the way to approve it again and the way to have read it. */
   const failureNote = (f: (typeof failures)[number]): ReactNode => {
-    if ('lost' in f) return note(`lost:${f.lost.id}`, <LostNote l={f.lost} can={(kind) => canRetry(kind) && !(kept || opsKept)} onRetry={(kind) => (lostSends.drop(f.lost.id), retry(kind))} onClose={() => lostSends.close(f.lost.id)} />, 'lost-note')
+    if ('lost' in f) {
+      const again = (kind: Retried | MoveKind) => (isMove(kind) ? (!mine?.readOnly && away.asks.some((a) => a.act === kind) ? true : null) : canRetry(kind) && !(kept || opsKept))
+      const onRetry = (kind: Retried | MoveKind) => (lostSends.drop(f.lost.id), isMove(kind) ? openAway(BRIDGE_CHAIN_ID, kind) : retry(kind))
+      return note(`lost:${f.lost.id}`, <LostNote l={f.lost} can={again} onRetry={onRetry} onClose={() => lostSends.close(f.lost.id)} />, 'lost-note')
+    }
     const line = 'op' in f ? (f.op.kind === 'transfer' || f.op.kind === 'exit' || f.op.strategyMove ? failedLine(f.op) : f.r.text) : itsLine ? STRATEGY_FAILED : f.refused.message
     return note(
       'op' in f ? `retry:${f.r.id}` : 'strategy',
@@ -2782,35 +2806,49 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       'op' in f ? 'retry-note' : 'strategy-refused',
     )
   }
+  // Start is offered once: by the band, by what did not go through, or under the positions.
   const startAgain = !!failure && ('op' in failure ? failure.op.kind === 'activate' : 'lost' in failure && failure.lost.state === 'never' && failure.lost.kind === 'activate')
   const frameNotes: ReactNode[] = [
     ...(failure ? [failureNote(failure)] : []),
-    ...(noReading ? [note('no-reading', noReading)] : []),
-    ...(readingNotes ? [note('reading', readingNotes)] : []),
-    ...(capNotes ? [note('cap', capNotes)] : []),
-    ...transfers.map((t) =>
-      note(
-        `t:${t.id}`,
-        <>
-          <span className="wc-note-k">{homeCopy.moving}</span>
-          <TransferRow flight={t} />
-        </>,
-      ),
-    ),
-    ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
-    ...(read && unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
-    // otto/mamoru#516: the note goes only while the band, or a Start that did not go through, shows the restart, so there is always exactly one.
-    ...(canRestart && !startAgain && !(signs && signFirst === 'stopped')
+    ...(over && notice === 'over'
       ? [
           note(
-            'stopped',
-            <span className="flex flex-wrap items-center justify-between gap-3">
-              <span className="text-[0.85rem]">{homeCopy.stoppedNote}</span>
-              <button type="button" className="act" onClick={start} data-testid="restart">
-                {homeCopy.startAllocation}
-              </button>
+            'over',
+            <span className="flex flex-wrap items-center justify-between gap-3" role="status">
+              <span className="text-[0.85rem]">{homeCopy.overCap(over)}</span>
+              <span className="flex gap-2">
+                {mine?.readOnly ? null : (
+                  <button type="button" className="chipbtn" disabled={actionsOff.withdrawOff} onClick={() => withdraw(usdInput(ceilCents(BigInt(over.excessUsdc))))}>
+                    {maskText(homeCopy.overCapAct(over))}
+                  </button>
+                )}
+                <button type="button" className="chipbtn" onClick={() => closeNotice(OVER)}>
+                  {lostCopy.close}
+                </button>
+              </span>
             </span>,
-            'stopped-note',
+            'over-cap',
+          ),
+        ]
+      : []),
+    ...(awayAsk && notice === 'elsewhere'
+      ? [
+          note(
+            'elsewhere',
+            <span className="flex flex-wrap items-center justify-between gap-3" role="status">
+              <span className="text-[0.85rem]">{maskText(awayAsk.text)}</span>
+              <span className="flex gap-2">
+                {awayAsk.act && !mine?.readOnly ? (
+                  <button type="button" className="chipbtn" aria-haspopup="dialog" onClick={() => openAway(awayAsk.c.chainId, awayAsk.act)}>
+                    {askLabel[awayAsk.act]}
+                  </button>
+                ) : null}
+                <button type="button" className="chipbtn" onClick={() => closeNotice(elsewhereId(awayAsk.c.chainId))}>
+                  {lostCopy.close}
+                </button>
+              </span>
+            </span>,
+            'elsewhere',
           ),
         ]
       : []),
@@ -2818,11 +2856,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#634: the band and Withdraw arrive with reads of their own; until those are in, the tab keeps the room and the
   // buttons it had on the last visit. Withdraw is off until there is something it can act on, as with a past reading.
   const wrap = useRef<HTMLDivElement>(null)
-  const settled = fundsRead && strategyRead && !ownersPending && !opsPending
+  const settled = fundsRead && strategyRead && !ownersPending && !opsPending && awayRead
   const readActions = headActions({ tab, example, empty, noWithdraw })
   const look = useLastLook({ accountKey, tab, settled, live: !liveDown && !security.failed && !recoveries.isError && !strategy.isError, head: readActions, wrap })
   const shownActions = f || liveDown ? readActions : (look.head ?? readActions)
-  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} sub={keptAgo} doing={doing === null ? null : maskText(doing)} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
+  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} sub={line?.kind === 'age' ? line.text : undefined} doing={doing === null ? null : maskText(doing)} still={line?.kind === 'state'} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).
   const exampleNote = example ? (
     <div className="wc-notes frame-notes" data-testid="example-frame">
@@ -2840,18 +2878,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       )}
     </div>
   ) : null
-  const frame = (
-    <>
-      <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
-      {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card. */}
-      {read && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
-      {frameNotes.length ? (
-        <div className="wc-notes frame-notes" data-testid="frame-notes">
-          {frameNotes}
-        </div>
-      ) : null}
-    </>
-  )
+  const frame = frameNotes.length ? (
+    <div className="wc-notes frame-notes" data-testid="frame-notes">
+      {frameNotes}
+    </div>
+  ) : null
 
   return (
     <>
@@ -2901,6 +2932,10 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
           />
         ) : emptyPending ? (
           <TabSkeleton />
+        ) : noBalance ? (
+          <p className="no-read" data-testid="no-reading">
+            {homeCopy.noBalance}
+          </p>
         ) : (
         <>
           <Balance
@@ -2918,7 +2953,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             down={liveDown}
             chain={fromChain ? (f?.chainRead ?? { positions: 'unknown', listedAt: null }) : null}
             total={total}
-            scopeNote={past && !cached ? moneyCopy.pastScope : totalScopeNote(f, !!monadSleeve, false)}
+            scopeNote={past && !cached ? moneyCopy.pastScope : [totalScopeNote(f, !!monadSleeve, false), unpricedIdle.length ? homeCopy.unpricedIdle(unpricedIdle) : null, away.there.length ? maskText(elsewhereCopy.total(away.there)) : null].filter(Boolean).join(' ') || null}
             transfers={[]}
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
@@ -2928,8 +2963,12 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         )
       ) : tab === 'positions' ? (
         !f ? (
-          // No live read: the frame says why; waiting for the first read, a placeholder.
-          skeleton
+          // No live read: the line says why; waiting for the first read, a placeholder.
+          (skeleton ?? (
+            <p className="no-read" data-testid="no-positions">
+              {homeCopy.noPositions}
+            </p>
+          ))
         ) : example ? (
           <ExampleAccount stats={exampleStats.data} view="positions" />
         ) : empty ? (
@@ -2937,10 +2976,11 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         ) : (
           <>
             {strategyRow}
+            {awayRows.length ? <div className="wc-notes frame-notes">{awayRows}</div> : null}
             {noPositions ? (
               <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} facts={idleFacts(whole!.f, rejoin)} />
             ) : (
-              <Working asked={askedOnTop ? null : askedShown} hush={askedOnTop} plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+              <Working asked={askedOnTop ? null : askedShown} hush={askedOnTop} plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsShown.rows?.pools ?? null} savingsUsd={vsShown.rows?.savingsUsd ?? 0} firstDays={vsShown.rows?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} onStart={canRestart && !mine?.readOnly && !startAgain && !(signs && signFirst === 'stopped') ? start : null} />
             )}
           </>
         )
@@ -2957,6 +2997,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       </div>
       <SiteFooter />
 
+      <Modal open={awayAt !== null} onClose={() => setAwayAt(null)} title={elsewhereCopy.sheet(otherChains.data?.chains.find((c) => c.chainId === awayAt)?.name ?? elsewhereCopy.ethereum)}>
+        {awayAt !== null ? <ElsewhereSheet accountKey={accountKey} chainId={awayAt} startPending={startPending} act={!mine?.readOnly} begin={begin} /> : null}
+      </Modal>
       {f && s ? (
         <>
           <Modal open={dialog === 'add'} onClose={() => setDialog(null)} title={homeCopy.add}>
@@ -2965,6 +3008,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
               <DepositDetails
                 address={read.address}
                 capUsdc={read.source === 'chain' && !read.chainRead?.capKnown ? undefined : read.capUsdc}
+                minUsdc={shortNow?.minUsdc ?? null}
+                onSent={comesIn}
                 onConfirmed={() => {
                   // otto/mamoru#191: no Sent screen to close by hand. Base confirmed (and said so): close, read the balance now.
                   setDialog(null)

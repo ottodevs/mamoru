@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import type { FundingView, OtherChainsView } from '@mamoru/domain'
+import type { BridgeOutRoute, BridgeOutView, EthConvert, FundingView, OtherChainsView } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { BridgeStatus, exact, fundsElsewhere, movable, convertible, OtherChainNotice, otherChainCopy, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
+import { BridgeStatus, elsewhereCopy, elsewhereNow, ElsewhereSheet, exact, fundsElsewhere, goneFrom, movable, convertible, OtherChainNotice, otherChainCopy, startsFromEthereum, WrongNetwork } from '../../src/web/components/other-chain-notice.tsx'
+import { ethereumCopy } from '../../src/web/components/one-approval.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
@@ -110,13 +111,162 @@ describe('wrong-network notice (#117)', () => {
     expect(withL1.html.replace(NOTICE, '')).toBe(without.html)
   })
 
-  test('Home, mounted: balance, cap, Start and every Base figure are the same with or without money on Ethereum', async () => {
+  test('Home, mounted: balance, cap, Start and every Base figure are the same with or without money on Ethereum, which is said beside the total', async () => {
     for (const base of [{ ...fixtureFunding, usdc: '0' }, { ...fixtureFunding, usdc: '20000000' }] as FundingView[]) {
       const withL1 = await page('/', base, onEthereum)
-      const without = await page('/', base, undefined)
-      expect(withL1.html).toContain('data-testid="other-chain"')
-      expect(withL1.html.replace(NOTICE, '')).toBe(without.html)
+      const without = await page('/', base, eth('0'))
+      expect(withL1.text).toContain('150.00 USDC on Ethereum is not in this total.')
+      expect(withL1.html.replace(/<p class="past-reading" data-testid="total-scope".*?<\/p>/, '').replace(/<div class="wc-notes frame-notes".*?<\/span><\/span><\/div><\/div>/, '')).toBe(without.html)
       expect(withL1.html).not.toContain('data-testid="over-cap"')
+    }
+  })
+})
+
+describe('what is said of the money on another network (otto/mamoru#692)', () => {
+  const seen = Date.parse(at)
+  const MIN = 60_000
+  const now = seen + 5 * MIN
+  type Input = Parameters<typeof elsewhereNow>[0]
+  const say = (o: Partial<Input> = {}) => elsewhereNow({ view: onEthereum, move: { route: null, enabled: true }, canMove: true, sibling: { state: 'none', offered: false }, startPending: false, lost: [], ...o }, now)
+  const route = (state: BridgeOutRoute['state'], ago = MIN, p: Partial<BridgeOutRoute> = {}): BridgeOutView => ({ enabled: true, route: { state, amountUsdc: '150000000', outputUsdc: '149980000', at: new Date(now - ago).toISOString(), ...p } })
+  const converted = (state: EthConvert['state'], ago = MIN): BridgeOutView => ({ enabled: true, route: null, convert: { state, ethWei: '55378350000000000', minUsdc: '1', at: new Date(now - ago).toISOString() } })
+  const arbitrum = { chainId: 42161, name: 'Arbitrum', status: 'observed' as const, block: 1, usdc: '4000000', eth: '0', observedAt: at }
+  const text = (e: ReturnType<typeof say>) => ({ asks: e.asks.map((a) => [a.text, a.act]), going: e.going, total: e.there.length ? elsewhereCopy.total(e.there) : null })
+  const AT = '150.00 USDC at your address on Ethereum, not on Base.'
+  const TOTAL = '150.00 USDC on Ethereum is not in this total.'
+
+  test('where it is, what Mamoru can do with it, and that it is not in the total', () => {
+    expect(text(say())).toEqual({ asks: [[AT, 'bridge']], going: null, total: TOTAL })
+    expect(text(say({ view: eth('0', '55378350000000000') }))).toEqual({ asks: [['0.055378 ETH at your address on Ethereum, not on Base.', 'convert']], going: null, total: '0.055378 ETH on Ethereum is not in this total.' })
+    expect(text(say({ sibling: { state: 'none', offered: true } })).asks).toEqual([[AT, 'sibling']])
+    expect(text(say({ view: eth('0') }))).toEqual({ asks: [], going: null, total: null })
+    expect(text(say({ view: undefined }))).toEqual({ asks: [], going: null, total: null })
+  })
+  test('in a line: cents, and ETH to its sixth decimal, never more than there is; and what is less than that in full', () => {
+    const of = (usdc: string, wei = '0') => elsewhereCopy.row(fundsElsewhere(eth(usdc, wei))[0]!)
+    expect([of('150009999'), of('0', '123456789012345678'), of('1234560000', '2999999999999999999')]).toEqual(['150.00 USDC, not in your total', '0.123456 ETH, not in your total', '1,234.56 USDC and 2.999999 ETH, not in your total'])
+    expect([of('9999'), of('0', '999999999999')]).toEqual(['0.009999 USDC, not in your total', '0.000000999999999999 ETH, not in your total'])
+  })
+  test('what it cannot move: nobody sends more there', () => {
+    expect(text(say({ view: view([arbitrum]) }))).toEqual({ asks: [['4.00 USDC at your address on Arbitrum, not on Base. Do not send more there.', null]], going: null, total: '4.00 USDC on Arbitrum is not in this total.' })
+    for (const o of [{ view: eth('999999') }, { canMove: false }]) expect(text(say(o)).asks).toEqual([[expect.stringMatching(/ Do not send more there\.$/), null]] as never)
+  })
+  test('on several networks: each one in its turn, and all of them beside the total', () => {
+    const both = view([...onEthereum.chains, arbitrum])
+    expect(text(say({ view: both }))).toEqual({ asks: [[AT, 'bridge'], ['4.00 USDC at your address on Arbitrum, not on Base. Do not send more there.', null]], going: null, total: '150.00 USDC on Ethereum and 4.00 USDC on Arbitrum are not in this total.' })
+    expect(elsewhereCopy.total(fundsElsewhere(eth('10000', '1000000000000000000')))).toBe('0.01 USDC and 1 ETH on Ethereum are not in this total.')
+    // What goes from one holds back nothing of the other.
+    expect(text(say({ view: both, move: route('deposited') }))).toMatchObject({ asks: [[expect.any(String), null]], going: '150.00 USDC on its way from Ethereum.', total: '4.00 USDC on Arbitrum is not in this total.' })
+  })
+  test('on its way: one line, nothing is asked, and it is not missing from the total, which has it', () => {
+    for (const state of ['sending', 'deposited'] as const) expect(text(say({ move: route(state) }))).toEqual({ asks: [], going: '150.00 USDC on its way from Ethereum.', total: null })
+    for (const [ago, going] of [[MIN, 'Checking your move from Ethereum.'], [2 * MIN, 'Still checking your move from Ethereum.']] as const) {
+      expect(say({ move: route('unconfirmed', ago) })).toMatchObject({ asks: [], going, there: [], checking: true })
+      expect(say({ lost: [{ kind: 'bridge', at: now - ago }] })).toMatchObject({ asks: [], going, checking: true })
+    }
+    expect(text(say({ view: eth('0'), move: route('expired') }))).toEqual({ asks: [], going: '150.00 USDC going back to Ethereum.', total: null })
+    // The ETH that stays there is not on its way, and is not asked about until the move is over.
+    expect(text(say({ view: eth('150000000', '55378350000000000'), move: route('deposited') }))).toEqual({ asks: [], going: '150.00 USDC on its way from Ethereum.', total: '0.055378 ETH on Ethereum is not in this total.' })
+  })
+  test('a conversion: its line, and what it was is not there once it is done', () => {
+    const one = eth('0', '55378350000000000')
+    expect(say({ view: one, move: converted('sending') })).toMatchObject({ asks: [], going: 'Converting your ETH to USDC.' })
+    expect(say({ view: one, move: converted('unconfirmed') }).going).toBe('Checking your ETH conversion.')
+    expect(say({ view: one, move: converted('done') })).toMatchObject({ there: [], asks: [], going: null })
+    // Seen there after that one was done: it is another.
+    expect(text(say({ view: one, move: converted('done', 6 * MIN) })).asks).toEqual([['0.055378 ETH at your address on Ethereum, not on Base.', 'convert']])
+  })
+  test('once Mamoru is set up there, what it brings is on its way; less than it brings is said as it is', () => {
+    for (const state of ['sending', 'done'] as const) {
+      expect(text(say({ sibling: { state, offered: false } }))).toEqual({ asks: [], going: '150.00 USDC on its way from Ethereum.', total: TOTAL })
+      expect(text(say({ view: eth('999999'), sibling: { state, offered: false } })).going).toBeNull()
+      expect(text(say({ view: eth('999999'), sibling: { state, offered: false } })).asks).toHaveLength(1)
+    }
+    expect(say({ sibling: { state: 'unconfirmed', offered: false } }).going).toBe('Checking your approval on Ethereum.')
+  })
+  test('while Start is to be approved, and covers it, nothing is asked by itself; what it does not cover is', () => {
+    expect(text(say({ startPending: true, sibling: { state: 'none', offered: true } }))).toEqual({ asks: [], going: null, total: TOTAL })
+    expect(text(say({ startPending: true, sibling: { state: 'none', offered: true }, view: view([...onEthereum.chains, arbitrum]) })).asks).toEqual([['4.00 USDC at your address on Arbitrum, not on Base. Do not send more there.', null]])
+    expect(text(say({ startPending: true })).asks).toEqual([[AT, 'bridge']])
+  })
+  test('a move that arrived after the money was seen there took it: it is not said to be there, and what came later is', () => {
+    expect(say({ move: route('filled', 4 * MIN) })).toMatchObject({ there: [], asks: [], going: null })
+    expect(text(say({ move: route('filled', 6 * MIN) })).asks).toEqual([[AT, 'bridge']])
+  })
+  test('one that was closed is asked again once it left: seen there no more, or on its way; what could not be read says nothing', () => {
+    const gone = (o: Partial<Input>) => goneFrom(o.view ?? onEthereum, say(o))
+    expect([gone({}), gone({ view: eth('0') }), gone({ move: route('deposited') })]).toEqual([[], [1], [1]])
+    // Mamoru brings it by itself: it is still there, and on its way.
+    expect(gone({ sibling: { state: 'done', offered: false } })).toEqual([1])
+    expect(gone({ view: view([{ chainId: 1, name: 'Ethereum', status: 'not_observed', observedAt: at }, arbitrum]) })).toEqual([])
+  })
+  test('in its sheet nothing is taken away by a reading that fails while it is open, as an approval may be under way', () => {
+    const qc = client(fixtureFunding, onEthereum)
+    qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+    const sheet = (act = true) =>
+      render(
+        <ApiContext.Provider value={fixtureClient}>
+          <QueryClientProvider client={qc}>
+            <ElsewhereSheet accountKey={FIXTURE_ACCOUNT_KEY} chainId={1} startPending={false} act={act} begin={{ current: null }} />
+          </QueryClientProvider>
+        </ApiContext.Provider>,
+      ).text
+    expect(sheet()).toContain('Move to Base')
+    for (const key of [queryKeys.bridgeOut, queryKeys.otherChains]) {
+      qc.setQueryDefaults(key(FIXTURE_ACCOUNT_KEY), { retryOnMount: false })
+      qc.getQueryCache().find({ queryKey: key(FIXTURE_ACCOUNT_KEY) })!.setState({ status: 'error', error: new Error('x') })
+    }
+    expect(sheet()).toContain('Move to Base')
+    // Who only looks is told where it is.
+    expect(sheet(false)).toContain('150.00 USDC at your address on Ethereum')
+    expect(sheet(false)).not.toContain('Move to Base')
+  })
+  test('one that came to nothing says so in its place, for a week', () => {
+    const day = 24 * 60 * MIN
+    expect(text(say({ move: route('failed') })).asks).toEqual([[otherChainCopy.state.failed, 'bridge']])
+    expect(text(say({ move: route('refunded') })).asks).toEqual([[otherChainCopy.state.refunded, 'bridge']])
+    expect(text(say({ move: route('failed', 7 * day) })).asks).toEqual([[AT, 'bridge']])
+    expect(text(say({ view: eth('0', '55378350000000000'), move: converted('failed') })).asks).toEqual([[otherChainCopy.convertState.failed, 'convert']])
+    expect(text(say({ sibling: { state: 'failed', offered: true } })).asks).toEqual([[ethereumCopy.state.failed, 'sibling']])
+    // Nothing is there: nothing is said of it here, as the sentence says that it is.
+    expect(text(say({ view: eth('0'), move: route('failed') })).asks).toEqual([])
+  })
+})
+
+describe('an account that starts with what is on Ethereum (otto/mamoru#692)', () => {
+  test('from 20 USDC there, which the one approval brings; not with less, with ETH alone, on another network or unread', () => {
+    const arbitrum = view([{ chainId: 42161, name: 'Arbitrum', status: 'observed', block: 1, usdc: '50000000', eth: '0', observedAt: at }])
+    const unread = view([{ chainId: 1, name: 'Ethereum', status: 'not_observed', observedAt: at }])
+    expect([eth('20000000'), eth('19999999'), eth('0', '1000000000000000000'), arbitrum, unread, undefined].map(startsFromEthereum)).toEqual([true, false, false, false, false, false])
+  })
+  const small: FundingView = { ...fixtureFunding, usdc: '6930000', active: false, deployed: false, overCap: null, deployMinUsdc: '20000000' }
+  const home = async (chains: OtherChainsView, offered: boolean) => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    qc.setQueryData(queryKeys.config, fixtureConfig)
+    qc.setQueryData(queryKeys.session, fixtureSession)
+    qc.setQueryData(queryKeys.pools, poolsResponse)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), small)
+    qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops: [] })
+    qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), chains)
+    qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered })
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+    await router.load()
+    return render(
+      <ApiContext.Provider value={fixtureClient}>
+        <QueryClientProvider client={qc}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </ApiContext.Provider>,
+    )
+  }
+  test('Start is there although Base has less than it takes, and nobody is asked to add more', async () => {
+    const { html, text } = await home(onEthereum, true)
+    expect(html).toContain('data-testid="start"')
+    expect(text).not.toContain('USDC to start Mamoru')
+    for (const [chains, offered] of [[onEthereum, false], [eth('5000000'), true]] as const) {
+      const other = await home(chains, offered)
+      expect(other.html).not.toContain('data-testid="start"')
+      expect(other.text).toContain('Add 13.07 USDC to start Mamoru.')
     }
   })
 })

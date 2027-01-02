@@ -67,10 +67,10 @@ export async function sendUsdc(provider: EIP1193Provider, from: Hex, to: Hex, ra
  * another network since). Returns the hash that landed when its receipt moves exactly `raw` USDC from `from` to `to`
  * (a sped-up transaction lands under a new hash); false when it reverted or was replaced by anything else (a cancel).
  */
-export async function confirmed(hash: Hex, from: Hex, to: Hex, raw: bigint): Promise<Hex | false> {
+export async function confirmed(hash: Hex, from: Hex, to: Hex, raw: bigint): Promise<{ tx: Hex; block: number } | false> {
   const pc = createPublicClient({ chain: base, transport: http() })
   const r = await pc.waitForTransactionReceipt({ hash, pollingInterval: 1_000, timeout: 180_000 })
-  return r.status === 'success' && movedUsdc(r.logs, from, to, raw) ? r.transactionHash : false
+  return r.status === 'success' && movedUsdc(r.logs, from, to, raw) ? { tx: r.transactionHash, block: Number(r.blockNumber) } : false
 }
 
 /** Whether the logs hold a USDC-on-Base Transfer of exactly `raw` from `from` to `to`. */

@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { useFunding, useSession } from '../api/queries.ts'
 import { useKitCopy } from '../lib/kit-copy.ts'
-import { ConnectWallet } from '../components/connect-wallet.tsx'
+import { ConnectWallet, type Landed } from '../components/connect-wallet.tsx'
 import { WrongNetwork } from '../components/other-chain-notice.tsx'
 import { AddressBlock, Brand, Copy, Qr, Waiting } from '../components/ui.tsx'
 import { BASE_SLEEVE, explorerAddress, useChain, type SleeveChain } from '../lib/chain.tsx'
@@ -32,10 +32,11 @@ export const addCopy = {
   onlyOnRest: (c: SleeveChain) => `Any other token or network won't reach this ${c.name} balance.`,
   addressOn: (c: SleeveChain) => `Your address on ${c.name}`,
   usdcContract: (c: SleeveChain) => `USDC on ${c.name}`,
+  minimum: (min: bigint) => `Mamoru starts from ${usdPlain(min)} USDC.`,
 }
 
 /** Address, QR and Connect wallet. Shared by the Add money screen and the Home modal. */
-export function DepositDetails({ address, capUsdc, onConfirmed }: { address: string; capUsdc?: string; onConfirmed?: () => void }) {
+export function DepositDetails({ address, capUsdc, minUsdc = null, onConfirmed, onSent }: { address: string; capUsdc?: string; /** What Mamoru starts from, for an account that has less. */ minUsdc?: bigint | null; onConfirmed?: () => void; onSent?: (landed: Promise<Landed>) => void }) {
   const wallets = useInjectedWallets()
   const chain = useChain()
   const base = chain.chainId === BASE_SLEEVE.chainId
@@ -45,7 +46,7 @@ export function DepositDetails({ address, capUsdc, onConfirmed }: { address: str
         <strong className="font-bold">{base ? addCopy.baseOnlyLead : addCopy.onlyOnLead(chain)}</strong> {base ? addCopy.baseOnlyRest : addCopy.onlyOnRest(chain)}
       </p>
       {/* The wallet send is wired to Base (lib/wallet-client.ts); a Monad sleeve takes the address or the QR. */}
-      {base ? <ConnectWallet to={address} wallets={wallets} onConfirmed={onConfirmed} /> : null}
+      {base ? <ConnectWallet to={address} wallets={wallets} onConfirmed={onConfirmed} onSent={onSent} /> : null}
       <div className="grid gap-5 sm:grid-cols-[auto_1fr] sm:items-center sm:gap-7">
         <Qr text={address} />
         <div className="grid min-w-0 gap-3">
@@ -62,6 +63,7 @@ export function DepositDetails({ address, capUsdc, onConfirmed }: { address: str
             <span className="text-[0.88rem] text-stone">
               {base ? addCopy.send : addCopy.sendOn(chain)}
               {capUsdc ? ` ${capNote(capUsdc)}` : ''}
+              {minUsdc !== null ? ` ${addCopy.minimum(minUsdc)}` : ''}
             </span>
           </div>
           {base ? null : (

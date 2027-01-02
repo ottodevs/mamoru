@@ -11,6 +11,7 @@
 .sign-more { margin-top: 10px; font-size: .95rem; }
 .sign-more .err { color: var(--color-alert-ink); }
 .sign-band .sign-btn { flex: none; margin-left: auto; letter-spacing: .14em; }
+.sign-band .sign-close { flex: none; }
 
 /* otto/mamoru#634: a notice whose button only opens a screen is that button, all of it: one target, one press. The edge of the
    key is a shadow here, as long as the face is high, because the button itself has no box of its own. */
@@ -48,4 +49,5 @@
   .sign-lock { display: none; }
   .sign-sentence { font-size: 17px; }
   .sign-band .sign-btn { width: 100%; margin-left: 0; }
+  .sign-band .sign-close { margin-left: auto; }
 }

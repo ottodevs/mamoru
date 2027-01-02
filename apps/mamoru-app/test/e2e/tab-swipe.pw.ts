@@ -18,6 +18,15 @@ const ready = async (page: Page, path = START) => {
   await expect(page.locator('.tab-title h1')).toBeVisible()
   await expect(bar(page).locator('.tab-mark')).toHaveCount(1)
   await expect.poll(() => page.evaluate(() => document.querySelector('.tab-title')!.getAnimations().length)).toBe(0)
+  // What is under the title comes in after it, by itself: until it is there and still, it does not go with the finger.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const parts = [...document.querySelectorAll('.home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body')].filter((e) => e.checkVisibility())
+        return parts.length > 0 && parts.every((e) => e.getAnimations().length === 0)
+      }),
+    )
+    .toBe(true)
 }
 
 type Way = { dx: number; dy?: number; ms?: number; from?: string; x?: number; back?: number; cancel?: boolean; gone?: boolean; first?: [number, number] }

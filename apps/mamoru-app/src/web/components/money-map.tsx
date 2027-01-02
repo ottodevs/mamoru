@@ -16,6 +16,7 @@ export const moneyCopy = {
   confirming: 'The total is being checked.',
   // Rowan, 3 Nov (literal): a bridge in progress is part of the total and says so under it.
   moving: (amount: string, from: string, to: string) => `${amount} USDC moving from ${from} to ${to}`,
+  late: (to: string) => `Your move to ${to} is taking longer.`,
   partial: (chains: string) => `Some positions on ${chains} could not be listed, so the total may be short.`,
   pastScope: 'May not include all your money.',
   // otto/mamoru#245: a burn past its deadline. One sentence per group of reason codes, never an amount; the second
@@ -106,6 +107,20 @@ export function isStuck(t: Pick<MoneyInFlight, 'stuckAt' | 'stage'>): boolean {
 /** Still on its way: not minted, not failed. */
 export function travelling(t: Pick<MoneyInFlight, 'stage'>): boolean {
   return t.stage !== 'minted' && t.stage !== 'failed'
+}
+
+/**
+ * otto/mamoru#692: what the line under the title says of the money between two networks. A late one first; then all that goes the same way as the first
+ * one, as one amount. `stuck`: where the operator says that one is late. What arrived is not on its way.
+ */
+export function betweenLine(all: readonly MoneyInFlight[], stuck: number | null): string | null {
+  const on = all.filter(travelling)
+  const late = stuck ?? on.find(isStuck)?.to
+  if (late !== undefined) return moneyCopy.late(chainLabel(late))
+  const first = on[0]
+  if (!first) return null
+  const sum = on.filter((t) => t.from === first.from && t.to === first.to).reduce((a, t) => a + BigInt(t.amountUsdc), 0n)
+  return `${moneyCopy.moving(usd(sum), chainLabel(first.from), chainLabel(first.to))}.`
 }
 
 /**

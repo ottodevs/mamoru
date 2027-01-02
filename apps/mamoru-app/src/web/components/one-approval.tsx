@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
+import { useBegin, type Begin } from '../lib/begin.ts'
 import { beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
 import { approveSibling, nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
@@ -14,9 +15,9 @@ export const ethereumCopy = {
   /** The notice body when the account can hand its Ethereum funds to Mamoru with one approval (#311). */
   offered: (name: string) =>
     `This is not part of your Mamoru balance yet: it is at your address on ${name}. Approve once and Mamoru turns it into USDC and brings it to this same account on Base by itself. The ${name} gas comes out of what is there. Do not send more on ${name}.`,
-  /** The same, while Start (below) is still to be approved: Start covers it. */
+  /** The same, while Start is still to be approved: Start covers it. */
   withStart: (name: string) =>
-    `This is not part of your Mamoru balance yet: it is at your address on ${name}. The approval to start Mamoru below covers it too: Mamoru then turns it into USDC and brings it to this same account on Base by itself. Do not send more on ${name}.`,
+    `This is not part of your Mamoru balance yet: it is at your address on ${name}. The approval to start Mamoru covers it too: Mamoru then turns it into USDC and brings it to this same account on Base by itself. Do not send more on ${name}.`,
   /** Set up, or on its way: Mamoru brings it over; nothing to approve. */
   underway: (name: string) => `This is not part of your Mamoru balance yet: it is at your address on ${name}, and Mamoru is bringing it to this same account on Base. Do not send more on ${name}.`,
   state: {
@@ -63,16 +64,10 @@ const label = (busy: string | null, part: ApprovalPart | null, fallback: string)
  * here: once Base is approved the account is starting and Start's row goes away, but this screen stays until Ethereum.
  */
 export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow: OneApproval; title: string; startLabel: string; /** otto/mamoru#470: its place among the signatures waiting. */ pos?: BannerPos | null }) {
-  const cur = nextPart(flow.parts)
-  if (flow.finished) {
-    const both = flow.parts?.some((p) => p.part === 'ethereum' && p.signed)
-    return (
-      <section className="card" data-testid="start-done" role="status">
-        <span className="title">{both ? oneApprovalCopy.done : oneApprovalCopy.doneBase}</span>
-      </section>
-    )
-  }
-  const two = (flow.parts?.length ?? 0) > 1
+  // Approved whole, and asked for again: it did not start, so it is prepared anew.
+  const parts = flow.finished ? null : flow.parts
+  const cur = nextPart(parts)
+  const two = (parts?.length ?? 0) > 1
   // otto/mamoru#470: the NEEDS YOUR SIGNATURE band; SIGN prepares, then signs each part in turn (one passkey prompt per tap).
   const busy = flow.busy ? label(flow.busy, cur?.part ?? null, startLabel) : null
   return (
@@ -81,21 +76,21 @@ export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow
       approval="one"
       sentence={title}
       sub={two ? oneApprovalCopy.lead : signBannerCopy.oneTap}
-      onSign={() => void (flow.parts ? flow.approve() : flow.prepare())}
+      onSign={() => void (parts ? flow.approve() : flow.prepare())}
       busy={busy}
-      disabled={!!flow.parts && !cur}
+      disabled={!!parts && !cur}
       pos={pos}
-      btnTestid={flow.parts ? 'approve-part' : undefined}
+      btnTestid={parts ? 'approve-part' : undefined}
       btnPart={cur?.part}
     >
-      {flow.parts || flow.error ? (
+      {parts || flow.error ? (
         <span className="grid gap-3">
-          {flow.parts?.map((p) => (
+          {parts?.map((p) => (
             <PartBlock key={p.part} p={p} current={p === cur} />
           ))}
           {flow.note ? <span className="sub block" role="status">{flow.note}</span> : null}
           {flow.error ? <span className="err block">{flow.error}</span> : null}
-          {flow.parts?.[0]?.signed ? (
+          {parts?.[0]?.signed ? (
             <span className="flex">
               <button type="button" className="chipbtn" onClick={() => flow.skipRest()} disabled={flow.busy !== null}>
                 Later
@@ -112,7 +107,7 @@ export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow
  * The Ethereum part alone, from the notice (#311): for an account already running on Base, or one that left it for
  * later. One prepare, one passkey prompt, two taps.
  */
-export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
+export function EthereumApprovalAction({ accountKey, begin }: { accountKey: string; begin?: Begin | undefined }) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<EthereumSiblingToSign | null>(null)
@@ -127,6 +122,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
   const approveRef = useRef<() => Promise<void>>(async () => undefined)
   approveRef.current = approve
   useEffect(() => forget, [accountKey, prepared, forget])
+  useBegin(begin, 'sibling', prepare)
 
   async function prepare() {
     lost.clear()

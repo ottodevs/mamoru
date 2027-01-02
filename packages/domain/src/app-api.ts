@@ -64,7 +64,7 @@ export type SessionView = {
   userReport?: boolean
   /** otto/mamoru#544: the /ops flag kitchen_sink covers this account: /kitchen (the component catalogue, fixture data) opens. Absent = off. */
   kitchenSink?: boolean
-  /** otto/mamoru#516: the /ops flag stopped_in_signature_band covers this account: a stopped account shows in the signature band with its restart. Absent = off. */
+  /** otto/mamoru#516: the /ops flag stopped_in_signature_band covers this account. Nothing reads it since otto/mamoru#692 (the restart is always in the band): it stays for a page that is open from before. Absent = off. */
   stoppedInBand?: boolean
   /** otto/mamoru#545: the /ops flag settings_menu covers this account: the nav shows SETTINGS (Log out, Lock, Language, Theme, Version) in place of LOG OUT. Absent = off. */
   settingsMenu?: boolean

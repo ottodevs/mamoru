@@ -5,10 +5,12 @@ import { useApi } from '../api/client.ts'
 import { queryKeys, useBridgeOut, useEthereumSibling, useOtherChains } from '../api/queries.ts'
 import { EthereumApprovalAction, ethereumCopy } from './one-approval.tsx'
 import { BASE_SLEEVE, useChain } from '../lib/chain.tsx'
-import { approveOnce, beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt } from '../lib/lost-answer.ts'
+import { useBegin, type Begin } from '../lib/begin.ts'
+import { approveOnce, beforeNext, lostCopy, lostSends, SearchOver, useLostMove, usePrompt, type LostSend, type MoveKind } from '../lib/lost-answer.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { usd } from '../lib/money.ts'
+import { LASTS_MS } from '../lib/notices.ts'
 import { localTime } from '../lib/time.ts'
 import { signatureCopy } from '../lib/signature.ts'
 
@@ -41,6 +43,15 @@ export const movable = (c: Found) => c.chainId === BRIDGE_CHAIN_ID && BigInt(c.u
 /** #211: ETH on Ethereum from 0.002 up, with no USDC to move first, can be swapped to USDC there and then moved. */
 export const CONVERT_MIN_WEI = 2_000_000_000_000_000n
 export const convertible = (c: Found) => c.chainId === BRIDGE_CHAIN_ID && BigInt(c.eth) >= CONVERT_MIN_WEI && !movable(c)
+/** Once it is set up there, Mamoru brings no less than these (the operator's SIBLING_MIN_BRIDGE_USDC and SIBLING_MIN_SWAP_WEI): a smaller rest stays. */
+const brings = (c: Found) => movable(c) || convertible(c)
+
+/**
+ * otto/mamoru#692: with this much USDC there, one approval starts an account that has less than it takes on Base (the operator's MIN_SIBLING_DEPLOY_USDC).
+ * ETH there counts for the operator too, by a price that this app does not have: with that alone, Start waits for the rest on Base.
+ */
+export const START_ETHEREUM_USDC = 20_000_000n
+export const startsFromEthereum = (view: OtherChainsView | undefined): boolean => fundsElsewhere(view).some((c) => c.chainId === BRIDGE_CHAIN_ID && BigInt(c.usdc) >= START_ETHEREUM_USDC)
 
 export const otherChainCopy = {
   title: (c: Found) => `${amount(c)} at your address on ${c.name}, not on Base`,
@@ -77,32 +88,40 @@ export const otherChainCopy = {
   },
 }
 
+type Takeover = { body: (c: Found) => string; action: ReactNode; /** Set up, or on its way: what is less than it brings is not part of this. */ underway?: true }
+
+/** What is there, what can be done about it, and when that was read. */
+function Place({ c, action, canMove, ethereum, plain = false }: { c: Found; action: ((c: Found) => ReactNode) | undefined; canMove: boolean; ethereum: Takeover | undefined; /** In its sheet it is no warning. */ plain?: boolean }) {
+  const own = ethereum && c.chainId === BRIDGE_CHAIN_ID && !(ethereum.underway && !brings(c)) ? ethereum : null
+  return (
+    <span className="max-w-[40rem]">
+      <span className={plain ? 'title' : 'title text-alert-ink'}>{otherChainCopy.title(c)}</span>
+      <span className="sub">{own ? own.body(c) : otherChainCopy.body(c, canMove)}</span>
+      <span className="mt-1 block font-mono text-[0.72rem] text-stone">
+        {c.name} block {c.block} · Checked {localTime(c.observedAt)}
+      </span>
+      {own ? own.action : action && canMove && (movable(c) || convertible(c)) ? action(c) : null}
+    </span>
+  )
+}
+
 /** Money sent on the wrong network: where it is and that it is not in the balance. Renders nothing when there is none. */
-export function OtherChainNotice({ view, action, canMove = false, ethereum }: { view: OtherChainsView | undefined; action?: (c: Found) => ReactNode; canMove?: boolean; /** #311: Mamoru takes over what is on Ethereum (one approval): its own body and action replace convert and move. */ ethereum?: { body: (c: Found) => string; action: ReactNode } }) {
+export function OtherChainNotice({ view, action, canMove = false, ethereum }: { view: OtherChainsView | undefined; action?: (c: Found) => ReactNode; canMove?: boolean; /** #311: Mamoru takes over what is on Ethereum (one approval): its own body and action replace convert and move. */ ethereum?: Takeover | undefined }) {
   const found = fundsElsewhere(view)
   if (found.length === 0) return null
   return (
     <>
-      {found.map((c) => {
-        const own = ethereum && c.chainId === BRIDGE_CHAIN_ID ? ethereum : null
-        return (
-          <section key={c.chainId} className="card" data-testid="other-chain" data-chain-id={c.chainId} role="status">
-            <span className="max-w-[40rem]">
-              <span className="title text-alert-ink">{otherChainCopy.title(c)}</span>
-              <span className="sub">{own ? own.body(c) : otherChainCopy.body(c, canMove)}</span>
-              <span className="mt-1 block font-mono text-[0.72rem] text-stone">
-                {c.name} block {c.block} · Checked {localTime(c.observedAt)}
-              </span>
-              {own ? own.action : action && canMove && (movable(c) || convertible(c)) ? action(c) : null}
-            </span>
-          </section>
-        )
-      })}
+      {found.map((c) => (
+        <section key={c.chainId} className="card" data-testid="other-chain" data-chain-id={c.chainId} role="status">
+          <Place c={c} action={action} canMove={canMove} ethereum={ethereum} />
+        </section>
+      ))}
     </>
   )
 }
 
 const UNDERWAY: BridgeOutRoute['state'][] = ['sending', 'deposited', 'unconfirmed', 'expired']
+export const moveUnderway = (route: Pick<BridgeOutRoute, 'state'>): boolean => UNDERWAY.includes(route.state)
 
 /** The last move's state, as the owner reads it. */
 export function BridgeStatus({ route }: { route: BridgeOutRoute }) {
@@ -119,7 +138,7 @@ export function BridgeStatus({ route }: { route: BridgeOutRoute }) {
  * account pays its gas in USDC and the summary says how much). Two taps, so the passkey prompt runs
  * inside a user gesture.
  */
-export function BridgeOutAction({ accountKey }: { accountKey: string }) {
+export function BridgeOutAction({ accountKey, begin }: { accountKey: string; begin?: Begin | undefined }) {
   const api = useApi()
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
@@ -131,6 +150,7 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
   const prompt = usePrompt()
   const route = status.isError ? null : (status.data?.route ?? null)
   const underway = route !== null && UNDERWAY.includes(route.state)
+  useBegin(begin, 'bridge', prepare)
 
   async function prepare() {
     lost.clear()
@@ -215,7 +235,7 @@ export function BridgeOutAction({ accountKey }: { accountKey: string }) {
  * pays the gas. The USDC then shows in the notice with Move to Base. Two taps, so the passkey prompt runs inside a
  * user gesture.
  */
-export function EthConvertAction({ accountKey }: { accountKey: string }) {
+export function EthConvertAction({ accountKey, begin }: { accountKey: string; begin?: Begin | undefined }) {
   const api = useApi()
   const qc = useQueryClient()
   const status = useBridgeOut(accountKey)
@@ -227,6 +247,7 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
   const prompt = usePrompt()
   const convert = status.isError ? null : (status.data?.convert ?? null)
   const underway = convert !== null && (convert.state === 'sending' || convert.state === 'unconfirmed')
+  useBegin(begin, 'convert', prepare)
 
   async function prepare() {
     lost.clear()
@@ -314,7 +335,7 @@ export function EthConvertAction({ accountKey }: { accountKey: string }) {
  * one approval (or Start, when it is still to be approved, which covers it). Set up or on its way: its state, no button.
  * Neither: undefined, and the notice keeps convert and move.
  */
-export function ethereumTakeover(view: EthereumSiblingView | undefined, startPending: boolean, accountKey: string): { body: (c: Found) => string; action: ReactNode } | undefined {
+export function ethereumTakeover(view: EthereumSiblingView | undefined, startPending: boolean, accountKey: string, begin?: Begin): Takeover | undefined {
   if (!view) return undefined
   if (view.offered) {
     return startPending
@@ -324,13 +345,14 @@ export function ethereumTakeover(view: EthereumSiblingView | undefined, startPen
           action: (
             <>
               {view.state === 'failed' ? <span className="err mt-2 block">{ethereumCopy.state.failed}</span> : null}
-              <EthereumApprovalAction accountKey={accountKey} />
+              <EthereumApprovalAction accountKey={accountKey} begin={begin} />
             </>
           ),
         }
   }
   if (view.state === 'sending' || view.state === 'unconfirmed' || view.state === 'done') {
     return {
+      underway: true,
       body: (c) => ethereumCopy.underway(c.name),
       action: (
         <span className="mt-2 block text-[0.88rem]" data-testid="ethereum-state" data-state={view.state} role="status">
@@ -369,5 +391,150 @@ export function WrongNetwork({ accountKey: sleeveKey, startPending = false }: { 
         </section>
       ) : null}
     </>
+  )
+}
+
+/** In a line: cents, and ETH to its sixth decimal, and never more than there is. Less than that is shown in full, as it is not nothing. Its sheet has every digit. */
+function short(c: Found): string {
+  const cut = (raw: string, unit: bigint) => (BigInt(raw) < unit ? raw : (BigInt(raw) - (BigInt(raw) % unit)).toString())
+  return amount({ ...c, usdc: cut(c.usdc, 10_000n), eth: cut(c.eth, 1_000_000_000_000n) })
+}
+
+export const elsewhereCopy = {
+  at: (c: Found) => `${short(c)} at your address on ${c.name}, not on Base.`,
+  stay: 'Do not send more there.',
+  /** Beside the total. */
+  total: (cs: readonly Found[]) => `${cs.map((c) => `${short(c)} on ${c.name}`).join(' and ')} ${cs.length > 1 || short(cs[0]!).includes(' and ') ? 'are' : 'is'} not in this total.`,
+  coming: (what: string) => `${what} on its way from Ethereum.`,
+  back: (what: string) => `${what} going back to Ethereum.`,
+  converting: 'Converting your ETH to USDC.',
+  /** In Positions, after the name of the network. */
+  row: (c: Found) => `${short(c)}, not in your total`,
+  sheet: (name: string) => `On ${name}`,
+  ethereum: 'Ethereum',
+  /** Its sheet, when what it was opened for is not there any more. */
+  reading: 'Checking your address on Ethereum.',
+}
+
+/** otto/mamoru#692: what a notice asks about money on another network. `act`: what Mamoru can do with it, which its button begins. */
+export type Ask = { c: Found; text: string; act: MoveKind | null }
+export const askLabel: Record<MoveKind, string> = { bridge: otherChainCopy.move, convert: otherChainCopy.convert, sibling: ethereumCopy.approve }
+export type Elsewhere = {
+  /** Said beside the total: it is there, and not in it. */
+  there: Found[]
+  /** One at a time, the first that was not closed. */
+  asks: Ask[]
+  /** What goes from Ethereum, in one line. Meanwhile nothing is asked of what is there. */
+  going: string | null
+  /** That line says something else once it takes long. */
+  checking: boolean
+}
+
+/** A move that came to nothing is said in the place of where the money is, for a week, as any other that failed. */
+const FAILED_MS = 7 * 86_400_000
+
+/**
+ * otto/mamoru#692: what there is to say of the money on other networks. Where it is stays true read late: what left Ethereum after it was seen there is
+ * not there any more, and what the total counts already, as it is on its way, is not said to be missing from it. `lost`: what left this browser and
+ * whose answer is looked for.
+ */
+export function elsewhereNow(
+  o: { view: OtherChainsView | undefined; move: BridgeOutView | undefined; canMove: boolean; sibling: EthereumSiblingView | undefined; startPending: boolean; lost: readonly Pick<LostSend, 'kind' | 'at'>[] },
+  now: number = Date.now(),
+): Elsewhere {
+  const [route, convert, sibling] = [o.move?.route ?? null, o.move?.convert ?? null, o.sibling]
+  const since = (at: string, c: Found) => Date.parse(at) > Date.parse(c.observedAt)
+  const there = fundsElsewhere(o.view).flatMap((c) => {
+    if (c.chainId !== BRIDGE_CHAIN_ID) return [c]
+    const usdc = route && (['sending', 'deposited', 'unconfirmed'].includes(route.state) || (route.state === 'filled' && since(route.at, c))) ? '0' : c.usdc
+    const eth = convert?.state === 'done' && since(convert.at, c) ? '0' : c.eth
+    return BigInt(usdc) + BigInt(eth) > 0n ? [{ ...c, usdc, eth }] : []
+  })
+  const onEthereum = there.find((c) => c.chainId === BRIDGE_CHAIN_ID)
+  const check = (kind: MoveKind, at: number): string => (now - at < LASTS_MS ? lostCopy.move : lostCopy.still)(kind)
+  const lost = o.lost.find((l): l is { kind: MoveKind; at: number } => l.kind === 'bridge' || l.kind === 'convert' || l.kind === 'sibling')
+  const checked: [MoveKind, number] | null = lost ? [lost.kind, lost.at] : route?.state === 'unconfirmed' ? ['bridge', Date.parse(route.at)] : convert?.state === 'unconfirmed' ? ['convert', Date.parse(convert.at)] : sibling?.state === 'unconfirmed' ? ['sibling', now] : null
+  const going = checked
+    ? check(...checked)
+    : route?.state === 'sending' || route?.state === 'deposited'
+      ? elsewhereCopy.coming(`${usd(route.amountUsdc)} USDC`)
+      : route?.state === 'expired'
+        ? elsewhereCopy.back(`${usd(route.amountUsdc)} USDC`)
+        : convert?.state === 'sending'
+          ? elsewhereCopy.converting
+          : onEthereum && brings(onEthereum) && (sibling?.state === 'sending' || sibling?.state === 'done')
+            ? elsewhereCopy.coming(short(onEthereum))
+            : null
+  const lately = (at: string) => now - Date.parse(at) < FAILED_MS
+  const ask = (c: Found): Ask => {
+    const act: MoveKind | null = c.chainId !== BRIDGE_CHAIN_ID ? null : sibling?.offered ? 'sibling' : !o.canMove ? null : movable(c) ? 'bridge' : convertible(c) ? 'convert' : null
+    const failed =
+      act === 'bridge' && route && (route.state === 'failed' || route.state === 'refunded') && lately(route.at)
+        ? otherChainCopy.state[route.state]
+        : act === 'convert' && convert?.state === 'failed' && lately(convert.at)
+          ? otherChainCopy.convertState.failed
+          : act === 'sibling' && sibling?.state === 'failed'
+            ? ethereumCopy.state.failed
+            : null
+    return { c, act, text: failed ?? (act ? elsewhereCopy.at(c) : `${elsewhereCopy.at(c)} ${elsewhereCopy.stay}`) }
+  }
+  // While Start is still to be approved it covers Ethereum too, and is what is asked.
+  const asks = there.filter((c) => c.chainId !== BRIDGE_CHAIN_ID || (going === null && !(sibling?.offered && o.startPending))).map(ask)
+  return { there, asks, going, checking: checked !== null }
+}
+
+/** Where there is nothing to ask about any more, as it was seen there or it is on its way. What could not be read says nothing of it. */
+export const goneFrom = (view: OtherChainsView | undefined, away: Pick<Elsewhere, 'there' | 'going'>): number[] =>
+  (view?.chains ?? []).filter((c) => (c.status === 'observed' && !away.there.some((x) => x.chainId === c.chainId)) || (c.chainId === BRIDGE_CHAIN_ID && away.going !== null)).map((c) => c.chainId)
+
+/** Opens what there is to know of it, and to do. */
+export function ElsewhereRow({ name, text, onOpen }: { name: string; text: string; onOpen: () => void }) {
+  return (
+    <div className="wc-note" data-testid="elsewhere-row">
+      <span className="wc-note-k">{name}</span>
+      <button type="button" className="else-open" aria-haspopup="dialog" onClick={onOpen}>
+        <span>{text}</span>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+          <path d="M4.5 2.5 8 6l-3.5 3.5" />
+        </svg>
+      </button>
+    </div>
+  )
+}
+
+/**
+ * otto/mamoru#692: where the money on another network is, when that was read, and what can be done with it: what its notice had. A read that fails
+ * while it is open takes nothing away, as an approval may be under way in it: what it says is what was seen, and when.
+ */
+export function ElsewhereSheet({ accountKey, chainId, startPending, act, begin }: { accountKey: string; chainId: number; startPending: boolean; /** Not for somebody who only looks. */ act: boolean; begin: Begin }) {
+  const other = useOtherChains(accountKey)
+  const status = useBridgeOut(accountKey)
+  const sibling = useEthereumSibling(accountKey)
+  const c = fundsElsewhere(other.data).find((x) => x.chainId === chainId)
+  const ethereum = ethereumTakeover(sibling.data, startPending, accountKey, begin)
+  const route = chainId === BRIDGE_CHAIN_ID ? (status.data?.route ?? null) : null
+  return (
+    <div className="grid gap-5" data-testid="elsewhere-sheet">
+      {c ? (
+        <Place
+          c={c}
+          plain
+          canMove={status.data?.enabled === true}
+          ethereum={ethereum && !act && !ethereum.underway ? { ...ethereum, action: null } : ethereum}
+          action={act ? (c) => (movable(c) ? <BridgeOutAction accountKey={accountKey} begin={begin} /> : <EthConvertAction accountKey={accountKey} begin={begin} />) : undefined}
+        />
+      ) : null}
+      {/* A move says how it goes in the step that sent it, and here once the USDC has left. */}
+      {route && !(c && movable(c)) && (!c || UNDERWAY.includes(route.state)) ? (
+        <span className="max-w-[40rem]" data-testid="bridge-route">
+          <span className="title">Moving {usd(route.amountUsdc)} USDC from Ethereum to Base</span>
+          <BridgeStatus route={route} />
+        </span>
+      ) : c ? null : (
+        <p className="m-0" role="status">
+          {elsewhereCopy.reading}
+        </p>
+      )}
+    </div>
   )
 }

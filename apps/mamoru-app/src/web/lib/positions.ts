@@ -97,7 +97,7 @@ export function positionTokens(f: FundingView): string[] {
 
 /** otto/mamoru#215: the chain a bridge goes to, by name. */
 export function chainLabel(chainId: number): string {
-  return chainId === 143 ? 'Monad' : chainId === 8453 ? 'Base' : `chain ${chainId}`
+  return chainId === 143 ? 'Monad' : chainId === 8453 ? 'Base' : chainId === 1 ? 'Ethereum' : `chain ${chainId}`
 }
 
 /** otto/mamoru#215: savings moving to the account's sleeve on another chain, and how far they got. */

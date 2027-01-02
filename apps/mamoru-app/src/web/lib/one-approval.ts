@@ -36,8 +36,6 @@ export const oneApprovalCopy = {
   ethereumFailed: 'The Ethereum part did not go through. Nothing moved there. Base is approved and Mamoru runs there.',
   ethereumStopped: 'The Ethereum part was not signed. Base is approved and Mamoru runs there.',
   expired: 'That approval expired. Tap again to refresh it.',
-  done: 'Done. Mamoru starts on Base and brings what is on Ethereum to Base by itself.',
-  doneBase: 'Done. Mamoru starts on Base.',
 }
 
 /** What the approval says when the Ethereum part could not be prepared. Null: it is not needed now. */
@@ -69,6 +67,9 @@ const expire = (parts: PreparedPart[], part: PreparedPart): PreparedPart[] => pa
 export function nextPart(parts: PreparedPart[] | null): PreparedPart | null {
   return parts?.find((p) => !p.signed) ?? null
 }
+
+/** otto/mamoru#692: prepared, and not approved whole. Where Start is not offered (`heldBack`), only one that is half approved goes on. */
+export const halfWay = (flow: { parts: PreparedPart[] | null; finished: boolean }, heldBack: boolean): boolean => !!flow.parts && !flow.finished && (!heldBack || flow.parts.some((p) => p.signed))
 
 /**
  * `withEthereum`: the operator offers the Ethereum part (EthereumSiblingView.offered) and the account holds something
@@ -123,6 +124,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     lostSends.dropNever(accountKey, 'activate')
     setBusy('preparing')
     setParts(null)
+    setFinished(false)
     try {
       const said = await beforeNext(api, qc, accountKey, 'activate')
       if (said) {
