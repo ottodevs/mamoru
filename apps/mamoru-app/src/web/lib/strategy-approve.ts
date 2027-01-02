@@ -3,13 +3,14 @@
 import type { OpView, OwnerTxToSign, SignInRequest, StrategyChallenge, StrategyView } from '@mamoru/domain'
 import type { QueryClient } from '@tanstack/react-query'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
+import { queryKeys } from '../api/queries.ts'
 import { approveOnce, lostCopy, SearchOver } from './lost-answer.ts'
 import { errorText } from './owner-flow.ts'
 import { promptProblemOf, type PasskeyProblem } from './passkey-problem.ts'
 import { askedFor, assertPasskey, base64urlDecode, hexToBytes, storedCredential } from './passkey-sign.ts'
 import { strategiesCopy as copy, type StrategyId } from './strategies.ts'
-import { choiceOf, idOf, MIX_POLICY } from './strategy-choice.ts'
-import { pendingApproval, type Pending } from './strategy-sent.ts'
+import { choiceOf, MIX_POLICY } from './strategy-choice.ts'
+import { notThrough, pendingApproval, taken } from './strategy-sent.ts'
 
 type Move = OwnerTxToSign & { strategyMove: NonNullable<OwnerTxToSign['strategyMove']> }
 /**
@@ -55,15 +56,13 @@ export const signWithPasskey = (accountKey: string, asked: Asked, signal: AbortS
 /** The answer itself says that the choice was not taken. Anything else (none, a proxy's) may have come after it was. */
 const saidNo = (e: unknown): e is ApiRequestError => e instanceof ApiRequestError && !!e.code && e.code !== 'OPERATOR_ERROR' && (e.status < 500 || e.status === 503)
 
-/** Whether `v` has this choice, made after `before`, as the newest one. */
-export const taken = (v: StrategyView | null, strategy: StrategyId, before: number): boolean => !!v?.choice && v.choice.id > before && idOf(v.choice) === strategy
-
 /**
  * `sent`: a signature left the device. `spent`: it did not, and another one is prepared. `message` null: nothing more to say (the owner closed the stage, or `prompt` tells
  * them). `unsure`: nobody could say what became of it, so nothing else is signed until that is read. `lost`: it was a
- * transaction, and Mamoru is asked about it until it is known (lib/lost-answer.ts).
+ * transaction, and Mamoru is asked about it until it is known (lib/lost-answer.ts). `line`: it was one that did not run, and this line of the history says so. `why`: it was refused,
+ * and what came of it could not be read.
  */
-export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem; spent?: true } | { ok: false; sent: true; message: string; unsure?: true; lost?: true }
+export type Approval = { ok: true; sent: true } | { ok: false; sent: false; message: string | null; prompt?: PasskeyProblem; spent?: true } | { ok: false; sent: true; message: string; unsure?: true; lost?: true; line?: string; why?: string }
 
 /**
  * Signs `asked` and sends it. `ok` only when the Worker, read again, has this choice as the newest one: what was signed is shown
@@ -79,7 +78,7 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
     d.onSend?.()
   }
   /** What the answer said when it was a no: a refusal, or a transaction that did not run. */
-  let no: string | null = null
+  let no: { message: string; line?: string } | null = null
   let answered = true
   try {
     if ('tx' in asked) {
@@ -91,12 +90,12 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
         const onLost = () => ((told = true), done(null))
         approveOnce({ api, qc: d.qc, what: { id: prepareId, accountKey, kind: 'strategy' }, sign: d.sign, send, signal: d.signal, onSend, onLost }).then(done, (e: unknown) => {
           // Why it was refused is not kept: the stage that is still open hears it from here.
-          if (told && e instanceof SearchOver && e.refusal) pendingApproval.set(accountKey, { state: 'refused', message: e.message })
+          if (told && e instanceof SearchOver && e.refusal) pendingApproval.set(accountKey, { state: 'refused', strategy: asked.strategy, at: Date.now(), message: e.message })
           failed(e)
         })
       })
       if (!op) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') }
-      if (op.state === 'failed') no = copy.review.failed
+      if (op.state === 'failed') no = notThrough(op, d.qc.getQueryData<{ ops: OpView[] }>(queryKeys.ops(accountKey))?.ops ?? [])
     } else {
       const proof = await d.sign(d.signal)
       // The stage was closed over the prompt: that is a no.
@@ -115,8 +114,8 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
     if ('tx' in asked) {
       // The session ended before anybody knew, or the stage was closed and Home says it.
       if (!(e instanceof SearchOver && e.refusal)) return { ok: false, sent: true, unsure: true, lost: true, message: lostCopy.checking('strategy') }
-      no = e.message
-    } else if (saidNo(e)) no = e.message
+      no = { message: e.message }
+    } else if (saidNo(e)) no = { message: e.message }
     else answered = false
   }
   // Also when it came too late (STRATEGY_CHALLENGE_EXPIRED): what the account runs is read before anybody is asked to
@@ -124,18 +123,6 @@ export async function approveStrategy(d: { api: ApiClient; qc: QueryClient; acco
   // have left, or not have run.
   const now = await d.read()
   if (taken(now, asked.strategy, d.before) && (!('tx' in asked) || (answered && no === null))) return { ok: true, sent: true }
-  if (no !== null && now) return { ok: false, sent: true, message: no }
-  return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure }
-}
-
-/** A transaction that nobody saw in this long did not leave. Whatever comes after it takes the same place in the Safe. */
-const LEFT_MS = 60_000
-/**
- * What became of an unsure one, once the strategy, the account and its history were read again. `runs`: what the account
- * runs, or is on its way to. The choice of a transaction is kept also when nobody could say whether it left, so it takes
- * the account or its history to call that one done, and a minute without either to call it off.
- */
-export function outcomeOf(p: Extract<Pending, { state: 'unsure' }>, v: StrategyView, runs: StrategyId | null, now: number = Date.now()): 'done' | 'unsure' | 'none' {
-  if (taken(v, p.strategy, p.before) && (!p.move || runs === p.strategy)) return 'done'
-  return p.move && now - p.at < LEFT_MS ? 'unsure' : 'none'
+  if (no !== null && now) return { ok: false, sent: true, ...no }
+  return { ok: false, sent: true, unsure: true, message: answered && no === null ? copy.unsaved : copy.unsure, ...(no ? { why: no.message } : {}) }
 }

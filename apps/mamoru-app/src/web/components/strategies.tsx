@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { TURN } from '../lib/grains.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
-import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, strategyFacts, type Mix, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
+import { MIX_OF, mixLine, mixParts, reviewNote, STRATEGIES, strategiesCopy as copy, strategyFacts, type Mix, type StageFrom, type StrategyCheck, type StrategyCost, type StrategyId, type StrategyScene, type StrategyVault } from '../lib/strategies.ts'
 import { useBrowserBack, useSwipeBack } from '../lib/use-back.ts'
 import { HoldButton } from './hold-button.tsx'
 import { Key } from './key.tsx'
@@ -82,7 +82,7 @@ export type StrategiesProps = {
    */
   onApprove: (s: StrategyId, signal: AbortSignal) => Promise<{ ok: true } | { ok: false; message: string | null }>
   /** The tab it was opened from, which is where it goes back to. */
-  from?: 'portfolio' | 'positions'
+  from?: StageFrom
   /** Where it opens (the catalogue and the tests; an owner always starts at the introduction). */
   initial?: { scene: StrategyScene; pick?: StrategyId }
 }
@@ -209,11 +209,15 @@ function Stage({ dialog, onClose, onKeep, now, after = MIX_OF, current: inForce 
 
   // It is signed and on its way, or, read again, the one that nobody answered turned out to be taken.
   const settled = check.state === 'taken' && scene === 'review'
-  // And it was not taken: the review says why.
-  const undone = check.state === 'refused' && scene === 'done' && pick !== null
+  /** The approval that the close is about. */
+  const closed = useRef<number | null>(null)
+  // And it was not taken: the review says why. Anything else that stops an approval now (an account that stopped) is of no matter to the close.
+  const undone = check.state === 'refused' && check.approval !== undefined && check.approval === closed.current && scene === 'done' && pick !== null
   useEffect(() => {
-    if (settled) go('done')
-    else if (undone) go('review')
+    if (check.state === 'taken' && settled) {
+      closed.current = check.approval
+      go('done')
+    } else if (undone) go('review')
   }, [settled, undone])
 
   // The approval gives its place to a refusal: whoever was on it goes to what it says.

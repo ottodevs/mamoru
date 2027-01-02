@@ -6,6 +6,7 @@ import { showToast } from '../components/toast.tsx'
 import { forgetKept, forgetMark } from './kept.ts'
 import { clearLock } from './lock.ts'
 import { lostSends } from './lost-answer.ts'
+import { pendingApproval } from './strategy-sent.ts'
 import { forgetRuns } from './signer-run.ts'
 
 export const logOutCopy = {
@@ -51,6 +52,7 @@ export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unkn
   // A signer change under way stops here too, with what this browser kept of it.
   forgetRuns()
   lostSends.forget()
+  pendingApproval.forget()
   await qc.cancelQueries({ queryKey: queryKeys.session })
   qc.setQueryData(queryKeys.session, null)
   // After the session: nothing is kept again without one, by this tab or another.

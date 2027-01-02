@@ -7,6 +7,9 @@
 //   unsure    the first approval is taken and its answer is lost; silent: it is lost and nothing was taken
 //   unread    the first approval is taken, and the strategy cannot be read just after it
 //   slow      an approval takes five seconds to be answered (&late=approval:<ms> for another time); slowno: it is refused then (the first one; `70 / 30` with &lost=never)
+//   never     the first approval is cut with no answer, after five seconds here and the client's own limit in the app (&late=approval:<ms>)
+//   fails     the first `70 / 30` is taken, and it does not go through a few seconds later; beaten: because a Stop got there first
+//   stops     the account is stopped by the time its approval is answered
 //   paused    a guardian had paused Mamoru: signing `70 / 30` ends that
 // An approval runs its change in front of you: a few steps, then the new mix. `window.strategyCalls` lists what was asked for.
 import type { FundingView, Hex0x, OpView, OwnerTxToSign, StrategyChoiceView, StrategyMoveInput, StrategyView } from '@mamoru/domain'
@@ -16,7 +19,7 @@ import type { StrategyId } from '../lib/strategies.ts'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 import { dashboardHeld, dashboardV23, heldOps, strategyOps, v23Ops } from './money.ts'
 
-export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'paused'] as const
+export const STRATEGY_CASES = ['offered', 'kept', 'vault', 'mix', 'nocost', 'refused', 'expired', 'unsure', 'silent', 'unread', 'slow', 'slowno', 'never', 'fails', 'beaten', 'stops', 'paused'] as const
 export type StrategyCase = (typeof STRATEGY_CASES)[number]
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -62,6 +65,7 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   let first = true
   /** The owner's transaction for `70 / 30` is on chain; its trades are not. */
   let signed = false
+  let stopped = false
   const calls: string[] = []
   const late = <T>(v: () => T | Promise<T>) => new Promise<void>((r) => setTimeout(r, lateMs)).then(v)
   /** Refused on its way: nothing was taken. */
@@ -130,7 +134,12 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
         return delay(null).then(lost)
       }
       if (first && start === 'slowno') return refusedLate()
+      if (first && start === 'never') {
+        first = false
+        return late(() => Promise.reject(new DOMException('signal timed out', 'TimeoutError')))
+      }
       const c = take(s)
+      if (start === 'stops') stopped = true
       // The engine begins once it was answered.
       run(c, start === 'slow' ? lateMs : 0)
       if (first && start === 'unsure') {
@@ -177,6 +186,22 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       }
       if (first && start === 'slowno') return refusedLate()
       const c = take('mix')
+      if (first && (start === 'fails' || start === 'beaten')) {
+        first = false
+        const op: OpView = { opId: `own-${100 + c.id}-renew`, prepareId: body.prepareId, kind: 'renew', state: 'submitted', strategyMove: true, updatedAt: new Date().toISOString() }
+        ops = [op, ...base]
+        setTimeout(() => {
+          stopped = start === 'beaten'
+          const at = new Date().toISOString()
+          ops = [
+            ...(stopped ? [{ opId: `own-${101 + c.id}-exit`, prepareId: fixtureApprovalId(calls.length), kind: 'exit', state: 'confirmed', txHash: `0x${'e'.repeat(64)}`, updatedAt: at } as OpView] : []),
+            { ...op, state: 'failed', code: stopped ? 'SAFE_NONCE_MOVED' : 'OWNER_TX_REVERTS', updatedAt: at },
+            ...base,
+          ]
+        }, 4000)
+        return delay(op)
+      }
+      if (start === 'stops') stopped = true
       setTimeout(() => {
         signed = true
         op.state = 'confirmed'
@@ -194,5 +219,5 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
       return start === 'slow' ? late(() => op) : delay(op)
     },
   }
-  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}) }), ops: () => ops }
+  return { methods, funding: () => ({ ...strategyFunding(mix), ...(signed ? { approval: strategyFunding('mix').approval! } : {}), ...(stopped ? { active: false } : {}) }), ops: () => ops }
 }

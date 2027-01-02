@@ -294,13 +294,16 @@ const watchRow = (page: Page) =>
     look()
   })
 const rowSaid = (page: Page) => page.evaluate(() => (window as unknown as { rowSaid: string[] }).rowSaid)
-const approved = async (page: Page, query: string, s: 'vault' | 'mix') => {
+const signed = async (page: Page, query: string, s: 'vault' | 'mix') => {
   await open(page, query)
   await tab(page, 'Positions')
   await page.getByTestId('strategy-change').click()
   await pick(page, s)
   await hold(page)
   await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+}
+const approved = async (page: Page, query: string, s: 'vault' | 'mix') => {
+  await signed(page, query, s)
   // Nobody answered yet.
   expect((await calls(page)).at(-1)).toBe(s === 'vault' ? 'choose:vault' : 'move')
 }
@@ -395,6 +398,38 @@ for (const [s, query] of [['vault', 'slowno'], ['mix', 'slowno&lost=never']] as 
     await hold(page)
     await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
     expect(await prompts(page)).toHaveLength(2)
+  })
+
+// Taken, and then not gone through: the history says it, seconds or minutes after the close did.
+for (const [query, says] of [
+  ['fails', 'That did not go through. Nothing has moved. Try again.'],
+  ['beaten', 'Mamoru stopped first, so your strategy did not change.'],
+] as const)
+  test(`the first 70 / 30, taken and then not gone through (${query}), with the stage left open: the review is back and says why`, async ({ page }) => {
+    await signed(page, query, 'mix')
+    await expect.poll(async () => (await calls(page)).at(-1)).toBe('strategy')
+    await expect(stage(page)).toContainText('Your strategy is 70 / 30.')
+    await expect(stage(page)).toHaveAttribute('data-scene', 'review', { timeout: 15_000 })
+    await expect(stage(page).getByRole('alert')).toHaveText(says)
+    await expect(stage(page).getByRole('alert')).toBeFocused()
+    // The stage says it: the page under it does not.
+    await expect(page.getByTestId('retry-note')).toHaveCount(0)
+    await expect(page.getByTestId('strategy-refused')).toHaveCount(0)
+    if (query === 'beaten') return
+    await page.getByTestId('strategies-recheck').click()
+    await hold(page)
+    await expect(page.getByRole('heading', { name: 'Done.' })).toBeFocused()
+    expect(await prompts(page)).toHaveLength(2)
+  })
+
+for (const s of ['vault', 'mix'] as const)
+  test(`${s}, taken by an account that stops at that moment: it stays done, and nothing is asked again`, async ({ page }) => {
+    await signed(page, 'stops', s)
+    await expect.poll(async () => (await calls(page)).at(-1)).toBe('strategy')
+    await page.waitForTimeout(4_000)
+    await expect(stage(page)).toHaveAttribute('data-scene', 'done')
+    await expect(stage(page).getByRole('alert')).toHaveCount(0)
+    expect(await prompts(page)).toHaveLength(1)
   })
 
 test('the first 70 / 30, its answer lost with the stage closed: the earlier one is back, and it is being checked', async ({ page }) => {

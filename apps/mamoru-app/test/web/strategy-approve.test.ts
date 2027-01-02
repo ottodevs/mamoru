@@ -5,10 +5,10 @@ import { ApiRequestError, type ApiClient } from '../../src/web/api/client.ts'
 import { PAUSE_ENDS_LINE } from '@mamoru/account/strategy-move'
 import { inPrompt } from '../../src/web/lib/passkey-sign.ts'
 import { lostCopy, lostSends } from '../../src/web/lib/lost-answer.ts'
-import { approveStrategy, askToSign, outcomeOf, type Asked } from '../../src/web/lib/strategy-approve.ts'
+import { approveStrategy, askToSign, type Asked } from '../../src/web/lib/strategy-approve.ts'
 import { strategiesCopy as copy } from '../../src/web/lib/strategies.ts'
 import { MIX_POLICY } from '../../src/web/lib/strategy-choice.ts'
-import { pendingApproval } from '../../src/web/lib/strategy-sent.ts'
+import { outcomeOf, pendingApproval } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#617, spec 019 ST-03: an approval ends in what the Worker answers, whatever the browser signed.
 const PROOF = { credentialId: 'Y3JlZA', authenticatorData: 'YQ', clientDataJSON: 'Yg', signature: 'Yw' }
@@ -80,8 +80,8 @@ describe('an assertion', () => {
     const { result, reads } = await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_EXPIRED'), NONE)
     expect(result).toEqual({ ok: false, sent: true, message: 'said STRATEGY_CHALLENGE_EXPIRED' })
     expect(reads).toBe(1)
-    // It could not be read: nobody knows yet, so it is not asked for again.
-    expect((await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_EXPIRED'), null)).result).toEqual(unsure(copy.unsure))
+    // It could not be read: nobody knows yet, so it is not asked for again, and why it was refused is kept.
+    expect((await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_EXPIRED'), null)).result).toEqual({ ...unsure(copy.unsure), why: 'said STRATEGY_CHALLENGE_EXPIRED' } as never)
     // Sent twice by the network: the first one was taken.
     expect((await world(assertion(), refuse(409, 'STRATEGY_CHALLENGE_USED'), seen(1, 'vault'))).result.ok).toBe(true)
   })
@@ -124,14 +124,15 @@ describe('the first 70 / 30', () => {
       known({ state: 'never' })
       await new Promise((r) => setTimeout(r, 5))
       // Closed over it: Home says that it was not sent.
-      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', message: 'said PAUSE_STATE_CHANGED' }, []])
+      expect([pendingApproval.get('k'), lostSends.get('k').map((l) => l.state)]).toEqual(closed ? [null, ['never']] : [{ state: 'refused', strategy: 'mix', at: expect.any(Number) as number, message: 'said PAUSE_STATE_CHANGED' }, []])
       pendingApproval.set('k', null)
       for (const l of lostSends.get('k')) lostSends.drop(l.id)
     }
   })
   test('that did not run is never called done, even if the choice was kept', async () => {
-    const failed = async () => ({ state: 'failed' })
-    expect((await world(transaction(), failed, seen(1, 'policy'))).result).toEqual({ ok: false, sent: true, message: copy.review.failed })
+    const failed = async () => ({ opId: 'own-7-renew', state: 'failed' })
+    // The history has a line of its own for it.
+    expect((await world(transaction(), failed, seen(1, 'policy'))).result).toEqual({ ok: false, sent: true, message: copy.review.failed, line: 'own-7-renew' })
     expect((await world(transaction(), refuse(409, 'PAUSE_STATE_CHANGED'), seen(1, 'policy'))).result).toEqual({ ok: false, sent: true, message: 'said PAUSE_STATE_CHANGED' })
   })
 })
@@ -193,7 +194,7 @@ describe('the transaction to sign', () => {
 
 describe('what became of an approval nobody answered for', () => {
   const at = Date.now()
-  const p = (strategy: 'vault' | 'mix') => ({ state: 'unsure' as const, strategy, before: 3, move: strategy === 'mix', message: '', at })
+  const p = (strategy: 'vault' | 'mix') => ({ state: 'unsure' as const, strategy, before: 3, ...(strategy === 'mix' ? { op: 'p0' } : {}), message: '', at: at - 1, since: at })
   test('an assertion is done when its choice is there, and never happened when it is not', () => {
     expect([outcomeOf(p('vault'), seen(4, 'vault'), null, at), outcomeOf(p('vault'), seen(3, 'vault'), 'vault', at), outcomeOf(p('vault'), NONE, null, at)]).toEqual(['done', 'none', 'none'])
   })

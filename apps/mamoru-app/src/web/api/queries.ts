@@ -56,10 +56,10 @@ export async function readNow(qc: QueryClient, queryKey: readonly unknown[]): Pr
 
 const TERMINAL = new Set(['confirmed', 'failed'])
 
-/** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. */
-export function useStrategy(accountKey: string, enabled: boolean) {
+/** otto/mamoru#617: what the owner chose, here or on another device; read only where the session's `strategies` is on. `soon`: nobody could say what came of an approval. */
+export function useStrategy(accountKey: string, enabled: boolean, soon = false) {
   const api = useApi()
-  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000, refetchInterval: 60_000, refetchOnWindowFocus: true })
+  return useQuery({ queryKey: queryKeys.strategy(accountKey), queryFn: () => api.strategy(accountKey), enabled, staleTime: 30_000, refetchInterval: soon ? 15_000 : 60_000, refetchOnWindowFocus: true })
 }
 
 export function useConfig() {

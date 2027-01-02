@@ -32,7 +32,9 @@ export const failedLine = (op: OpView): string =>
     ? `Your withdrawal did not go through. Your ${op.amountUsdc ? `${usd(op.amountUsdc)} USDC are` : 'money is'} still in your account.`
     : op.kind === 'exit'
       ? 'Mamoru did not stop.'
-      : `${opLine(op)}.`
+      : op.strategyMove
+        ? 'Your new strategy did not go through.'
+        : `${opLine(op)}.`
 
 /** What a withdrawal takes out: "50.00 USDC". */
 export const takenOut = (op: Pick<OpView, 'amountUsdc' | 'asset'>): string =>
@@ -70,6 +72,8 @@ export function opLine(op: OpView): string {
       if (done) return 'Mamoru started'
       return op.code === 'ARMED' || op.state === 'proposed' ? 'Start approved' : 'Starting Mamoru'
     case 'renew':
+      // otto/mamoru#618: the transaction of a strategy is one too. While it goes on, the change is the line.
+      if (op.strategyMove && failed) return '70 / 30 needs another approval'
       if (op.extend) {
         if (failed) return 'Approval needs another try'
         return done ? 'Approval extended' : 'Extending approval'
