@@ -106,7 +106,7 @@ export function StrategyFlow({ accountKey, f, ops, byPool, view, sent, from, at:
     const end = (view?: StrategyRead): Pending | null => settle({ state: 'unsure', ...its, message: copy.unsaved, since: Date.now() }, { view, ...account() })
     // By what was read before it is over, where another strategy was chosen after it, or it did not go through. Anything else waits for a reading that began after it was found.
     const known = end(qc.getQueryData<StrategyRead>(queryKeys.strategy(accountKey)))
-    if (!known) return now?.op === was.id ? pendingApproval.set(accountKey, null) : undefined
+    if (!known) return
     if (known.state === 'refused') return pendingApproval.set(accountKey, known)
     const sending: Pending = { state: 'sending', ...its }
     pendingApproval.set(accountKey, sending)
