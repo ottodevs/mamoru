@@ -122,7 +122,7 @@ describe('an operator without the money map', () => {
     const f = withoutMoney(rowanFunding('minted', NOW))
     expect(f.money).toBeUndefined()
     expect(moneyTotal(f)).toBe(split(f, null).total)
-    expect(home(f)).toContain('Showing Base only. Your other chains are not in this total yet.')
+    expect(home(f)).toContain('Showing Base only. The rest of your money is not in this total yet.')
   })
 
   test('a Base-only account on an old operator gets no notice', () => {
@@ -253,13 +253,13 @@ describe('only one place per amount; positions only on Monad', () => {
 })
 
 describe('an unsure transfer (PR 1: a check failed, the total is still counted)', () => {
-  test('the balance says the total is being confirmed', () => {
+  test('the balance says the total is being checked', () => {
     const f = rowanFunding('flight', NOW)
     f.money!.inFlight[0]!.unsure = true
     f.money!.complete = false
     expect(moneyTotal(f)).toBe(ROWAN_TOTAL)
     const text = home(f)
-    expect(text).toContain('The total is being confirmed.')
+    expect(text).toContain('The total is being checked.')
     expect(text).not.toContain('could not be read')
   })
 
@@ -365,7 +365,7 @@ describe('a partial chain read', () => {
     const note = totalScopeNote(f, true)!
     expect(note).toContain('Monad could not be read yet, so it is not in this total.')
     expect(note).toContain('Some positions on Base could not be listed, so the total may be short.')
-    expect(note).toContain('The total is being confirmed.')
+    expect(note).toContain('The total is being checked.')
     expect(note).not.toContain('could not be read just now')
   })
 

@@ -135,7 +135,7 @@ export function ConnectWallet({ to, wallets, onConfirmed }: { to: string; wallet
       </div>
       {tx ? (
         <p className="m-0 text-[0.92rem]" role="status">
-          Sent. Waiting for Base to confirm.{' '}
+          Sent. On its way to your account.{' '}
           <a className="underline decoration-wash underline-offset-4 hover:text-emerald" href={`https://basescan.org/tx/${tx}`} target="_blank" rel="noreferrer">
             View on Basescan
           </a>
