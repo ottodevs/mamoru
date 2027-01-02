@@ -632,7 +632,8 @@ test('no answer, and the strategy cannot be read from then on: it is not said th
   for (let s = 0; s < 4; s++) await page.clock.runFor(15_000)
   await tab(page, 'Portfolio')
   await expect(line(page)).toHaveText(LOOKS)
-  // Nothing to choose meanwhile.
+  // Nothing to choose meanwhile, also once the page has all that it waits for.
+  await page.waitForTimeout(1_500)
   for (const other of [notice(page), refused(page)]) await expect(other).toHaveCount(0)
   await page.evaluate(() => void ((window as unknown as World).strategyWorld.deaf = false))
   await page.clock.runFor(16_000)
