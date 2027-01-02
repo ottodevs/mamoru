@@ -7,12 +7,12 @@ import { settle, type Pending } from '../../src/web/lib/strategy-sent.ts'
 
 // otto/mamoru#682, spec 019 ST-13a: every way in which an approval of a strategy can end. The ends are written by hand, and each cell has one and only one.
 const STATE = ['sending', 'unsure', 'unsure, refused', 'refused, with a transaction', 'refused, with none', 'done'] as const
-/** Its own, by the id of its approval. */
-const MOVE = ['none', 'not in the history', 'submitted', 'confirmed', 'failed'] as const
+/** Its own, by the id of its approval. The last one: it did not run either, as its place in the Safe went to another one. */
+const MOVE = ['none', 'not in the history', 'proposed', 'submitted', 'confirmed', 'failed', 'its turn lost'] as const
 const STRATEGY = ['not read', 'nothing chosen', 'an earlier one', 'its own', 'another after it', 'its own, then another', 'an older one of the same', 'another before its approval', 'another before its approval, then its own'] as const
 /** When the strategy was asked for: the answer was lost at `LOST`. */
 const ASKED = ['before', 'after', 'a minute after'] as const
-/** What the account does by its own read. Stopped, and started again: by its owner, after the transaction. The last one: a 70 / 30 approved on another device. */
+/** What the account does by its own read. Stopped, and started again: by its owner, after the transaction. The last one: a 70 / 30 approved on another device; after one that ran, once it was stopped and started again. */
 const ACCOUNT = ['on 70 / 30', 'not yet', 'stopped', 'started again', 'another on its way'] as const
 type Cell = [(typeof STATE)[number], (typeof MOVE)[number], (typeof STRATEGY)[number], (typeof ASKED)[number], (typeof ACCOUNT)[number]]
 
@@ -26,6 +26,8 @@ const BETWEEN = ['another before its approval', 'another before its approval, th
 const NOT_ITS = ['not read', 'nothing chosen', 'an earlier one', 'an older one of the same'] as const
 const ITS = ['its own', 'another before its approval, then its own'] as const
 const STOPPED = ['stopped', 'started again'] as const
+const ON_ITS_WAY = ['proposed', 'submitted'] as const
+const DID_NOT_RUN = ['failed', 'its turn lost'] as const
 const SENT = ['unsure', 'unsure, refused'] as const
 /** All but one that is being sent. */
 const WITH_MOVE = ['unsure', 'unsure, refused', 'refused, with a transaction', 'done'] as const
@@ -57,23 +59,24 @@ const TABLE: [...Row, End][] = [
   ['refused, with none', 'none', [...NOT_ITS, 'another before its approval'], '*', '*', 'same'],
 
   // Its transaction did not go through. That is said, unless another strategy was chosen after it, or 70 / 30 is there by another one.
-  [WITH_MOVE, 'failed', [...AFTER, ...BETWEEN], '*', '*', 'gone'],
-  [WITH_MOVE, 'failed', ['its own', 'an older one of the same'], '*', ['on 70 / 30', 'another on its way'], 'gone'],
-  [WITH_MOVE, 'failed', ['its own', 'an older one of the same'], '*', 'not yet', 'it failed'],
-  [WITH_MOVE, 'failed', ['not read', 'nothing chosen', 'an earlier one'], '*', ['on 70 / 30', 'not yet', 'another on its way'], 'it failed'],
-  [WITH_MOVE, 'failed', ['its own', ...NOT_ITS], '*', STOPPED, 'a Stop was first'],
+  [WITH_MOVE, DID_NOT_RUN, [...AFTER, ...BETWEEN], '*', '*', 'gone'],
+  [WITH_MOVE, DID_NOT_RUN, ['its own', 'an older one of the same'], '*', ['on 70 / 30', 'another on its way'], 'gone'],
+  [WITH_MOVE, DID_NOT_RUN, ['its own', 'an older one of the same'], '*', 'not yet', 'it failed'],
+  [WITH_MOVE, DID_NOT_RUN, ['not read', 'nothing chosen', 'an earlier one'], '*', ['on 70 / 30', 'not yet', 'another on its way'], 'it failed'],
+  [WITH_MOVE, 'failed', ['its own', ...NOT_ITS], '*', STOPPED, 'it failed'],
+  [WITH_MOVE, 'its turn lost', ['its own', ...NOT_ITS], '*', STOPPED, 'a Stop was first'],
 
   // Nothing else calls off one that was done.
-  ['done', ['not in the history', 'submitted', 'confirmed'], '*', '*', '*', 'same'],
+  ['done', ['not in the history', ...ON_ITS_WAY, 'confirmed'], '*', '*', '*', 'same'],
 
   // One that was sent is waited for, however long the strategy takes to have it. The history counts more than a refusal.
   ['unsure', 'not in the history', NOT_ITS, '*', '*', 'same'],
-  [SENT, 'submitted', NOT_ITS, '*', '*', 'same'],
+  [SENT, ON_ITS_WAY, NOT_ITS, '*', '*', 'same'],
   ['unsure', 'not in the history', [...AFTER, ...BETWEEN], '*', '*', 'gone'],
-  [SENT, ['submitted', 'confirmed'], [...AFTER, ...BETWEEN], '*', '*', 'gone'],
-  [SENT, 'submitted', 'its own', '*', ['on 70 / 30', 'not yet', 'another on its way'], 'done'],
+  [SENT, [...ON_ITS_WAY, 'confirmed'], [...AFTER, ...BETWEEN], '*', '*', 'gone'],
+  [SENT, ON_ITS_WAY, 'its own', '*', ['on 70 / 30', 'not yet', 'another on its way'], 'done'],
   // A Stop went through after it: it ran before that one, or lost its turn to it, and only the history says which.
-  [SENT, 'submitted', 'its own', '*', STOPPED, 'same'],
+  [SENT, ON_ITS_WAY, 'its own', '*', STOPPED, 'same'],
   // The choice alone does not say that it left: the Worker keeps it also when nobody could say so.
   ['unsure', 'not in the history', 'its own', '*', ['on 70 / 30', 'another on its way'], 'done'],
   ['unsure', 'not in the history', 'its own', '*', ['not yet', 'stopped'], 'same'],
@@ -82,29 +85,28 @@ const TABLE: [...Row, End][] = [
   [SENT, 'confirmed', 'an older one of the same', '*', 'on 70 / 30', 'done'],
   [SENT, 'confirmed', 'an older one of the same', '*', 'not yet', 'same'],
   [SENT, 'confirmed', ['not read', 'nothing chosen', 'an earlier one'], '*', ['on 70 / 30', 'not yet'], 'same'],
-  // It ran, and the account stopped after it.
-  [SENT, 'confirmed', ['its own', ...NOT_ITS], '*', STOPPED, 'gone'],
+  // It ran, and the account stopped after it, whatever came after that.
+  [SENT, 'confirmed', ['its own', ...NOT_ITS], '*', [...STOPPED, 'another on its way'], 'gone'],
 
   // Never sent. The Worker may have kept its choice. One that was chosen before the approval is why it was refused: that is still said.
   ['unsure, refused', 'not in the history', AFTER, '*', '*', 'gone'],
   ['unsure, refused', 'not in the history', [...ITS, 'an older one of the same'], '*', ['on 70 / 30', 'another on its way'], 'gone'],
-  ['unsure, refused', 'not in the history', [...ITS, 'an older one of the same'], 'before', ['not yet', 'stopped'], 'same'],
-  ['unsure, refused', 'not in the history', [...ITS, 'an older one of the same'], ['after', 'a minute after'], ['not yet', 'stopped'], 'why'],
+  ['unsure, refused', 'not in the history', [...ITS, 'an older one of the same'], 'before', ['not yet', ...STOPPED], 'same'],
+  ['unsure, refused', 'not in the history', [...ITS, 'an older one of the same'], ['after', 'a minute after'], ['not yet', ...STOPPED], 'why'],
   ['unsure, refused', 'not in the history', 'not read', '*', '*', 'same'],
   ['unsure, refused', 'not in the history', ['nothing chosen', 'an earlier one', 'another before its approval'], 'before', '*', 'same'],
   ['unsure, refused', 'not in the history', ['nothing chosen', 'an earlier one', 'another before its approval'], ['after', 'a minute after'], '*', 'why'],
   ['refused, with a transaction', 'not in the history', AFTER, '*', '*', 'gone'],
   ['refused, with a transaction', 'not in the history', [...ITS, 'an older one of the same'], '*', ['on 70 / 30', 'another on its way'], 'gone'],
-  ['refused, with a transaction', 'not in the history', [...ITS, 'an older one of the same'], '*', ['not yet', 'stopped'], 'same'],
+  ['refused, with a transaction', 'not in the history', [...ITS, 'an older one of the same'], '*', ['not yet', ...STOPPED], 'same'],
   ['refused, with a transaction', 'not in the history', ['not read', 'nothing chosen', 'an earlier one', 'another before its approval'], '*', '*', 'same'],
 ]
 /** What cannot be, and why. */
 const NEVER: [...Row, string][] = [
-  ['refused, with none', ['not in the history', 'submitted', 'confirmed', 'failed'], '*', '*', '*', 'it has no transaction'],
+  ['refused, with none', ['not in the history', ...ON_ITS_WAY, 'confirmed', ...DID_NOT_RUN], '*', '*', '*', 'it has no transaction'],
   ['refused, with a transaction', 'none', '*', '*', '*', 'it has one'],
-  ['refused, with a transaction', ['submitted', 'confirmed'], '*', '*', '*', 'only one that was never sent, or that failed, is refused'],
-  [WITH_MOVE, 'not in the history', '*', '*', 'started again', 'the history that has the Stop and the Start after it has it too'],
-  [WITH_MOVE, 'confirmed', '*', '*', 'another on its way', 'nobody moves an account to where it is'],
+  ['refused, with a transaction', [...ON_ITS_WAY, 'confirmed'], '*', '*', '*', 'only one that was never sent, or that failed, is refused'],
+  [['unsure', 'done'], 'not in the history', '*', '*', 'started again', 'it was sent: the history that has the Stop and the Start after it has it too'],
 ]
 const some = <T>(of: Of<T>, v: T): boolean => of === '*' || (Array.isArray(of) ? (of as readonly T[]).includes(v) : of === v)
 const covers = (r: readonly unknown[], c: Cell): boolean => c.every((v, i) => some(r[i] as Of<string>, v))
@@ -136,18 +138,20 @@ function page([state, move, has, asked, account]: Cell, strategy: StrategyId): {
   const askedAt = LOST + { before: -1, after: 1, 'a minute after': 60_000 }[asked]
   const view = has === 'not read' ? undefined : { choice: choices[0] ?? null, keptPools: false, choices, askedAt }
 
-  const again = account === 'started again'
+  const again = account === 'started again' || (move === 'confirmed' && account === 'another on its way')
   const stopped = account === 'stopped' || again
+  const failed = (DID_NOT_RUN as readonly string[]).includes(move)
+  // A history that does not have one that was sent yet was read before the Stop too.
+  const early = move === 'not in the history' && (state === 'unsure' || state === 'done')
   const op = (opId: string, kind: OpView['kind'], o: Partial<OpView>): OpView => ({ opId, kind, state: 'confirmed', updatedAt: s(12), ...o })
   const ops: OpView[] = [
     // One from before it is of no matter.
     op('own-5-exit', 'exit', { prepareId: id(T - 9_000_000), updatedAt: s(-8_900) }),
     op('own-6-activate', 'activate', { prepareId: id(T - 8_000_000), updatedAt: s(-7_900) }),
-    ...(move === 'none' || move === 'not in the history' ? [] : [op('own-7-renew', 'renew', { prepareId: id(T), strategyMove: true, state: move, updatedAt: s(5), ...(move === 'failed' ? { code: stopped ? 'SAFE_NONCE_MOVED' : 'OWNER_TX_REVERTS' } : {}) })]),
-    // A history that does not have it yet was read before the Stop too.
-    ...(stopped && move !== 'not in the history' ? [op('own-8-exit', 'exit', { prepareId: id(T + 8_000) })] : []),
+    ...(move === 'none' || move === 'not in the history' ? [] : [op('own-7-renew', 'renew', { prepareId: id(T), strategyMove: true, state: failed ? 'failed' : (move as OpView['state']), updatedAt: s(5), ...(failed ? { code: move === 'failed' ? 'OWNER_TX_REVERTS' : 'SAFE_NONCE_MOVED' } : {}) })]),
+    ...(stopped && !early ? [op('own-8-exit', 'exit', { prepareId: id(T + 8_000) })] : []),
     ...(again ? [op('own-9-activate', 'activate', { prepareId: id(T + 14_000), updatedAt: s(16) })] : []),
-    ...(account === 'another on its way' ? [op('own-9-renew', 'renew', { prepareId: id(T + 9_000), strategyMove: true, state: 'submitted' })] : []),
+    ...(account === 'another on its way' ? [op('own-10-renew', 'renew', { prepareId: id(T + 17_000), strategyMove: true, state: 'submitted', updatedAt: s(18) })] : []),
   ]
   const f: FundingView = { ...strategyFunding(account === 'on 70 / 30' ? 'mix' : 'pools'), ...(account === 'stopped' ? { active: false } : {}) }
 
