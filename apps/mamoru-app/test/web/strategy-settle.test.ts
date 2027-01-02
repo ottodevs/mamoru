@@ -210,6 +210,10 @@ describe('every way in which an approval can end', () => {
         expect(settle({ ...rest, ...(newestWhenSigned === undefined ? {} : { newestWhenSigned }) } as Pending, read, now)).toBeNull()
       }
   })
+  test('and one that ran a while ago is done by the history and its own choice, also where the account was not read since', () => {
+    const { p, read, now } = page(['unsure', 'confirmed', 'its own', 'after', 'not yet'], 'mix')
+    expect(settle(p, read, now + 600_000)).toMatchObject({ state: 'done' })
+  })
   test('and a Stop that did not run, or not yet, ends nothing', () => {
     const { p, read, now } = page(['unsure', 'confirmed', 'an earlier one', 'after', 'stopped'], 'mix')
     for (const state of ['submitted', 'failed'] as const) expect(settle(p, { ...read, ops: read.ops.map((o) => (o.opId === 'own-8-exit' ? { ...o, state } : o)) }, now)).toBe(p)
