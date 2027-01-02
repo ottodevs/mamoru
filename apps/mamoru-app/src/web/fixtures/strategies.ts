@@ -84,7 +84,8 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
   const view = (): StrategyView => ({ choice: choices[0] ?? null, keptPools: kept, choices })
   // Its choice was kept, as the Worker keeps it once the operator has the transaction.
   if (start.startsWith('failed') || start === 'later') ops = [{ opId: 'own-98-renew', prepareId: fixtureApprovalId(98, Date.now() - 61 * 60_000), kind: 'renew', state: 'failed', code: 'OWNER_TX_REVERTS', strategyMove: true, updatedAt: ago(59) }, ...ops]
-  const base = ops
+  /** What stays in it while the engine works. */
+  let base = ops
 
   const take = (s: StrategyId) => {
     const c = { ...row((choices[0]?.id ?? 20) + 1, s, 0), approvedAt: new Date().toISOString() }
@@ -109,7 +110,11 @@ export function strategiesFixture(start: StrategyCase, delay: <T>(v: T) => Promi
 
   const world: { elsewhere: (s: StrategyId) => void; turnsUp: (id: string, state?: 'submitted' | 'failed') => void; deaf: boolean } = {
     elsewhere: (s) => void take(s),
-    turnsUp: (id, state) => void (ops = [{ opId: 'own-97-renew', prepareId: id, kind: 'renew', state: state ?? 'confirmed', ...(state === 'failed' ? { code: 'OWNER_TX_REVERTS' } : {}), strategyMove: true, updatedAt: ago(state ? 0 : 9) }, ...ops]),
+    turnsUp: (id, state) => {
+      const op: OpView = { opId: 'own-97-renew', prepareId: id, kind: 'renew', state: state ?? 'confirmed', ...(state === 'failed' ? { code: 'OWNER_TX_REVERTS' } : {}), strategyMove: true, updatedAt: ago(state ? 0 : 9) }
+      base = [op, ...base]
+      ops = [op, ...ops]
+    },
     deaf: false,
   }
   if (typeof window !== 'undefined') (window as { strategyWorld?: typeof world }).strategyWorld = world

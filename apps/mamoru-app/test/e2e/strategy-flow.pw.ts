@@ -934,16 +934,14 @@ const lostElsewhere = async (page: Page, ago: number, state: 'lost' | 'unchecked
   )
   return id
 }
-/** It turns up in the history, and this page has asked about it. */
+/** It turns up in the history, and this page has asked about it, or has read the history again. */
 const found = async (page: Page, id: string, state?: 'submitted' | 'failed') => {
-  await page.evaluate(
-    ([id, state]) => {
-      ;(window as unknown as World).strategyWorld.turnsUp(id, state)
-      for (const e of ['offline', 'online']) dispatchEvent(new Event(e))
-    },
-    [id, state] as const,
-  )
-  await expect.poll(() => page.evaluate((id) => localStorage.getItem(`mamoru:lost:${id}`), id), { timeout: 20_000, intervals: [50] }).toBeNull()
+  await page.evaluate(([id, state]) => (window as unknown as World).strategyWorld.turnsUp(id, state), [id, state] as const)
+  await expect(async () => {
+    // A history that was read a moment ago is not read again yet.
+    await page.evaluate(() => void ['offline', 'online'].forEach((e) => dispatchEvent(new Event(e))))
+    await expect.poll(() => page.evaluate((id) => localStorage.getItem(`mamoru:lost:${id}`), id), { timeout: 2_000, intervals: [50] }).toBeNull()
+  }).toPass({ timeout: 30_000 })
 }
 /** All that `sel` says from now on, also for one turn. */
 const heard = (page: Page, sel: string) =>
@@ -961,6 +959,7 @@ const saidOf = (page: Page) => page.evaluate(() => (window as unknown as { heard
 
 for (const state of ['submitted', 'failed', undefined] as const)
   test(`an earlier 70 / 30 turns up in the history (${state ?? 'confirmed'}) once 100% vault was approved after it: it does not take its place`, async ({ page }) => {
+    test.setTimeout(60_000)
     await open(page, 'offered')
     const id = await lostElsewhere(page, 600_000, 'unchecked')
     await signedHere(page, 'vault')
@@ -985,6 +984,7 @@ test('a 70 / 30 of another tab did not go through while the one of this tab is o
 
 for (const state of ['submitted', 'failed', undefined] as const)
   test(`sent by a page that is gone, and found (${state ?? 'confirmed'}) when the page knows that 100% vault was chosen after it: nothing is said of it`, async ({ page }) => {
+    test.setTimeout(60_000)
     await open(page, 'vault')
     // The vault was chosen a quarter of an hour ago.
     const id = await lostElsewhere(page, 1_200_000)
