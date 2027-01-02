@@ -133,6 +133,9 @@ function page([state, move, has, asked, account]: Cell, strategy: StrategyId): {
   const stopped = account === 'stopped' || again
   const op = (opId: string, kind: OpView['kind'], o: Partial<OpView>): OpView => ({ opId, kind, state: 'confirmed', updatedAt: s(12), ...o })
   const ops: OpView[] = [
+    // One from before it is of no matter.
+    op('own-5-exit', 'exit', { prepareId: id(T - 9_000_000), updatedAt: s(-8_900) }),
+    op('own-6-activate', 'activate', { prepareId: id(T - 8_000_000), updatedAt: s(-7_900) }),
     ...(move === 'none' || move === 'not in the history' ? [] : [op('own-7-renew', 'renew', { prepareId: id(T), strategyMove: true, state: move, updatedAt: s(5), ...(move === 'failed' ? { code: stopped ? 'SAFE_NONCE_MOVED' : 'OWNER_TX_REVERTS' } : {}) })]),
     // A history that does not have it yet was read before the Stop too.
     ...(stopped && move !== 'not in the history' ? [op('own-8-exit', 'exit', { prepareId: id(T + 8_000) })] : []),
@@ -183,4 +186,13 @@ describe('every way in which an approval can end', () => {
   }
   test('ends as the table says', () => expect(wrong).toEqual([]))
   test('and stays so for whoever reads the same again', () => expect(turns).toEqual([]))
+  test('and one that was answered as not gone through has the line of the history once it is there, though it says the same', () => {
+    const { p, read, now } = page(['refused, with a transaction', 'failed', 'an earlier one', 'after', 'not yet'], 'mix')
+    expect(settle({ ...p, message: copy.review.failed } as Pending, read, now)).toMatchObject({ message: copy.review.failed, line: 'own-7-renew' })
+  })
+  test('and a Stop that did not run, or not yet, ends nothing', () => {
+    const { p, read, now } = page(['unsure', 'confirmed', 'an earlier one', 'after', 'stopped'], 'mix')
+    for (const state of ['submitted', 'failed'] as const) expect(settle(p, { ...read, ops: read.ops.map((o) => (o.opId === 'own-8-exit' ? { ...o, state } : o)) }, now)).toBe(p)
+    expect(settle(p, read, now)).toBeNull()
+  })
 })

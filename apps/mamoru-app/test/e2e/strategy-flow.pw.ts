@@ -848,7 +848,8 @@ test('the first 70 / 30, its answer lost with the stage closed: the earlier one 
   await expect(row(page)).toContainText('Your pools')
 })
 
-test('sent by a page that is gone, and found with the stage open: it is done, and the review is back when the choice does not show', async ({ page }) => {
+/** The review of a `70 / 30` that a page before this one sent, which the history gets twelve seconds after this one opens. */
+const foundAs = async (page: Page, how: 'landed' | 'failed') => {
   await scripted(page)
   await page.addInitScript((accountKey) => {
     localStorage.setItem('mamoru:lost:p_5a7e', JSON.stringify({ id: 'p_5a7e', accountKey, kind: 'strategy', at: Date.now() - 60_000, state: 'lost' }))
@@ -860,14 +861,24 @@ test('sent by a page that is gone, and found with the stage open: it is done, an
     }
     look()
   }, FIXTURE_ACCOUNT_KEY)
-  // Twelve seconds after the page opens the history has it. Its choice never comes.
-  await page.goto('/?strategies=offered&lost=landed&later=12000')
+  await page.goto(`/?strategies=offered&lost=${how}&later=12000`)
   await tab(page, 'Positions')
   await page.getByTestId('strategy-change').click()
   await pick(page, 'mix')
+}
+const scenes = (page: Page) => page.evaluate(() => (window as unknown as { scenes: string[] }).scenes)
+test('sent by a page that is gone, and found with the stage open: it is done, and the review is back when the choice does not show', async ({ page }) => {
+  // Its choice never comes.
+  await foundAs(page, 'landed')
   await expect(stage(page).getByRole('alert')).toHaveText('Your approval went through, but your choice does not show yet.', { timeout: 30_000 })
   await expect(stage(page)).toHaveAttribute('data-scene', 'review')
-  expect((await page.evaluate(() => (window as unknown as { scenes: string[] }).scenes)).slice(-3)).toEqual(['review', 'done', 'review'])
+  expect((await scenes(page)).slice(-3)).toEqual(['review', 'done', 'review'])
+  expect(await prompts(page)).toHaveLength(0)
+})
+test('sent by a page that is gone, and found as one that did not go through: the review says so, and never that it is done', async ({ page }) => {
+  await foundAs(page, 'failed')
+  await expect(stage(page).getByRole('alert')).toHaveText('That did not go through. Nothing has moved. Try again.', { timeout: 30_000 })
+  expect(await scenes(page)).not.toContain('done')
   expect(await prompts(page)).toHaveLength(0)
 })
 
